@@ -54,6 +54,17 @@
 # its warning as "this host cannot" would turn that into a skip. Once the probe passes,
 # anything that misbehaves is a FAILURE.
 #
+# ## Two machines, because a fleet of one compiles locally
+#
+# The leader never places a compile on the machine that asked (#1745): a worker there is the
+# local compile again plus a second preprocess and a loopback transfer. So the launcher asks
+# through a FRONT node of its own -- a second identity on this host, enrolled into the capped
+# node's fleet as a learner -- and the queue sees two machines: the front one that asked, and
+# the capped one whose worker it places the compile on. Enrolment needs a consensus address
+# another member can dial, so both nodes advertise this host's off-loopback address and SKIP
+# where it has none; their 0xFC listeners take every address, because the launcher reaches
+# its own node, and `--enroll-approve` mints its ticket at the leader, on loopback.
+#
 # The memory-pressure governor (layer C) is turned off on both nodes
 # (`--memory-pressure-yield=0`, `--memory-pressure-shed=0`): its subject is the machine,
 # and a host busy with other builds could yield or shed this compile, which is a different
@@ -132,6 +143,23 @@ echo delegated
 probe_said="$("$systemd_run" --user --scope -p Delegate=memory -q "$BASH" -s 2>&1 <<< "$delegation_probe")" || true
 [[ "$probe_said" == "delegated" ]] \
     || { echo "SKIP: no delegated memory cgroup for this user: ${probe_said}"; exit "$SKIP"; }
+
+# Enrolment needs a consensus address a second node can dial, and a fleet on loopback admits no
+# joiner (`node-mcp-enrollment-e2e.sh` asks the same question the same way).
+command -v python3 >/dev/null 2>&1 \
+    || { echo "SKIP: python3 not found, so this host's off-loopback address cannot be asked"; exit "$SKIP"; }
+host_ip="$(python3 -I -c "
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+try:
+    s.connect(('192.0.2.1', 9))
+    print(s.getsockname()[0])
+except OSError:
+    pass
+" 2>/dev/null)"
+case "$host_ip" in
+    "" | 127.* | 0.0.0.0) echo "SKIP: this host has no IPv4 address off loopback ('${host_ip}'), and a fleet on loopback admits no joiner"; exit "$SKIP" ;;
+esac
 
 workdir="$(mktemp -d)"
 
@@ -290,8 +318,8 @@ start_capped_node() {
     "$systemd_run" --user --scope -p Delegate=memory -q \
         "$node" \
             --drain-timeout=5s \
-            --listen-node="127.0.0.1:${node_port}" --advertise="127.0.0.1:${node_port}" \
-            --listen-raft="127.0.0.1:${raft_port}" --raft-self=127.0.0.1 --discovery= \
+            --listen-node="0.0.0.0:${node_port}" --advertise="${host_ip}:${node_port}" \
+            --listen-raft="${host_ip}:${raft_port}" --raft-self="$host_ip" --discovery= \
             --cluster-dir="${workdir}/${tag}.state" \
             --cache-memory=64m \
             --fleet-open \
@@ -320,6 +348,59 @@ start_capped_node() {
         "$node_pid" "$node_log" "$_e2e_wait_seconds"
 }
 
+# Read the first `<marker> <word>` a node logged.
+# @param 1 the marker, e.g. `node identity `
+# @param 2 its log
+printed_word() {
+    local line
+    while IFS= read -r line; do
+        case "$line" in
+            *"$1"*) line="${line#*"$1"}"; printf '%s' "${line%% *}"; return 0 ;;
+        esac
+    done < "$2"
+    return 1
+}
+
+# Start the launcher's own node, a second machine to the capped one, and enrol it in the capped
+# node's fleet: the queue never places a compile on the machine that asked (#1745), so a launcher
+# asking through the capped node itself would compile locally and never meet its ceiling. Sets
+# `front_pid`, `front_log` and `front_port`. Needs `node_port` and `node_pid` of the capped node.
+# @param 1 tag: the log's name and every message's
+start_front_node() {
+    local tag="$1" raft_port="" id="" key=""
+    front_port="$(free_port)"
+    raft_port="$(free_port)"
+    front_log="${workdir}/${tag}.log"
+    : > "$front_log"
+    "$node" \
+        --drain-timeout=5s \
+        --listen-node="0.0.0.0:${front_port}" --advertise="${host_ip}:${front_port}" \
+        --listen-raft="${host_ip}:${raft_port}" --raft-self="$host_ip" --discovery= \
+        --cluster-dir="${workdir}/${tag}.state" \
+        --cache-memory=64m \
+        --fleet-seed="${host_ip}:${node_port}" \
+        --memory-pressure-yield=0 --memory-pressure-shed=0 \
+        --log-level=debug \
+        >> "$front_log" 2>&1 &
+    front_pid=$!
+    wait_for_node_ready 127.0.0.1 "$front_port" "$front_pid" "$tag" "$front_log"
+    id="$(printed_word "node identity " "$front_log")" || fail "the ${tag} node printed no node identity"
+    key="$(printed_word "identity key " "$front_log")" || fail "the ${tag} node printed no identity key"
+
+    # Formation asks the seed on its own cadence, so the approval is retried until the leader lists it.
+    front_approved() {
+        "$node" --scheduler="127.0.0.1:${node_port}" --enroll-approve="${id}@${key}" >> "${workdir}/${tag}-approve.log" 2>&1
+    }
+    wait_until front_approved "the capped node to approve ${tag} as a learner" "$node_pid" "$node_log" "$_e2e_wait_seconds"
+    # Admission restarts the joiner's bodies from the record, so its relay is up at the SECOND ready marker.
+    front_ready_again() {
+        [ "$(grep -c "$E2eNodeReadyMarker" "$front_log" || true)" -ge 2 ]
+    }
+    wait_until front_ready_again "the ${tag} node's restarted body to log a second ${E2eNodeReadyMarker}" \
+        "$front_pid" "$front_log" "$_e2e_wait_seconds"
+    e2e_note "${tag}: enrolled as a learner of the capped node, asking for the launcher as a machine of its own"
+}
+
 # Read one counter off the current node's /metrics, failing when it is absent.
 # @param 1 the series
 read_counter() {
@@ -340,8 +421,9 @@ start_capped_node "kill-node" "$KillLimit" "$KillLimitBytes"
 kill_cg="$compiles_cg"
 ooms_before="$(memory_event "$kill_cg" oom_kill)"
 [[ "$ooms_before" =~ ^[0-9]+$ ]] || fail "${kill_cg}/memory.events carries no oom_kill count"
+start_front_node "kill-front"
 
-export PACE_ADDR="127.0.0.1:${node_port}"
+export PACE_ADDR="127.0.0.1:${front_port}"
 export PACE_SCHEDULER="127.0.0.1:${node_port}"
 "$launcher" "$compiler" -std=c++17 -O1 -c "${proj}/killed.cpp" -o "${proj}/build/killed.o" \
     > "${workdir}/kill-client.log" 2>&1 \
@@ -355,14 +437,17 @@ grep -qF "was killed (ceiling)" "${workdir}/kill-client.log" \
 grep -qF "compiling locally" "${workdir}/kill-client.log" \
     || fail "the client did not say it compiled locally after the kill"
 # And not at once (#1770): the kill sends the compile back into the queue ONCE, and only then -- killed
-# again, or no machine's budget able to hold it -- does it compile here. Which of the two depends on the
-# estimate the kill taught against this node's 256m budget, so either is right; neither is not.
+# again, no machine's budget able to hold it, or placed by the queue on the asking machine, whose budget
+# does -- does it compile here. Which depends on the estimate the kill taught against the capped node's
+# 256m budget and the front machine's, so any is right; none is not.
 grep -qF "asking the queue once more" "${workdir}/kill-client.log" \
     || fail "the client compiled locally at once after the kill, without asking the queue once more"
 if grep -qF "the requeued compile was killed for memory again" "${workdir}/kill-client.log"; then
     requeue_end="killed again, then compiled locally"
 elif grep -qF "no machine's memory budget can hold" "${workdir}/kill-client.log"; then
     requeue_end="no machine can hold it, compiled locally outside the ceiling"
+elif grep -qF "so the queue ran it here); compiling locally" "${workdir}/kill-client.log"; then
+    requeue_end="the queue placed it on the asking machine, which can hold it, and it compiled there"
 else
     fail "the requeued compile neither was killed again nor was answered never-fits, and still compiled locally"
 fi
@@ -389,6 +474,7 @@ ooms_after="$(memory_event "$kill_cg" oom_kill)"
     || fail "${kill_cg}/memory.events counted no oom_kill (${ooms_before} -> ${ooms_after}): the kernel did not kill this compile"
 e2e_note "killed by the kernel (oom_kill ${ooms_before} -> ${ooms_after}), counted ceiling=1 shed=0 signal=0, rebuilt locally, node alive"
 
+stop_and_require_exit "$front_pid" "the kill front node" 10
 stop_and_require_exit "$node_pid" "the kill node" 10
 
 # --- the control: the same construction under 4g is dispatched and succeeds ------------
@@ -400,8 +486,9 @@ start_capped_node "control-node" "$ControlLimit" "$ControlLimitBytes"
 control_cg="$compiles_cg"
 control_ooms_before="$(memory_event "$control_cg" oom_kill)"
 [[ "$control_ooms_before" =~ ^[0-9]+$ ]] || fail "${control_cg}/memory.events carries no oom_kill count"
+start_front_node "control-front"
 
-export PACE_ADDR="127.0.0.1:${node_port}"
+export PACE_ADDR="127.0.0.1:${front_port}"
 export PACE_SCHEDULER="127.0.0.1:${node_port}"
 "$launcher" "$compiler" -std=c++17 -O1 -c "${proj}/control.cpp" -o "${proj}/build/control.o" \
     > "${workdir}/control-client.log" 2>&1 \
@@ -419,6 +506,7 @@ control_ooms_after="$(memory_event "$control_cg" oom_kill)"
     || fail "the kernel killed a compile under the ${ControlLimit} control (oom_kill ${control_ooms_before} -> ${control_ooms_after})"
 e2e_note "dispatched and built under ${ControlLimit}, ceiling counter 0, no oom_kill"
 
+stop_and_require_exit "$front_pid" "the control front node" 10
 stop_and_require_exit "$node_pid" "the control node" 10
 
 e2e_launcher_state_assert_used

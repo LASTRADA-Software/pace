@@ -69,6 +69,11 @@ namespace
         { .reason = Wire::LocalGrantReason::NeverFits, .counter = std::nullopt, .unservedToolchain = false },
         // Counted as what it also is, `AdmissionRanAlone`, where the grant is answered: a decision, not a refusal.
         { .reason = Wire::LocalGrantReason::RunsAlone, .counter = std::nullopt, .unservedToolchain = false },
+        // Counted, unlike `NoRoom`: it is a SHAPE of the fleet -- nobody but the caller serves the toolchain --
+        // and an operator who expected distribution reads it here (#1745). The toolchain is served, by the caller.
+        { .reason = Wire::LocalGrantReason::OwnMachineOnly,
+          .counter = IMetricsSink::Counter::DispatchLeasesOwnMachineOnly,
+          .unservedToolchain = false },
     } };
 
     static_assert(RowsInEnumeratorOrder(LocalGrantSignals, &LocalGrantSignalRow::reason),
@@ -88,18 +93,24 @@ std::vector<Placement> SchedulerService::RegistryPlacement::Candidates(std::stri
 
 Wire::LocalGrantReason LocalGrantReasonOf(std::span<WorkerInfo const> live,
                                           std::string_view fingerprint,
-                                          std::span<std::string const> excluded)
+                                          std::span<std::string const> excluded,
+                                          std::string_view caller)
 {
     // Only a worker the queue could place on counts as serving: one that proved no identity has no
-    // machine to charge (`RegistryPlacement::Candidates`).
-    auto const serves = [&](WorkerInfo const& worker) {
+    // machine to charge (`RegistryPlacement::Candidates`), and one on the caller's own machine is never
+    // placed on (`AdmissionQueue::Pump`).
+    auto const servesAnyone = [&](WorkerInfo const& worker) {
         return worker.fingerprint == fingerprint && !worker.identityKey.empty();
+    };
+    auto const serves = [&](WorkerInfo const& worker) {
+        return servesAnyone(worker) && worker.identityKey != caller;
     };
     auto const reachable = [&](WorkerInfo const& worker) {
         return serves(worker) && !std::ranges::contains(excluded, worker.endpoint);
     };
     if (std::ranges::none_of(live, serves))
-        return Wire::LocalGrantReason::NoWorker;
+        return std::ranges::any_of(live, servesAnyone) ? Wire::LocalGrantReason::OwnMachineOnly
+                                                       : Wire::LocalGrantReason::NoWorker;
     if (std::ranges::none_of(live, reachable))
         return Wire::LocalGrantReason::AllExcluded;
     return Wire::LocalGrantReason::NoRoom;
@@ -283,7 +294,7 @@ std::optional<AdmissionVerdict> SchedulerService::GrantFor(Decision const& decis
             if (decision.kind == Wire::GrantKind::Local && decision.neverFits)
                 reason = Wire::LocalGrantReason::NeverFits;
             else if (decision.kind == Wire::GrantKind::Local && held.kind == Wire::AdmitKind::Dispatchable)
-                reason = LocalGrantReasonOf(_workers.LiveWorkers(), held.fingerprint, held.excluded);
+                reason = LocalGrantReasonOf(_workers.LiveWorkers(), held.fingerprint, held.excluded, held.machine);
             // Alone because nothing smaller fits here: said, so a client whose compile was killed runs it outside a
             // ceiling it already knows is too small (#1770).
             else if (decision.kind == Wire::GrantKind::Local && decision.ranAlone)

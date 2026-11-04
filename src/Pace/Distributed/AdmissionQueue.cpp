@@ -390,7 +390,8 @@ std::vector<Decision> AdmissionQueue::Pump()
         }
 
         // Reported candidates in placement order, then the caller: the CPU never idles while the
-        // caller has room.
+        // caller has room. Never a worker on the caller's own machine: that is the local compile again, plus a
+        // second preprocess and a loopback transfer (#1745).
         //
         // A compile killed for memory and asked for again (#1770) is no target for a machine whose CONFIGURED budget
         // is below its estimate: there the compile ceiling is the budget, and running it alone would be the next
@@ -406,7 +407,7 @@ std::vector<Decision> AdmissionQueue::Pump()
         std::vector<Target> targets;
         if (request.kind == AdmitKind::Dispatchable && entry.refusals < MaxWorkerRefusals)
             for (auto& placement: _placement.Candidates(request.fingerprint, request.excluded))
-                if (reported(placement.machine) && !neverHolds(placement.machine))
+                if (placement.machine != request.caller && reported(placement.machine) && !neverHolds(placement.machine))
                     targets.push_back(Target { .machine = placement.machine, .placement = std::move(placement) });
         auto const neverFits = afterKill && targets.empty() && reported(request.caller) && neverHolds(request.caller);
         if (reported(request.caller) && (neverFits || !neverHolds(request.caller)))
