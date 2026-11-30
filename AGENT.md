@@ -215,7 +215,7 @@ launcher's cache key is made of. Before `apps/pace-cc/`, `CompileCache/`.
   every other failure is NO RULE, and the worker's skip is `ScratchRootMappingWarnings` at STARTUP.
 - An object file is not a byte string. Every MSVC driver stamps the clock into the COFF `TimeDateStamp`, so
   `PACE_VERIFY` cannot `memcmp` there; ELF keeps the byte comparison. Parsing never grants an excuse, it only
-  says WHERE: a FRESH object that will not lay out is `Unsupported`, a SERVED one `Mismatched`. Never `/Brepro`.
+  says WHERE: a FRESH object that will not lay out is `Unsupported`, a SERVED one `Mismatched`. Never `/Brepro`. Path records ALONE are `CROSS-CHECKOUT` only on TWO witnesses.
 
 **[`.agent/rules/distributed-compilation.md`](.agent/rules/distributed-compilation.md)**
 — dispatch, workers, the scheduler, the node's tiers. Before `Distributed/`,

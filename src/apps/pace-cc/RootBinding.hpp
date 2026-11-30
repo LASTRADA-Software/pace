@@ -331,6 +331,27 @@ struct CheckoutRoots
 /// @return The verdict, its evidence, and the parts the object names.
 [[nodiscard]] RootBindingScan ScanCheckout(std::span<std::byte const> image, CheckoutRoots const& checkout);
 
+/// Whether @p image's DEBUG records -- the sections `ScanCheckout` deliberately skips --
+/// name any part of @p checkout.
+///
+/// The verifier's witness for a hit whose only difference is in those records (#1787):
+/// a fresh object that names this checkout beside a served one that does not is what a
+/// hit built elsewhere looks like, while a served one that ALSO names it was built here,
+/// and is stale. Matched in every spelling the scan matches -- both separators, case
+/// folded, every encoding -- with two narrowings, each because a false "names it" on the
+/// SERVED object is the WRONG OBJECT this witness exists to withhold. Only the build tree
+/// is asked, because every other part can contain another checkout: every checkout on a
+/// machine shares the dependency root, the source root contains any checkout nested in it,
+/// and a working directory that is an ancestor of the checkout -- a script at the
+/// repository root -- contains every tree built beneath it. And a part counts only where a
+/// path ends it (a separator, the terminator or a quote), so a sibling whose path merely
+/// begins with this one's is not this checkout.
+/// @param image The object file.
+/// @param checkout This compile's checkout.
+/// @return True when any spelling of the build tree occurs in a debug record -- or
+///         anywhere, for an object this walk cannot lay out.
+[[nodiscard]] bool DebugRecordsNameCheckout(std::span<std::byte const> image, CheckoutRoots const& checkout);
+
 /// The key a root-bound object is stored under: the portable key with the parts of the
 /// checkout the object NAMES folded in, each RESOLVED and absolute -- so only a compile
 /// whose values agree for exactly those parts derives it. See "... and only the parts the

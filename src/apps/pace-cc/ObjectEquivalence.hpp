@@ -26,32 +26,44 @@ namespace Pace::Cc
 /// never copied. The two worth knowing before reading this file:
 ///
 /// - ELF keeps the byte comparison. This is a platform gap, not a total failure.
-/// - `.debug$S` and `.chks64` are volatile in the PATH, not in time, and the
-///   verifier holds the path fixed -- so they are **not** excused, or a hit served
+/// - `.debug$S`, `.debug$T` and `.chks64` are volatile in the PATH, not in time, and
+///   the verifier holds the path fixed -- so they are **not** excused, or a hit served
 ///   from another checkout goes unreported.
 ///
 /// The one normalised region is therefore a single header field, whose offset is the
 /// only thing the layout table is consulted for. **Parsing never grants an excuse
-/// beyond it** -- the section walk exists solely to say where a difference was, so a
-/// parser defect can make a message vague and cannot make a wrong object pass.
+/// beyond it.** The structural walk decides one thing: that every difference lies in
+/// the path records (`PathRecordsOnly`), which is still a reported difference rather
+/// than a pass -- and it reaches that only from the STRICT walk, so a parser defect
+/// falls back to `Different` and cannot make a wrong object pass.
 
 /// What comparing two object images found.
 ///
-/// Four answers and not three, because `Unsupported` is the one that must not be
-/// folded into `Different`: "this is not what the compiler produces" and "this
-/// program cannot read this format" are opposite claims, and reporting the second
-/// as the first is the defect this file was written to remove.
+/// `Unsupported` is the answer that must not be folded into `Different`: "this is not
+/// what the compiler produces" and "this program cannot read this format" are opposite
+/// claims, and reporting the second as the first is the defect this file was written
+/// to remove. `PathRecordsOnly` is the other: "this is wrong code" and "this was built
+/// somewhere else" are acted on differently (#1787).
+///
+/// Private to the launcher -- never transmitted or persisted -- so no enumerator carries
+/// an explicit value.
 enum class ObjectComparison : std::uint8_t
 {
     /// Byte for byte. Every ELF hit, and every Windows hit compiled inside the same
     /// second as the object it is checked against.
-    Identical = 0,
+    Identical,
     /// Differs only in the compiler's timestamp -- the ordinary Windows hit.
     EquivalentApartFromVolatile,
-    /// Differs in code, data, structure, or a record of where the compile happened.
-    /// `ObjectComparisonResult::detail` says which, because those need different
-    /// things done about them.
+    /// Differs in code, data, relocations, symbols or structure -- or in a way the
+    /// structural walk could not follow. `ObjectComparisonResult::detail` says where.
     Different,
+    /// Differs only in the sections that record WHERE the compile happened -- the debug
+    /// records and `cl`'s checksum over them -- with code, data, relocations, symbols
+    /// and every header field but placement proven identical, region by region
+    /// (#1787). What a hit built in another checkout looks like, and NOT an excuse:
+    /// whether it IS one is a question about which paths the records name, which this
+    /// file cannot answer and `HitVerification` does.
+    PathRecordsOnly,
     /// The format could not be read, so nothing is claimed either way. An operator
     /// who cannot tell "the instrument does not apply here" from "your cache is
     /// broken" switches the instrument off, which is how the guarded class becomes

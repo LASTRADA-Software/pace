@@ -2,6 +2,8 @@
 #include "ObjectEquivalence.hpp"
 #include "ObjectSections.hpp"
 
+#include <Pace/Core/Endian.hpp>
+
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -88,56 +90,222 @@ namespace
         return { .offsets = std::move(offsets), .truncated = truncated };
     }
 
-    /// Sections `cl` fills with a record of WHERE it compiled rather than WHAT.
+    /// Sections the MSVC-family drivers fill with a record of WHERE they compiled
+    /// rather than WHAT -- debug records, and `cl`'s checksum over them.
     ///
     /// **Not an excuse list.** Nothing here is overlooked; a difference confined to
-    /// these still answers `Different`, because a hit whose object was built in
-    /// another checkout is exactly
-    /// [#489](https://github.com/LASTRADA-Software/pace/issues/489) and is the
-    /// case an operator runs the verifier to catch. It is a list of names that lets
-    /// the MESSAGE say which finding this is -- a foreign build path, or different
-    /// code -- because those are acted on differently and "wrong object" alone means
-    /// neither.
-    constexpr std::array<std::string_view, 2> PathRecordSections { ".debug$S", ".chks64" };
+    /// these answers `PathRecordsOnly`, which `HitVerification` still reports and still
+    /// counts as a verify mismatch -- the fresh object is the one linked. It is the list
+    /// that lets the verdict say which finding this is -- a hit built at another path,
+    /// or different code -- because those are acted on differently and "wrong object"
+    /// alone means neither.
+    ///
+    /// `.debug$T` belongs here as much as `.debug$S`: measured with `cl` 19.51 and
+    /// VS's clang-cl under `/Z7`, two checkouts whose roots differ in length differ in
+    /// the SIZE of both, because the type records carry `LF_BUILDINFO` -- the working
+    /// directory and the source path.
+    constexpr std::array<std::string_view, 3> PathRecordSections { ".debug$S", ".debug$T", ".chks64" };
 
-    /// Which sections a set of differing offsets falls in.
-    struct TouchedSections
+    /// @param name A section name. @return Whether it is one of `PathRecordSections`.
+    [[nodiscard]] bool IsPathRecord(std::string_view name) noexcept
     {
-        /// The section names touched, in file order and without repeats.
-        std::vector<std::string> names;
-        /// Whether at least one offset fell in no section at all -- the header, the
-        /// symbol table, or padding between sections.
-        bool anyOutside { false };
+        return std::ranges::find(PathRecordSections, name) != PathRecordSections.end();
+    }
+
+    /// The section-header fields that say where a section's parts sit in the FILE.
+    /// Any size change earlier in the file moves them, so they are never compared; what
+    /// they point at is.
+    constexpr std::array PlacementFields { CoffSectionHeader.data,
+                                           CoffSectionHeader.relocations,
+                                           CoffSectionHeader.lineNumbers };
+
+    /// The same, plus the two extents a path record's own contents decide. Only a
+    /// path-record section may differ in them, because only its contents may differ.
+    constexpr std::array PathRecordHeaderFields { CoffSectionHeader.size,
+                                                  CoffSectionHeader.data,
+                                                  CoffSectionHeader.relocations,
+                                                  CoffSectionHeader.lineNumbers,
+                                                  CoffSectionHeader.relocationCount };
+
+    /// @param fields Fields of one record. @return Whether they are in ascending,
+    ///        non-overlapping order, which `EqualOutside` walks them in.
+    [[nodiscard]] constexpr bool Ascending(std::span<CoffField const> fields) noexcept
+    {
+        return std::ranges::adjacent_find(
+                   fields, [](CoffField const& left, CoffField const& right) { return left.at + left.width > right.at; })
+               == fields.end();
+    }
+    static_assert(Ascending(PlacementFields));
+    static_assert(Ascending(PathRecordHeaderFields));
+
+    /// Whether two records of one layout are equal everywhere outside @p skipped.
+    /// @param left One record.
+    /// @param right The other; a different length is a difference.
+    /// @param skipped The fields allowed to differ, ascending.
+    [[nodiscard]] bool EqualOutside(std::span<std::byte const> left,
+                                    std::span<std::byte const> right,
+                                    std::span<CoffField const> skipped)
+    {
+        if (left.size() != right.size())
+            return false;
+        std::size_t at = 0;
+        for (auto const& field: skipped)
+        {
+            auto const end = std::min(field.at, left.size());
+            if (at < end && !std::ranges::equal(left.subspan(at, end - at), right.subspan(at, end - at)))
+                return false;
+            at = std::max(at, std::min(field.at + field.width, left.size()));
+        }
+        return std::ranges::equal(left.subspan(at), right.subspan(at));
+    }
+
+    /// A symbol record's `SectionNumber`, signed, at the layout's width.
+    /// @param layout The layout. @param record One symbol record, whole.
+    [[nodiscard]] std::int64_t SectionNumberOf(CoffLayout const& layout, std::span<std::byte const> record) noexcept
+    {
+        constexpr std::size_t SectionNumberAt = 12;
+        auto const field = record.subspan(SectionNumberAt);
+        // Signed in the format, read unsigned and reinterpreted: the special numbers are
+        // negative (-1 absolute, -2 debug), and none of them names a section.
+        if (layout.symbolSectionNumberWidth == 2)
+            return static_cast<std::int16_t>(ReadLittleEndian<std::uint16_t>(field));
+        return static_cast<std::int32_t>(ReadLittleEndian<std::uint32_t>(field));
+    }
+
+    /// Whether two symbol tables are the same, a path record's CONTENTS fields aside.
+    ///
+    /// Every record is compared whole except the auxiliary records of a section
+    /// definition (`STATIC`, a positive section number) whose section is a path record:
+    /// those carry that section's length, relocation count and checksum, which move
+    /// with the paths, so only `CoffSectionDefinitionContents` is skipped -- the
+    /// associated section and the COMDAT selection are still compared.
+    /// @param layout The layout both were read by.
+    /// @param served The served image's symbol records.
+    /// @param fresh The fresh image's, the same length.
+    /// @param pathRecord Per section, by index, whether the FRESH image calls it a path
+    ///        record. Sound to take from one side: names are compared too.
+    [[nodiscard]] bool SymbolsEqual(CoffLayout const& layout,
+                                    std::span<std::byte const> served,
+                                    std::span<std::byte const> fresh,
+                                    std::vector<bool> const& pathRecord)
+    {
+        if (served.size() != fresh.size())
+            return false;
+        auto const width = layout.symbolRecordSize;
+        auto const count = fresh.size() / width;
+        auto const record = [width](std::span<std::byte const> table, std::size_t index) {
+            return table.subspan(index * width, width);
+        };
+        constexpr std::array ContentsOnly { CoffSectionDefinitionContents };
+        std::size_t index = 0;
+        while (index < count)
+        {
+            auto const primary = record(fresh, index);
+            if (!std::ranges::equal(record(served, index), primary))
+                return false;
+            auto const aux = std::to_integer<std::size_t>(primary[layout.symbolAuxCountAt]);
+            // Auxiliary records running past the table are no table at all.
+            if (aux > count - index - 1)
+                return false;
+            auto const section = SectionNumberOf(layout, primary);
+            auto const definesPathRecord =
+                std::to_integer<std::uint8_t>(primary[layout.symbolStorageClassAt]) == CoffStaticStorageClass && section > 0
+                && static_cast<std::size_t>(section) <= pathRecord.size()
+                && pathRecord[static_cast<std::size_t>(section) - 1];
+            for (auto const offset: std::views::iota(std::size_t { 1 }, aux + 1))
+            {
+                auto const left = record(served, index + offset);
+                auto const right = record(fresh, index + offset);
+                if (definesPathRecord ? !EqualOutside(left, right, ContentsOnly) : !std::ranges::equal(left, right))
+                    return false;
+            }
+            index += 1 + aux;
+        }
+        return true;
+    }
+
+    /// Where two COFF images differ, region by region.
+    struct StructuralDifference
+    {
+        /// Sections whose header, data, relocations or line numbers differ, in table order.
+        std::vector<std::string> sections;
+        /// Regions that differ and are no path record's contents: the file header, a path
+        /// record's own section header beyond its extents, the symbol and string tables.
+        std::vector<std::string> elsewhere;
+        /// The two do not have the same SHAPE, and this says how; nothing else was compared.
+        std::optional<std::string> shape;
     };
 
-    /// Name the sections @p offsets fall in.
-    /// @param sections The section spans of the image.
-    /// @param offsets Where the images differ.
-    /// @return The names touched, and whether anything fell outside them all.
-    [[nodiscard]] TouchedSections SectionsTouchedBy(std::vector<ObjectSection> const& sections,
-                                                    std::vector<std::size_t> const& offsets)
+    /// Compare two COFF images structurally, so a difference is placed even when one
+    /// image is longer than the other.
+    ///
+    /// The one place a verdict is drawn from the section walk, so the walk is the strict
+    /// one: any region either image cannot account for is no comparison at all, and the
+    /// caller falls back to saying only that the images differ.
+    /// @param layout The layout of the fresh image.
+    /// @param served The cache's bytes.
+    /// @param fresh The compiler's bytes.
+    /// @return What differs, or nothing when either image cannot be followed.
+    [[nodiscard]] std::optional<StructuralDifference> CompareCoffStructure(CoffLayout const& layout,
+                                                                           std::span<std::byte const> served,
+                                                                           std::span<std::byte const> fresh)
     {
-        TouchedSections touched;
-        for (auto const offset: offsets)
+        auto const left = ReadCoffStructure(layout, served);
+        auto const right = ReadCoffStructure(layout, fresh);
+        if (!left.has_value() || !right.has_value())
+            return std::nullopt;
+
+        StructuralDifference found;
+        if (left->sections.size() != right->sections.size())
         {
-            auto const hit = std::ranges::find_if(sections, [offset](ObjectSection const& section) {
-                return offset >= section.at && offset < section.at + section.size;
-            });
-            if (hit == sections.end())
-            {
-                touched.anyOutside = true;
-                continue;
-            }
-            if (std::ranges::find(touched.names, hit->name) == touched.names.end())
-                touched.names.push_back(hit->name);
+            found.shape = std::format("the cached object has {} section(s) where this compile produces {}",
+                                      left->sections.size(),
+                                      right->sections.size());
+            return found;
         }
-        return touched;
+
+        auto headerFields = std::array { CoffField { .at = layout.timeDateStampAt, .width = 4 },
+                                         CoffField { .at = layout.symbolPointerAt, .width = 4 } };
+        std::ranges::sort(headerFields, {}, &CoffField::at);
+        if (!EqualOutside(left->header, right->header, headerFields))
+            found.elsewhere.emplace_back("the file header");
+
+        std::vector<bool> pathRecord;
+        pathRecord.reserve(right->sections.size());
+        for (auto const index: std::views::iota(std::size_t { 0 }, right->sections.size()))
+        {
+            auto const& mine = left->sections[index];
+            auto const& theirs = right->sections[index];
+            auto const path = IsPathRecord(theirs.name);
+            pathRecord.push_back(path);
+            auto const headerSame = path ? EqualOutside(mine.header, theirs.header, PathRecordHeaderFields)
+                                         : EqualOutside(mine.header, theirs.header, PlacementFields);
+            auto const contentsSame = std::ranges::equal(mine.data, theirs.data)
+                                      && std::ranges::equal(mine.relocations, theirs.relocations)
+                                      && std::ranges::equal(mine.lineNumbers, theirs.lineNumbers);
+            // A path record's header differing in what its contents do NOT decide -- its
+            // name, its characteristics -- is not a path-record difference: the name tested
+            // above is the FRESH one, and a served section of another name or kind at this
+            // index must not borrow it.
+            if (path && !headerSame)
+                found.elsewhere.push_back(std::format("the section header of {}", theirs.name));
+            auto const differs = path ? !contentsSame : (!headerSame || !contentsSame);
+            if (differs && std::ranges::find(found.sections, theirs.name) == found.sections.end())
+                found.sections.push_back(theirs.name);
+        }
+
+        if (!SymbolsEqual(layout, left->symbols, right->symbols, pathRecord))
+            found.elsewhere.emplace_back("the symbol table");
+        if (!std::ranges::equal(left->strings, right->strings))
+            found.elsewhere.emplace_back("the string table");
+        return found;
     }
 
     /// Render @p names as `a, b and c`.
     /// @param names What to join; never empty.
     /// @return The rendered list.
-    [[nodiscard]] std::string JoinNames(std::vector<std::string> const& names)
+    template <typename Name>
+    [[nodiscard]] std::string JoinNames(std::vector<Name> const& names)
     {
         std::string out;
         for (auto const index: std::views::iota(std::size_t { 0 }, names.size()))
@@ -149,78 +317,59 @@ namespace
         return out;
     }
 
-    /// Say where two images of the same length differ, as well as can be told.
+    /// Say where two differing images differ, as well as can be told, and which kind of
+    /// difference it is.
     ///
-    /// @param layout The layout both were read by, or null when neither is COFF.
+    /// @param layout The fresh image's layout, or null when it is not COFF.
     /// @param served The cache's bytes.
     /// @param fresh The compiler's bytes.
-    /// @param offsets Where they differ; never empty.
-    /// @return A sentence naming the difference.
-    [[nodiscard]] std::string DescribeDifference(CoffLayout const* layout,
-                                                 std::span<std::byte const> served,
-                                                 std::span<std::byte const> fresh,
-                                                 DifferenceMap const& difference)
+    /// @param difference Where same-length images differ by offset, the clock already
+    ///        removed; disengaged when the lengths differ.
+    /// @return `PathRecordsOnly` or `Different`, with a sentence naming the difference.
+    [[nodiscard]] ObjectComparisonResult DescribeDifference(CoffLayout const* layout,
+                                                            std::span<std::byte const> served,
+                                                            std::span<std::byte const> fresh,
+                                                            std::optional<DifferenceMap> const& difference)
     {
-        auto const& offsets = difference.offsets;
-        // Not `const`: it is returned by value on three paths, and constness would
-        // turn each of those into a copy.
-        //
-        // "at least" when the scan was cut short. A capped count rendered as a total
-        // is a precise-looking wrong number, in the one message this feature exists
-        // to produce.
-        auto positions = std::format("{}{} differing byte(s), first at offset {}",
-                                     difference.truncated ? "at least " : "",
-                                     offsets.size(),
-                                     offsets.front());
+        // Where the bytes differ, by offset, for images of one length; for two lengths,
+        // the lengths. "at least" when the offset scan was cut short: a capped count
+        // rendered as a total is a precise-looking wrong number.
+        auto const positions =
+            difference.has_value()
+                ? std::format("{}{} differing byte(s), first at offset {}",
+                              difference->truncated ? "at least " : "",
+                              difference->offsets.size(),
+                              difference->offsets.front())
+                : std::format("the cached object is {} bytes where this compile produces {}", served.size(), fresh.size());
+        auto const different = [](std::string detail) {
+            return ObjectComparisonResult { .outcome = ObjectComparison::Different, .detail = std::move(detail) };
+        };
         if (layout == nullptr)
-            return positions;
+            return different(positions);
 
-        // The served image's own section COUNT, only when it disagrees: a section that
-        // appeared or vanished is a different shape of wrongness from a section whose
-        // contents changed, and the two are fixed in different places. A count rather
-        // than a walk, because a count is all this asks -- and on a `/Gy` object a walk
-        // is one heap-allocated name per function.
-        // Spelled as a statement rather than as `cond ? SectionCount(...) : std::nullopt`.
-        // GCC 14 at -O3 inlines that ternary far enough to report the disengaged arm as
-        // `-Werror=maybe-uninitialized` inside `<optional>`'s own `operator!=`, and clang
-        // emits nothing at any level -- the second-compiler class this project's gate
-        // exists for. Fixed at the source, since the rule here is never to silence.
-        std::optional<std::uint64_t> servedCount;
-        if (IsConsistentCoff(*layout, served))
-            servedCount = CoffSectionCount(*layout, served);
-        auto const freshCount = CoffSectionCount(*layout, fresh);
-        if (servedCount != freshCount)
-            return std::format("the cached object has {} section(s) where this compile produces {}",
-                               servedCount.has_value() ? std::format("{}", *servedCount) : "an unreadable number of",
-                               freshCount.has_value() ? std::format("{}", *freshCount) : "an unreadable number");
+        auto const structure = CompareCoffStructure(*layout, served, fresh);
+        if (!structure.has_value())
+            return different(positions);
+        if (structure->shape.has_value())
+            return different(*structure->shape);
 
-        auto const sections = CoffSections(*layout, fresh);
-        if (sections.empty())
-            return positions;
+        auto const& sections = structure->sections;
+        auto const& elsewhere = structure->elsewhere;
+        // The one route to the verdict, and every region was compared to reach it: the
+        // headers, every section's data, relocations and line numbers, the symbol and
+        // string tables. The offset scan's budget plays no part, so a long difference in
+        // `.debug$S` cannot push a `.text$mn` one out of sight.
+        if (!sections.empty() && elsewhere.empty() && std::ranges::all_of(sections, IsPathRecord))
+            return { .outcome = ObjectComparison::PathRecordsOnly,
+                     .detail = std::format("the two differ only in {}, the debug records and checksum of where the "
+                                           "compile happened; code, data, relocations and symbols are identical",
+                                           JoinNames(sections)) };
 
-        auto const touched = SectionsTouchedBy(sections, offsets);
-        if (touched.names.empty())
-            return std::format("{}, outside every section (the header or the symbol table)", positions);
-
-        // A TRUNCATED list cannot support this conclusion, because the conclusion is a
-        // claim about bytes nobody looked at. `.debug$S` precedes `.text$mn` in a `cl`
-        // object and carries the whole of `/Z7`'s debug info, which a launcher-active
-        // build forces -- so a genuinely stale object can differ there by more than the
-        // budget and have its `.text$mn` difference fall off the end. The operator
-        // would then be told the code is identical and sent to hunt for a checkout that
-        // is not the problem. Refused rather than hedged: this sentence is only worth
-        // printing when it is certain.
-        auto const onlyPathRecords =
-            !difference.truncated && !touched.anyOutside && std::ranges::all_of(touched.names, [](auto const& name) {
-                return std::ranges::find(PathRecordSections, name) != PathRecordSections.end();
-            });
-        if (onlyPathRecords)
-            return std::format("{} -- which record WHERE the compile happened, not what it compiled. The cached "
-                               "object was built at a different path, in another checkout or on another machine "
-                               "(its code and data are identical)",
-                               JoinNames(touched.names));
-
-        return std::format("{}, in {}", positions, JoinNames(touched.names));
+        std::vector<std::string> places { sections };
+        places.insert(places.end(), elsewhere.begin(), elsewhere.end());
+        if (places.empty())
+            return different(std::format("{}, outside every header, section and table", positions));
+        return different(std::format("{}, in {}", positions, JoinNames(places)));
     }
 } // namespace
 
@@ -234,17 +383,18 @@ ObjectComparisonResult CompareObjectImages(std::span<std::byte const> served, st
     // blind spot. Deciding from the served image instead would let a damaged or
     // foreign object talk the verifier out of answering, which is the same silence
     // by another route.
-    // Before any layout question, because it does not need one: two files of
+    auto const* layout = ChooseCoffLayout(fresh);
+
+    // Before the `/bigobj` refusal, because it does not need a layout: two files of
     // different lengths are not the same compile whatever format they are in, and
     // answering `Unsupported` here would throw away unambiguous evidence of a wrong
     // object -- a truncated cache entry on a toolchain this build cannot lay out
     // would then be reported as "cannot verify" rather than as the finding it is.
+    // Where the layout IS known, the structure still places the difference (#1787):
+    // a hit from another checkout differs in length whenever the roots do.
     if (served.size() != fresh.size())
-        return { .outcome = ObjectComparison::Different,
-                 .detail = std::format(
-                     "the cached object is {} bytes where this compile produces {}", served.size(), fresh.size()) };
+        return DescribeDifference(layout, served, fresh, std::nullopt);
 
-    auto const* layout = ChooseCoffLayout(fresh);
     if (layout == nullptr && HasBigObjSignature(fresh))
         return { .outcome = ObjectComparison::Unsupported,
                  .detail = "this compiler writes an MSVC object format this build cannot lay out, so the clock it "
@@ -254,11 +404,6 @@ ObjectComparisonResult CompareObjectImages(std::span<std::byte const> served, st
 
     // Drop the one normalised region, and only it. A difference reaching past it is a
     // finding -- see PathRecordSections for why that includes the path records.
-    //
-    // Dropped BEFORE the description as well as before the decision, because the
-    // clock lies in the header rather than in any section: left in, it made every
-    // difference look as though it reached outside the sections, which suppressed the
-    // classification that tells a foreign build path from stale code.
     if (layout != nullptr)
     {
         auto const stampAt = layout->timeDateStampAt;
@@ -272,7 +417,7 @@ ObjectComparisonResult CompareObjectImages(std::span<std::byte const> served, st
         return { .outcome = ObjectComparison::EquivalentApartFromVolatile,
                  .detail = "the compiler's timestamp, which every MSVC-family driver stamps into the object header" };
 
-    return { .outcome = ObjectComparison::Different, .detail = DescribeDifference(layout, served, fresh, difference) };
+    return DescribeDifference(layout, served, fresh, difference);
 }
 
 } // namespace Pace::Cc

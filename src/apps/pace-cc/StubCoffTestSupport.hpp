@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <Pace/Core/Bytes.hpp>
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -58,6 +60,14 @@ enum class StubLayout : std::uint8_t
 /// A COFF section header is forty bytes in both layouts.
 inline constexpr std::size_t StubSectionHeaderSize = 40;
 
+/// Bytes one symbol record -- primary or auxiliary -- occupies.
+/// @param layout Which layout.
+/// @return 18, or 20 on `/bigobj`.
+[[nodiscard]] constexpr std::size_t StubSymbolRecordSize(StubLayout layout) noexcept
+{
+    return layout == StubLayout::BigObj ? 20U : 18U;
+}
+
 /// How many symbol records a stub carries.
 inline constexpr std::size_t StubSymbolCount = 2;
 
@@ -79,29 +89,111 @@ inline void PutLe(std::vector<std::byte>& bytes, std::size_t at, std::size_t wid
         bytes[at + index] = static_cast<std::byte>((value >> (8U * index)) & 0xFFU);
 }
 
-/// Build a structurally valid COFF object.
+/// One section of a detailed stub object: everything a structural comparison reads.
+struct StubCoffSection
+{
+    std::string name;
+    std::string data;
+    /// Raw relocation records, ten bytes each, written after the data.
+    std::string relocations;
+    /// `Characteristics`. With `IMAGE_SCN_LNK_NRELOC_OVFL` set, `NumberOfRelocations` is
+    /// written saturated and the first record must carry the real count.
+    std::uint32_t characteristics {};
+    /// `SizeOfRawData` for a section with NO data in the file -- `.bss`. Ignored when
+    /// `data` is not empty.
+    std::uint32_t uninitializedSize {};
+};
+
+/// `IMAGE_SCN_LNK_NRELOC_OVFL`.
+inline constexpr std::uint32_t StubRelocationOverflow = 0x01000000;
+
+/// One relocation record.
+/// @param virtualAddress `VirtualAddress` -- or, for an overflowed table's first record, the count.
+/// @param symbol `SymbolTableIndex`.
+/// @param type `Type`.
+/// @return The ten bytes.
+[[nodiscard]] inline std::string StubRelocation(std::uint32_t virtualAddress, std::uint32_t symbol, std::uint16_t type)
+{
+    std::vector<std::byte> bytes(10, std::byte { 0 });
+    PutLe(bytes, 0, 4, virtualAddress);
+    PutLe(bytes, 4, 4, symbol);
+    PutLe(bytes, 8, 2, type);
+    return std::string { AsStringView(bytes) };
+}
+
+/// One primary symbol record, at @p layout's width.
+/// @param name Up to eight characters.
+/// @param sectionNumber `SectionNumber`, 1-based.
+/// @param storageClass `StorageClass`.
+/// @param auxCount `NumberOfAuxSymbols`.
+/// @param layout Which layout.
+/// @return The record.
+[[nodiscard]] inline std::string StubSymbol(std::string_view name,
+                                            std::int32_t sectionNumber,
+                                            std::uint8_t storageClass,
+                                            std::uint8_t auxCount,
+                                            StubLayout layout = StubLayout::Standard)
+{
+    auto const big = layout == StubLayout::BigObj;
+    std::vector<std::byte> bytes(StubSymbolRecordSize(layout), std::byte { 0 });
+    std::ranges::transform(name | std::views::take(8), bytes.begin(), [](char c) { return static_cast<std::byte>(c); });
+    PutLe(bytes, 12, big ? 4 : 2, static_cast<std::uint32_t>(sectionNumber));
+    PutLe(bytes, big ? 18 : 16, 1, storageClass);
+    PutLe(bytes, big ? 19 : 17, 1, auxCount);
+    return std::string { AsStringView(bytes) };
+}
+
+/// One section-definition auxiliary record, at @p layout's width.
+/// @param length `Length`.
+/// @param checksum `CheckSum`.
+/// @param number `Number` (the associated section).
+/// @param selection `Selection`.
+/// @param layout Which layout.
+/// @return The record.
+[[nodiscard]] inline std::string StubSectionAux(std::uint32_t length,
+                                                std::uint32_t checksum,
+                                                std::uint16_t number,
+                                                std::uint8_t selection,
+                                                StubLayout layout = StubLayout::Standard)
+{
+    std::vector<std::byte> bytes(StubSymbolRecordSize(layout), std::byte { 0 });
+    PutLe(bytes, 0, 4, length);
+    PutLe(bytes, 8, 4, checksum);
+    PutLe(bytes, 12, 2, number);
+    PutLe(bytes, 14, 1, selection);
+    return std::string { AsStringView(bytes) };
+}
+
+/// Build a structurally valid COFF object with relocations and a symbol table.
 ///
-/// @param sections The sections, in file order.
+/// Each section's data, then its relocations, in table order; then the symbol records;
+/// then the string table, last, opening with its own size.
+/// @param sections The sections, in table order.
+/// @param symbols The symbol table's records, primary and auxiliary, each at the layout's width.
 /// @param timestamp What to put in `TimeDateStamp`.
 /// @param layout Which header layout to write.
 /// @param version The `/bigobj` version field; ignored for the standard layout.
 /// @return The image.
-[[nodiscard]] inline std::vector<std::byte> BuildCoff(std::vector<StubSection> const& sections,
-                                                      std::uint32_t timestamp,
-                                                      StubLayout layout = StubLayout::Standard,
-                                                      std::uint16_t version = 2)
+[[nodiscard]] inline std::vector<std::byte> BuildCoffDetailed(std::vector<StubCoffSection> const& sections,
+                                                              std::vector<std::string> const& symbols,
+                                                              std::uint32_t timestamp,
+                                                              StubLayout layout = StubLayout::Standard,
+                                                              std::uint16_t version = 2)
 {
     auto const big = layout == StubLayout::BigObj;
     auto const tableAt = StubHeaderSize(layout);
-    auto const symbolRecord = big ? std::size_t { 20 } : std::size_t { 18 };
     auto const dataAt = tableAt + (StubSectionHeaderSize * sections.size());
 
     std::size_t payload = 0;
     for (auto const& section: sections)
-        payload += section.data.size();
+        payload += section.data.size() + section.relocations.size();
+    std::size_t symbolBytes = 0;
+    for (auto const& symbol: symbols)
+        symbolBytes += symbol.size();
 
     auto const symbolsAt = dataAt + payload;
-    auto const stringsAt = symbolsAt + (symbolRecord * StubSymbolCount);
+    auto const stringsAt = symbolsAt + symbolBytes;
+    auto const symbolCount = symbolBytes / StubSymbolRecordSize(layout);
 
     // A name longer than the eight-byte field is spelled `/<offset>` into the string
     // table, the way a compiler writes `.debug_info` -- so a reader that does not
@@ -123,6 +215,11 @@ inline void PutLe(std::vector<std::byte>& bytes, std::size_t at, std::size_t wid
     // The string table opens with its own size, INCLUDING those four bytes, and is
     // the last thing in the file -- which is what makes a truncated object detectable.
     std::vector<std::byte> image(stringsAt + 4 + longNames.size(), std::byte { 0 });
+    auto const put = [&image](std::size_t at, std::string_view bytes) {
+        std::ranges::transform(bytes, std::next(image.begin(), static_cast<std::ptrdiff_t>(at)), [](char c) {
+            return static_cast<std::byte>(c);
+        });
+    };
 
     if (big)
     {
@@ -133,7 +230,7 @@ inline void PutLe(std::vector<std::byte>& bytes, std::size_t at, std::size_t wid
         PutLe(image, 8, 4, timestamp);
         PutLe(image, 44, 4, sections.size());
         PutLe(image, 48, 4, symbolsAt);
-        PutLe(image, 52, 4, StubSymbolCount);
+        PutLe(image, 52, 4, symbolCount);
     }
     else
     {
@@ -141,7 +238,7 @@ inline void PutLe(std::vector<std::byte>& bytes, std::size_t at, std::size_t wid
         PutLe(image, 2, 2, sections.size());
         PutLe(image, 4, 4, timestamp);
         PutLe(image, 8, 4, symbolsAt);
-        PutLe(image, 12, 4, StubSymbolCount);
+        PutLe(image, 12, 4, symbolCount);
         PutLe(image, 16, 2, 0);
         PutLe(image, 18, 2, 0);
     }
@@ -151,22 +248,54 @@ inline void PutLe(std::vector<std::byte>& bytes, std::size_t at, std::size_t wid
     {
         auto const at = tableAt + (StubSectionHeaderSize * index);
         auto const& section = sections[index];
-        std::ranges::transform(fieldNames[index] | std::views::take(8),
-                               std::next(image.begin(), static_cast<std::ptrdiff_t>(at)),
-                               [](char c) { return static_cast<std::byte>(c); });
-        PutLe(image, at + 16, 4, section.data.size());
+        put(at, std::string_view { fieldNames[index] }.substr(0, 8));
+        PutLe(image, at + 16, 4, section.data.empty() ? section.uninitializedSize : section.data.size());
         PutLe(image, at + 20, 4, section.data.empty() ? 0 : cursor);
-        std::ranges::transform(section.data, std::next(image.begin(), static_cast<std::ptrdiff_t>(cursor)), [](char c) {
-            return static_cast<std::byte>(c);
-        });
+        put(cursor, section.data);
         cursor += section.data.size();
+        if (!section.relocations.empty())
+        {
+            PutLe(image, at + 24, 4, cursor);
+            auto const overflowed = (section.characteristics & StubRelocationOverflow) != 0;
+            PutLe(image, at + 32, 2, overflowed ? 0xFFFF : section.relocations.size() / 10);
+            put(cursor, section.relocations);
+            cursor += section.relocations.size();
+        }
+        PutLe(image, at + 36, 4, section.characteristics);
+    }
+
+    for (auto const& symbol: symbols)
+    {
+        put(cursor, symbol);
+        cursor += symbol.size();
     }
 
     PutLe(image, stringsAt, 4, 4 + longNames.size());
-    std::ranges::transform(longNames, std::next(image.begin(), static_cast<std::ptrdiff_t>(stringsAt + 4)), [](char c) {
-        return static_cast<std::byte>(c);
-    });
+    put(stringsAt + 4, longNames);
     return image;
+}
+
+/// Build a structurally valid COFF object: data only, no relocations, and
+/// `StubSymbolCount` empty symbol records.
+///
+/// @param sections The sections, in file order.
+/// @param timestamp What to put in `TimeDateStamp`.
+/// @param layout Which header layout to write.
+/// @param version The `/bigobj` version field; ignored for the standard layout.
+/// @return The image.
+[[nodiscard]] inline std::vector<std::byte> BuildCoff(std::vector<StubSection> const& sections,
+                                                      std::uint32_t timestamp,
+                                                      StubLayout layout = StubLayout::Standard,
+                                                      std::uint16_t version = 2)
+{
+    std::vector<StubCoffSection> detailed;
+    std::ranges::transform(sections, std::back_inserter(detailed), [](StubSection const& section) {
+        return StubCoffSection {
+            .name = section.name, .data = section.data, .relocations = {}, .characteristics = 0, .uninitializedSize = 0
+        };
+    });
+    std::vector<std::string> const symbols(StubSymbolCount, std::string(StubSymbolRecordSize(layout), '\0'));
+    return BuildCoffDetailed(detailed, symbols, timestamp, layout, version);
 }
 
 /// Where `BuildCoff` puts the first byte of the first section's DATA.

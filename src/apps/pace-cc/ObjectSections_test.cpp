@@ -70,18 +70,18 @@ TEST_CASE("A /bigobj COFF object is walked by its own layout", "[launcher][objec
     CHECK(NamesOf(Testing::Unwrap(laidOut)) == std::vector<std::string> { ".drectve", ".debug$S", ".text$mn", ".chks64" });
 }
 
-TEST_CASE("A COFF section claiming data past the end refuses the strict walk and not the lenient one", "[launcher][object]")
+TEST_CASE("A COFF section claiming data past the end refuses both strict walks", "[launcher][object]")
 {
     auto image = BuildCoff({ { .name = ".rdata", .data = "RDATA" }, { .name = ".text", .data = "CODE" } }, 1000);
     // The second section's size field, made to run off the end of the file.
     PutLe(image, StubHeaderSize(StubLayout::Standard) + StubSectionHeaderSize + 16, 4, 0x7FFF'FFFF);
     CHECK_FALSE(ReadObjectSections(image).has_value());
 
+    // The header itself is consistent, so a layout is chosen -- and the structural walk
+    // still refuses, rather than handing a comparison a list with a section missing.
     auto const* layout = ChooseCoffLayout(image);
     REQUIRE(layout != nullptr);
-    auto const lenient = CoffSections(*layout, image);
-    REQUIRE(lenient.size() == 1);
-    CHECK(lenient.front().name == ".rdata");
+    CHECK_FALSE(ReadCoffStructure(*layout, image).has_value());
 }
 
 TEST_CASE("An ELF object is walked in both classes and both byte orders", "[launcher][object]")

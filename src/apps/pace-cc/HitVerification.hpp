@@ -7,7 +7,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -76,7 +78,24 @@ enum class HitVerdict : std::uint8_t
     /// back, but a source this compiler rejects did not produce it, so this is evidence against
     /// the entry -- never the `Inconclusive` it was folded into, which tallied it as a hit.
     FreshCompileFailed,
+    /// Compiled again, and the objects differ ONLY in the records of where the compile
+    /// happened, which name this checkout in the fresh object and not in the served one: a
+    /// hit built in another checkout or on another machine, which the cache serves across
+    /// checkouts by design (#203). Still a verify mismatch -- the build links the fresh
+    /// object -- but never reported as a WRONG OBJECT: 171 of 172 verified hits over a
+    /// second checkout read that way (#1787), which made the line useless for finding the
+    /// real ones.
+    ///
+    /// Reached only with BOTH witnesses: the fresh records name this checkout (so paths are
+    /// recorded at all -- under `/pathmap` they are not, and a difference there is content)
+    /// and the served ones do not (so it was not built here, which would make it stale).
+    ForeignBuildPath,
 };
+
+/// Whether an object's DEBUG records name this compile's checkout --
+/// `DebugRecordsNameCheckout`, bound to the checkout. Injected so this file needs no
+/// checkout, and so a test can answer it.
+using CheckoutWitness = std::function<bool(std::span<std::byte const>)>;
 
 /// Verification is off; no hit is checked.
 inline constexpr unsigned VerificationOff = 0;
@@ -151,9 +170,29 @@ struct HitComparison
 /// @param served What the cache put on disk.
 /// @param fresh What the compiler just produced, at the same path the served object
 ///        occupied -- which is what keeps the driver's path records out of the
-///        comparison without anything having to overlook them.
+///        comparison for a hit produced HERE, without anything having to overlook them.
+/// @param namesCheckout Whether an object's debug records name this checkout; asked of
+///        both objects only when they differ in nothing else (`JudgePathRecordDifference`).
+///        EMPTY when both objects were compiled here -- the self-reproduction check of
+///        `ConfirmMismatch` -- so a path-record difference is a plain `Mismatched` rather
+///        than one judged against a "cached" object that is not one.
 /// @return The verdict, plus a sentence naming what it turned on.
-[[nodiscard]] HitComparison CompareObjectFiles(std::filesystem::path const& served, std::filesystem::path const& fresh);
+[[nodiscard]] HitComparison CompareObjectFiles(std::filesystem::path const& served,
+                                               std::filesystem::path const& fresh,
+                                               CheckoutWitness const& namesCheckout);
+
+/// What objects differing ONLY in their path records mean for this hit (#1787).
+///
+/// A hit built elsewhere when the fresh records name this checkout and the served ones do
+/// not. Otherwise a `Mismatched` that says why it is not one: served records naming this
+/// checkout were written HERE, so the entry is stale -- a blank line moved the line tables,
+/// say -- and fresh records naming nothing mean paths are not recorded at all, so a
+/// difference in them is content, not place.
+/// @param detail Where the two differ, from the comparison.
+/// @param freshNamesCheckout Whether the fresh object's debug records name this checkout.
+/// @param servedNamesCheckout Whether the served object's do.
+/// @return `ForeignBuildPath`, or `Mismatched` carrying the reason it is not one.
+[[nodiscard]] HitComparison JudgePathRecordDifference(std::string detail, bool freshNamesCheckout, bool servedNamesCheckout);
 
 /// Whether a served object that differed from a fresh compile is wrong, or the compiler
 /// simply does not reproduce itself (#1758).

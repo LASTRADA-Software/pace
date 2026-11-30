@@ -63,6 +63,13 @@ enum class Outcome : std::uint8_t
     /// have produced it, which is strong evidence the entry is wrong -- never the "inconclusive"
     /// hit it was tallied as.
     VerifyFailed,
+    /// Served, compiled again by `PACE_VERIFY`, and the two differed ONLY in the records of
+    /// where each was compiled, the served one's naming another checkout (#1787). The build
+    /// used the fresh object, so it is not a `Hit`; and the cache's object was not wrong --
+    /// it is shared across checkouts by design (#203) -- so it is not a `VerifyMismatch`
+    /// either, which `--show-stats` reports as WRONG OBJECT SERVED. 171 of 172 verified hits
+    /// over a second checkout were this, and counted as wrong objects they buried the real one.
+    VerifyCrossCheckout,
 };
 
 /// @param outcome The outcome to name.
@@ -75,7 +82,8 @@ enum class Outcome : std::uint8_t
 /// a mismatch changes the answer: an unsampled, matching, inconclusive or unsupported
 /// verification leaves the served object in place, and that is a hit.
 /// @param verdict What `PACE_VERIFY` found, or `NotChecked`.
-/// @return `VerifyMismatch` for a rejected hit; `Hit` otherwise.
+/// @return `VerifyMismatch` for a rejected hit, `VerifyCrossCheckout` for one built in another
+///         checkout, `VerifyFailed` for one whose fresh compile failed; `Hit` otherwise.
 [[nodiscard]] Outcome OutcomeOfServedHit(HitVerdict verdict) noexcept;
 
 /// What the launcher did about DISTRIBUTION on one compile — an axis of its own,
