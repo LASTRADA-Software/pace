@@ -689,6 +689,30 @@ TEST_CASE("An object whose strings cannot be read as bytes is bound", "[launcher
         CHECK(ScanForRoots(BuildCoff({ { .name = ".pdata", .data = std::string { "\x78\x01\x00\x00", 4 } } }, 1000), roots)
                   .binding
               == RootBinding::Portable);
+        // `cl`'s one-constant `.rdata` COMDATs (#1786): the string `"x^2"` and a double whose
+        // low bytes are `78 9C`, each measured binding a real object to its checkout. Every
+        // `$` grouping is the same section to the linker. And a `.rdata` naming the root is
+        // still found -- the exemption is from the sniff, never from the scan.
+        struct RdataRow
+        {
+            std::string_view name;
+            std::string data;
+            RootBinding expected;
+        };
+        auto const rdataRows = std::to_array<RdataRow>({
+            { .name = ".rdata", .data = std::string { "x^2\0", 4 }, .expected = RootBinding::Portable },
+            { .name = ".rdata",
+              .data = std::string { "\x78\x9C\x00\x00\x00\x00\xF0\x3F", 8 },
+              .expected = RootBinding::Portable },
+            { .name = ".rdata$r", .data = std::string { "\x78\xDA\x01\x02", 4 }, .expected = RootBinding::Portable },
+            { .name = ".rdata", .data = "/home/ci/checkout-a/tu.cpp", .expected = RootBinding::Bound },
+        });
+        for (auto const& row: rdataRows)
+        {
+            INFO(row.name << " opening " << static_cast<int>(static_cast<unsigned char>(row.data.front())));
+            CHECK(ScanForRoots(BuildCoff({ { .name = std::string { row.name }, .data = row.data } }, 1000), roots).binding
+                  == row.expected);
+        }
         CHECK(ScanForRoots(
                   BuildMachO64(
                       { { .name = "__cstring", .data = std::string { "\x28\xB5\x2F\xFD\x00", 5 }, .segment = "__TEXT" } }),

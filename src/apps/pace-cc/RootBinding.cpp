@@ -158,7 +158,7 @@ namespace
     /// point: a section nobody anticipated is scanned, which costs at most a miss. Not
     /// keyed on the format, because no two formats spell these names alike -- a COFF
     /// object cannot carry a `__DWARF,` section, nor ELF a `.chks64`.
-    constexpr std::array<SectionRule, 24> SectionRules { {
+    constexpr std::array<SectionRule, 25> SectionRules { {
         // COFF CodeView (`.debug$S`, `.debug$T`, ...) and DWARF in every format that
         // names it with a leading dot.
         { .prefix = ".debug", .role = SectionRole::Debug },
@@ -205,6 +205,20 @@ namespace
         { .prefix = ".rodata.str", .role = SectionRole::Records, .tail = NameTail::Digit },
         { .prefix = "__TEXT,__cstring", .role = SectionRole::Records },
         { .prefix = "__TEXT,__literal", .role = SectionRole::Records },
+        // COFF read-only data, whole and with every `$` grouping (#1786). `cl` gives each
+        // string literal and floating-point constant a COMDAT `.rdata` section of its own,
+        // so its opening bytes are one constant: `"x^2"` opens `78 5E`, and a double whose
+        // low bytes are `78 9C` opens with zlib's default header. Measured binding an
+        // object with no compressed data in it at all.
+        //
+        // Exempting it from the header sniff gives up nothing the sniff could catch. Bytes
+        // the SOURCE wrote are in the preprocessed text, so two checkouts sharing a key wrote
+        // the same bytes, and serving one's object to the other is right whatever they encode.
+        // A checkout path reaches `.rdata` only through the COMPILER -- `__FILE__`,
+        // `source_location`, `assert` -- and lands there uncompressed, where this scan still
+        // reads it: COFF has no compressed-section flag and no MSVC-family driver compresses
+        // read-only data. ELF and Mach-O never spell `.rdata`.
+        { .prefix = ".rdata", .role = SectionRole::Records },
     } };
 
     /// A compression format recognised by the bytes a section OPENS with.
