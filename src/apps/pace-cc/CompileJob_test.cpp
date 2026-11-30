@@ -1230,8 +1230,8 @@ TEST_CASE("A plain MSVC Debug compile is dispatched whole to a cl worker", "[com
         "-c",
         R"(C:\deps\core-cpp\src\core\net\SocketAddress.cpp)",
     };
-    auto const cmd = ParseCommand(argv);
-    REQUIRE(cmd.parsedOk);
+    auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
+    REQUIRE(cmd.ParsedOk());
 
     auto const remote = RemoteCompileArgs(cmd, argv, {});
     INFO("the launcher refused: " << remote.error_or(""));
@@ -1246,8 +1246,8 @@ TEST_CASE("A plain MSVC Debug compile is dispatched whole to a cl worker", "[com
         // The other two members that decide warnings on the worker, spliced into the same line.
         auto withTemplates = argv;
         withTemplates.insert(withTemplates.begin() + 9, "/external:templates-");
-        auto const parsed = ParseCommand(withTemplates);
-        REQUIRE(parsed.parsedOk);
+        auto const parsed = ParseCommand(withTemplates, SlashArguments::OptionsOnly);
+        REQUIRE(parsed.ParsedOk());
         auto const forwarded = RemoteCompileArgs(parsed, withTemplates, {});
         REQUIRE(forwarded.has_value());
         std::string line;
@@ -1299,8 +1299,8 @@ TEST_CASE("A clang-cl unit with a SYSTEM include directory is dispatched, and th
         "--",
         R"(C:\deps\core-cpp\src\a.cpp)",
     };
-    auto const cmd = ParseCommand(argv);
-    REQUIRE(cmd.parsedOk);
+    auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
+    REQUIRE(cmd.ParsedOk());
 
     // The client's own preprocess still resolves headers there: that is what marks them system.
     CHECK(std::ranges::contains(PreprocessCommand(cmd, argv), R"(-imsvcC:\deps\core-cpp\src)"));
@@ -1380,8 +1380,8 @@ TEST_CASE("What a clang object records about where it was built travels, and not
         "--",
         R"(C:\src\a.cpp)",
     };
-    auto const cmd = ParseCommand(argv);
-    REQUIRE(cmd.parsedOk);
+    auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
+    REQUIRE(cmd.ParsedOk());
     auto const remote = RemoteCompileArgs(cmd, argv, {});
     INFO("the launcher refused: " << remote.error_or(""));
     REQUIRE(remote.has_value());
@@ -1415,8 +1415,8 @@ TEST_CASE("An ASan build's line passes a worker whole", "[compile-job]")
                                           "a.cpp",
                                           "-o",
                                           "a.o" };
-    auto const cmd = ParseCommand(argv);
-    REQUIRE(cmd.parsedOk);
+    auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
+    REQUIRE(cmd.ParsedOk());
     auto const remote = RemoteCompileArgs(cmd, argv, "x86_64-pc-linux-gnu");
     REQUIRE(remote.has_value());
     REQUIRE(std::ranges::contains(*remote, "-fsanitize-address-use-after-scope"));
@@ -1668,8 +1668,8 @@ TEST_CASE("A real CMake clang-cl C++23 unit dispatches with every argument accep
         "--",
         R"(D:\Lastrada\src\Toolbox\Diagram.cpp)",
     };
-    auto const cmd = ParseCommand(argv);
-    REQUIRE(cmd.parsedOk);
+    auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
+    REQUIRE(cmd.ParsedOk());
 
     // The client's own construction of the remote line, target pin included.
     auto const remote = RemoteCompileArgs(cmd, argv, "x86_64-pc-windows-msvc19.51.36252");

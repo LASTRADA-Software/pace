@@ -1056,7 +1056,7 @@ class CompilerMarkerProbe: public Cc::IMarkerDiscovery
 {
     if (named != Cc::MarkerDiscoveryRequest)
         return false;
-    if (!cmd.parsedOk || !cmd.wantShowIncludes)
+    if (!cmd.ParsedOk() || !cmd.wantShowIncludes)
         return false;
     return Cc::Overlaps(Cc::DriverOf(cmd.flavor).family, Cc::DriverFamily::Msvc);
 }
@@ -4643,7 +4643,7 @@ int main(int argc, char** argv)
         expansion.has_value() ? std::nullopt : std::optional { expansion.error() };
     std::vector<std::string> const compileArgs = expansion.has_value() ? *std::move(expansion) : args;
 
-    auto const cmd = Cc::ParseCommand(std::span<std::string const> { compileArgs });
+    auto const cmd = Cc::ParseCommand(std::span<std::string const> { compileArgs }, Cc::HostSlashArguments);
 
     // Read ONCE and handed to both questions, because they are two questions about one
     // value: `WantsMarkerProbe` decides whether to pay for a probe, `LoadConfig` decides
@@ -4665,28 +4665,16 @@ int main(int argc, char** argv)
     // never reached it", which is a different fact again.
     record.dispatch = DispatchConfigured(cfg) ? Cc::DispatchOutcome::NotAttempted : Cc::DispatchOutcome::NotConfigured;
 
-    if (!cmd.parsedOk)
+    if (!cmd.ParsedOk())
     {
         // Not a cacheable compile (a link or preprocess-only step). Recording it
         // would dilute the hit rate with lines that were never candidates.
         //
-        // One of those reasons is worth naming, because it is the one that looks
-        // like a defect from outside: a compile that also writes a BMI or a
-        // precompiled header, or uses one under `cl`, is stepped over deliberately,
-        // and an operator watching a module-using build, or a `cl` build with
-        // precompiled headers, get no hits at all deserves to be told why rather than
-        // left to conclude the cache is broken.
-        if (cmd.sideArtefact)
-            Note(record.verbose,
-                 "the compile writes a second artefact (a BMI, a precompiled header or cl's shared /Zi PDB) "
-                 "or uses a precompiled header with cl (/Yu), whose object is tied to the one pch.obj it was "
-                 "compiled against; a cache hit cannot reproduce either, so not cached");
-        if (!cmd.uncacheable.empty())
-            Note(record.verbose, std::format("{}; not cached", cmd.uncacheable));
-        if (cmd.separatedPassThrough)
-            Note(record.verbose,
-                 "a clang-cl pass-through dependency flag (-clang:-MF) carries its value in a separate "
-                 "argument, which the launcher cannot read; spell it fused (-clang:-MF<path>) to cache this compile");
+        // But it is SAID, whichever reason it is (#1785): a compile that lost its source
+        // to an option spelling passed through here in silence, which read from outside
+        // exactly like a cache that never hits. `ParseCommand` records the first reason
+        // that held, from the same list that decided `parsedOk`.
+        Note(record.verbose, Cc::DescribeNotCacheable(cmd));
         // A compile the cache will not hold is still a compile this host runs, so it queues like one.
         return RunPassthrough(record, cfg, cmd, std::span<std::string const> { args });
     }

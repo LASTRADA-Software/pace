@@ -1200,6 +1200,23 @@ same on both — the same defect with no MSVC anywhere near it.
   which headers the text is made of (`IncludeDir`, `ForcedInclude` and
   `PrecompiledHeaderInput` stay; `DroppedFromPreprocess`), so a spelling added to the
   table is dropped by construction rather than by someone remembering the fourth place.
+- **Which argument is the SOURCE is the HOST's question, and the key's spelling is the
+  layout's** ([#1785](https://github.com/LASTRADA-Software/pace/issues/1785)). The parser
+  asked `IsOption` alone, so on a Linux host running msvc-wine's `cl` or clang-cl the
+  absolute source CMake always writes (`/home/u/src/a.cpp`) read as an option, the line had
+  no source, and every such cross build passed through uncached in silence. What the
+  spawned DRIVER reads is a fact about this machine, so `ParseCommand` takes a
+  `SlashArguments` -- `HostSlashArguments` in production, both values in every test -- and
+  under `MayNameAPath` a `/`-led argument with a source suffix is the source unless a `/`
+  spelling the launcher knows claims it (`/U`, `/D`, `/Tc`, `/Tp`, `/o`: clang-cl reads
+  `/Users/x.cpp` as `/U sers/x.cpp` and `/opt/a.cpp` as `/o`, so the model errs NARROW and
+  that compile misses).
+  Everything after `--` is an input, the driver's own rule and CMake's clang-cl rule
+  (`-c -- $in`), and nothing after it is a macro switch for a worker. A source named
+  through joined `/Tp<file>` is refused, never keyed on the line's other source. No key tag
+  moved: these lines were never cached, so no entry changes meaning. Every line that is not
+  cached now records WHICH reason (`NotCacheable`, one ordered list in `ParseCommand`), and
+  `PACE_VERBOSE` says it.
   - **This did not bump `objkey-*` / `manifest-*`, and that is the deliberate half.**
     (The tags now read `v4`, moved by issue #64's manifest half — a different change, for
     a reason this one does not reach; the re-key here rides along in that invalidation

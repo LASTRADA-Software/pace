@@ -64,6 +64,17 @@ pace-kv --storage-max-value=512M
 | `cl` | MSVC | `/Fo` | `/showIncludes` on **stderr** — *unverified, [#825](https://github.com/LASTRADA-Software/pace/issues/825)* |
 | `clang-cl` | MSVC | `/Fo` | `/showIncludes` on **stdout** |
 
+`cl` and `clang-cl` are cached on a Linux or macOS host too — msvc-wine's `cl`, or a
+clang-cl cross build — including the absolute POSIX source CMake writes
+(`/home/u/src/a.cpp`): where the host's own paths open with `/`, such an argument is the
+source unless it begins with a `/` option spelling the launcher knows (`/D`, `/U`, `/Tc`,
+`/Tp`, `/o`): `/Users/me/a.cpp` is `/U` to clang-cl and `/opt/a.cpp` is `/o`, so such a
+source is cached only when it follows `--`, as CMake's clang-cl rule writes it. The
+launcher does not model every clang-cl option, so a path that a different joined option
+claims can still be taken as the source; that compile then fails exactly as it would
+without the launcher. On Windows a leading `/` is always an option. Whenever a line is
+not cached, `PACE_VERBOSE=1` names the reason.
+
 The stream column describes a *compile* run, which is what the replay path
 reproduces. It does not describe the key probe, and nothing keys off it: a
 preprocess-only run moves the notes (clang-cl puts them on stderr under `/EP`,

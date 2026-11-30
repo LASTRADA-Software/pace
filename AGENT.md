@@ -161,7 +161,7 @@ the only place it is written down.
 **[`.agent/rules/compile-cache.md`](.agent/rules/compile-cache.md)** — what the
 launcher's cache key is made of. Before `apps/pace-cc/`, `CompileCache/`.
 - Preprocess KEEPING line markers; the key keeps their line numbers and drops their paths — `/E`, never `/P`.
-- `/` introduces an option only on a Windows layout; on POSIX it starts a path.
+- `/` introduces an option only on a Windows layout; on POSIX it starts a path. Which argument is the SOURCE is the HOST's question (`SlashArguments`).
 - Only machine-independent dependency paths are hashed, and a path is classified
   by what it *resolves to*, never by its spelling. A CPM cache is a ROOT (`<DEPROOT>`, `PACE_DEPS_DIR`).
 - The toolchain headers the key drops are covered by the compiler's *banner*; bare `cl` is its probe (no `--version`).
