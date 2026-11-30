@@ -1757,7 +1757,6 @@ ParsedCommand ParseCommand(std::span<std::string const> argv, SlashArguments sla
     bool sawCompileOnly = false;
     bool preprocessOnly = false;
     bool requestsGnuDepFile = false;
-    bool afterEndOfOptions = false;
     bool sourceThroughSelector = false;
     std::size_t sources = 0;
     std::size_t skipUntil = 0; // index the next iteration must not re-process
@@ -1778,7 +1777,7 @@ ParsedCommand ParseCommand(std::span<std::string const> argv, SlashArguments sla
         // After `--` every argument is an input, which is the driver's own rule and
         // what CMake's clang-cl rule writes before its source (`-c -- $in`) -- so a
         // source there is one whatever it starts with, `/Users/...` included (#1785).
-        if (afterEndOfOptions)
+        if (out.endOfOptions.has_value())
         {
             if (IsSourceSuffix(PathCanon::AsciiLower(a)))
                 sawSource(a);
@@ -1786,7 +1785,7 @@ ParsedCommand ParseCommand(std::span<std::string const> argv, SlashArguments sla
         }
         if (a == EndOfOptions)
         {
-            afterEndOfOptions = true;
+            out.endOfOptions = i + 1; // an index into `argv`, where `args` starts at 1
             continue;
         }
 
@@ -1927,6 +1926,11 @@ ParsedCommand ParseCommand(std::span<std::string const> argv, SlashArguments sla
     return out;
 }
 
+std::size_t OptionsEnd(ParsedCommand const& cmd, std::span<std::string const> argv) noexcept
+{
+    return std::min(cmd.endOfOptions.value_or(argv.size()), argv.size());
+}
+
 std::string DescribeNotCacheable(ParsedCommand const& cmd)
 {
     if (!cmd.notCacheable.has_value())
@@ -2026,7 +2030,10 @@ namespace
         // A selector that cannot be reduced to a language -- one naming a FILE, or an
         // `-x` value with no exact `SourceLanguage` -- is still refused. Refusing costs
         // one local compile; guessing hands back an object nobody asked for.
-        for (auto const i: std::views::iota(std::size_t { 1 }, argv.size()))
+        //
+        // Never past `--`: what follows it is an input, so a source spelled `/Tcache/x.c`
+        // there is the file, not clang-cl's `/Tc`.
+        for (auto const i: std::views::iota(std::size_t { 1 }, OptionsEnd(cmd, argv)))
         {
             // A GNU driver applies `-x` to the inputs AFTER it, and one after the last input
             // has no effect -- `gcc -c x.c -x c++` compiles C (#1697). Reading it anyway handed
@@ -2122,7 +2129,13 @@ std::expected<std::vector<std::string>, std::string> RemoteCompileArgs(ParsedCom
         out.emplace_back(std::format("{}{}", prefix, targetTriple));
 
     std::size_t skipUntil = 1; // argv[0] is the compiler; the worker picks its own
-    for (auto const i: std::views::iota(std::size_t { 1 }, argv.size()))
+    // Up to the end-of-options marker and not past it: CMake's clang-cl rule writes one
+    // before every source (`-c -- $in`), and the marker and the inputs after it belong to
+    // the SOURCE, which never travels. Forwarded, the marker did harm twice over: the
+    // worker's allowlist has no row for it, so every CMake + clang-cl unit came back
+    // refused; and a worker that took it would read the language flags appended below as
+    // input files.
+    for (auto const i: std::views::iota(std::size_t { 1 }, OptionsEnd(cmd, argv)))
     {
         if (i < skipUntil)
             continue;
@@ -2132,14 +2145,6 @@ std::expected<std::vector<std::string>, std::string> RemoteCompileArgs(ParsedCom
         // from a file of its own. Matched by value against the parsed source rather
         // than by position, because a build system is free to put it anywhere.
         if (a == cmd.source)
-            continue;
-
-        // The end-of-options marker, which CMake's clang-cl rule writes before every
-        // source (`-c -- $in`). It belongs to the SOURCE, which never travels, and
-        // forwarded it did harm twice over: the worker's allowlist has no row for it, so
-        // every CMake + clang-cl unit came back refused; and a worker that took it would
-        // read the language flags appended below as input files.
-        if (a == EndOfOptions)
             continue;
 
         // clang-cl's `/Zi` IS `/Z7`, and the worker is told so in the spelling it admits.
@@ -2390,7 +2395,8 @@ std::vector<std::string> DispatchPreprocessCommand(ParsedCommand const& cmd, std
     // No dependency probe: the key's run already reported them, and asking again
     // would make this run write a depfile the caller has no use for.
     std::size_t skipUntil = 1;
-    for (auto const i: std::views::iota(std::size_t { 1 }, argv.size()))
+    auto const end = OptionsEnd(cmd, argv);
+    for (auto const i: std::views::iota(std::size_t { 1 }, end))
     {
         if (i < skipUntil)
             continue;
@@ -2403,6 +2409,8 @@ std::vector<std::string> DispatchPreprocessCommand(ParsedCommand const& cmd, std
         }
         out.emplace_back(a);
     }
+    // After `--` everything is an input and travels verbatim, as in PreprocessCommand.
+    std::ranges::copy(argv.subspan(end), std::back_inserter(out));
     return out;
 }
 
@@ -2430,16 +2438,15 @@ std::expected<std::string, std::string> DispatchedMacroPrologue(ParsedCommand co
     };
 
     auto const introducers = IntroducersOf(driver.family);
+    // Nothing after `--` is a switch: on a POSIX host `/Users/x.cpp` there would otherwise
+    // read as `/U sers/x.cpp` and reach a worker as an `#undef` (#1785). Before `--` the
+    // source is never macro-shaped -- `ParseCommand` takes no `/`-led argument a macro row
+    // claims -- so no second guard is needed here.
+    auto const end = OptionsEnd(cmd, argv);
     std::size_t at = 1;
-    while (at < argv.size())
+    while (at < end)
     {
         std::string_view const arg = argv[at];
-        // Nothing after `--` is a switch: on a POSIX host `/Users/x.cpp` there would
-        // otherwise read as `/U sers/x.cpp` and reach a worker as an `#undef` (#1785).
-        // Before `--` the source is never macro-shaped -- `ParseCommand` takes no `/`-led
-        // argument a macro row claims -- so no second guard is needed here.
-        if (arg == EndOfOptions)
-            break;
         MacroFlag const* row = nullptr;
         std::string_view value;
         if (auto const passed = MatchPassThrough(arg, driver.family); passed.has_value())
@@ -2458,7 +2465,7 @@ std::expected<std::string, std::string> DispatchedMacroPrologue(ParsedCommand co
             if (row != nullptr)
             {
                 value = arg.substr(row->spelling.size());
-                if (value.empty() && at + 1 < argv.size())
+                if (value.empty() && at + 1 < end)
                 {
                     ++at; // the separated spelling: the definition is the next argument
                     value = argv[at];
@@ -2495,8 +2502,9 @@ DepFileRules DepFileRulesOf(ParsedCommand const& cmd, std::span<std::string cons
     };
 
     DepFileRules rules;
+    auto const end = OptionsEnd(cmd, argv); // an input after `--` names no target
     std::size_t at = 1;
-    while (at < argv.size())
+    while (at < end)
     {
         std::string_view const arg = argv[at];
         if (arg == "-MP")
@@ -2506,7 +2514,7 @@ DepFileRules DepFileRulesOf(ParsedCommand const& cmd, std::span<std::string cons
             if (!arg.starts_with(spelling))
                 continue;
             std::string_view value = arg.substr(spelling.size());
-            if (value.empty() && at + 1 < argv.size())
+            if (value.empty() && at + 1 < end)
             {
                 ++at; // the separated spelling: the target is the next argument
                 value = argv[at];
@@ -2574,7 +2582,10 @@ std::vector<std::string> PreprocessCommand(ParsedCommand const& cmd,
     }
 
     std::size_t skipUntil = 1; // argv[0] is the compiler, already emitted
-    for (auto const i: std::views::iota(std::size_t { 1 }, argv.size()))
+    // Options up to the end-of-options marker, the marker included; nothing after it is a
+    // switch, so `/Foobar/unit.cpp` there is the source and not a joined `/Fo` to drop (#1785).
+    auto const end = OptionsEnd(cmd, argv);
+    for (auto const i: std::views::iota(std::size_t { 1 }, end))
     {
         if (i < skipUntil)
             continue;
@@ -2598,6 +2609,7 @@ std::vector<std::string> PreprocessCommand(ParsedCommand const& cmd,
             continue;
         out.emplace_back(a);
     }
+    std::ranges::copy(argv.subspan(end), std::back_inserter(out));
     return out;
 }
 

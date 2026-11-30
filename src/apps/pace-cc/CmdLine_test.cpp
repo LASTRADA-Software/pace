@@ -2887,3 +2887,54 @@ TEST_CASE("A source after -- never reaches a worker as a macro switch", "[dispat
     REQUIRE(prologue.has_value());
     CHECK(*prologue == "#define A 1\n");
 }
+
+TEST_CASE("Where the options end is decided once, by the parse", "[launcher][1785]")
+{
+    std::vector<std::string> const marked { "clang-cl", "/c", "/Fox.obj", "--", "x.cpp" };
+    auto const cmd = ParseUnder(marked, SlashArguments::OptionsOnly);
+    REQUIRE(cmd.endOfOptions.has_value());
+    CHECK(OptionsEnd(cmd, marked) == 3);
+
+    std::vector<std::string> const unmarked { "cl", "/c", "x.cpp", "/Fox.obj" };
+    CHECK(OptionsEnd(ParseUnder(unmarked, SlashArguments::OptionsOnly), unmarked) == unmarked.size());
+    // A command nobody parsed, and arguments shorter than the parse saw, never index past the end.
+    CHECK(OptionsEnd(ParsedCommand {}, unmarked) == unmarked.size());
+    CHECK(OptionsEnd(cmd, std::span<std::string const> { marked }.first(2)) == 2);
+}
+
+TEST_CASE("A source after -- is never read as a language selector", "[dispatch][msvc][1785]")
+{
+    // `/Tcache/x.c` is clang-cl's `/Tc` -- unless it follows `--`, where it is the file. The
+    // dispatched language walk went past `--` and refused the job over it.
+    std::vector<std::string> const argv { "clang-cl", "/c", "/Fox.obj", "--", "/Tcache/x.c" };
+    auto const cmd = ParseUnder(argv, SlashArguments::MayNameAPath);
+    REQUIRE(cmd.ParsedOk());
+    REQUIRE(cmd.source == "/Tcache/x.c");
+    auto const remote = RemoteCompileArgs(cmd, argv, {});
+    INFO((remote.has_value() ? std::string { "dispatched" } : remote.error()));
+    REQUIRE(remote.has_value());
+    CHECK_FALSE(std::ranges::contains(*remote, "/Tcache/x.c"));
+    CHECK_FALSE(std::ranges::contains(*remote, "--"));
+}
+
+TEST_CASE("A source after -- reaches both preprocess lines verbatim", "[launcher][dispatch][msvc][1785]")
+{
+    // `/Foobar/unit.cpp` is clang-cl's joined `/Fo` -- unless it follows `--`, where it is
+    // the file. Both preprocess builders walked past `--` and dropped it as an output
+    // switch, leaving a line with no input at all.
+    std::vector<std::string> const argv { "clang-cl", "/c", "/Foa.obj", "--", "/Foobar/unit.cpp" };
+    auto const cmd = ParseUnder(argv, SlashArguments::MayNameAPath);
+    REQUIRE(cmd.ParsedOk());
+    REQUIRE(cmd.source == "/Foobar/unit.cpp");
+    auto const tail = std::vector<std::string> { "--", "/Foobar/unit.cpp" };
+    auto const endsWithInput = [&tail](std::vector<std::string> const& line) {
+        return line.size() >= tail.size() && std::ranges::equal(std::span { line }.last(tail.size()), tail);
+    };
+    auto const keyed = PreprocessCommand(cmd, argv, {});
+    auto const dispatched = DispatchPreprocessCommand(cmd, argv);
+    CHECK(endsWithInput(keyed));
+    CHECK(endsWithInput(dispatched));
+    // The output switch BEFORE `--` is still dropped from both: only the inputs are verbatim.
+    CHECK_FALSE(std::ranges::contains(keyed, "/Foa.obj"));
+    CHECK_FALSE(std::ranges::contains(dispatched, "/Foa.obj"));
+}

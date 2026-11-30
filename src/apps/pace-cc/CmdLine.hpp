@@ -913,6 +913,10 @@ struct ParsedCommand
     /// Why the line is not a cacheable compile, or nothing when it is -- the one record of
     /// that fact, which `ParsedOk()` reads. A command nobody parsed is not cacheable.
     std::optional<NotCacheable> notCacheable { NotCacheable::UnknownCompiler };
+    /// Where `--` stood in the command line `ParseCommand` read, by its index there; nothing
+    /// when there was none. Everything after it is an input -- the driver's rule -- so no
+    /// walker that reads OPTIONS goes past it (`OptionsEnd`).
+    std::optional<std::size_t> endOfOptions;
 
     /// @return True when the line is a cacheable compile.
     [[nodiscard]] bool ParsedOk() const noexcept
@@ -920,6 +924,17 @@ struct ParsedCommand
         return !notCacheable.has_value();
     }
 };
+
+/// Where the options end in @p argv: the index of its `--`, or its length when it has none.
+///
+/// The one answer every walker that reads options asks (#1785), decided once by
+/// `ParseCommand` from the same arguments, rather than each walker matching `--` or the
+/// source by itself: a walker that forgot `--` read a source after it as an option -- clang-cl's
+/// `/Users/x.cpp` as an `#undef`, a `/Tcache/x.c` as a language selector.
+/// @param cmd  The command, parsed from @p argv.
+/// @param argv The command line `cmd` was parsed from; a longer one is cut at its length.
+/// @return An index into @p argv: `[1, OptionsEnd)` are the arguments that may be options.
+[[nodiscard]] std::size_t OptionsEnd(ParsedCommand const& cmd, std::span<std::string const> argv) noexcept;
 
 /// What `PACE_VERBOSE` says about a line that is not cached.
 /// @param cmd A parsed command.
