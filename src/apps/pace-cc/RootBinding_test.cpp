@@ -667,8 +667,29 @@ TEST_CASE("An object whose strings cannot be read as bytes is bound", "[launcher
                   .binding
               == RootBinding::Bound);
     }
+    SECTION("a GPU fat binary, in every format's spelling")
+    {
+        // HIP's `--offload-compress` bundle hides a device `assert`'s `__FILE__` behind its
+        // own header, and Mach-O names both fat binaries under a segment of its own. The
+        // data here is plain text on purpose: these are bound by NAME, whatever they hold.
+        CHECK(ScanForRoots(BuildElf({ { .name = ".hip_fatbin", .data = "bundle", .flags = 0 } }), roots).binding
+              == RootBinding::Bound);
+        CHECK(ScanForRoots(BuildCoff({ { .name = ".hip_fatbin", .data = "bundle" } }, 1000), roots).binding
+              == RootBinding::Bound);
+        CHECK(ScanForRoots(BuildMachO64({ { .name = "__hip_fatbin", .data = "bundle", .segment = "__HIP" } }), roots).binding
+              == RootBinding::Bound);
+        CHECK(ScanForRoots(BuildMachO64({ { .name = "__nv_fatbin", .data = "bundle", .segment = "__NV_CUDA" } }), roots)
+                  .binding
+              == RootBinding::Bound);
+    }
     SECTION("any section opening with a compressor's header")
     {
+        // A compressed offload bundle under a name nobody listed, and its control: one byte
+        // off the magic is ordinary data.
+        CHECK(ScanForRoots(BuildElf({ { .name = ".rodata.blob", .data = "CCOB\x01", .flags = 0 } }), roots).binding
+              == RootBinding::Bound);
+        CHECK(ScanForRoots(BuildElf({ { .name = ".rodata.blob", .data = "CCOA\x01", .flags = 0 } }), roots).binding
+              == RootBinding::Portable);
         auto const zlib =
             BuildElf({ { .name = ".rodata.blob", .data = std::string { "\x78\xDA\x01\x02", 4 }, .flags = 0 } });
         CHECK(ScanForRoots(zlib, roots).binding == RootBinding::Bound);

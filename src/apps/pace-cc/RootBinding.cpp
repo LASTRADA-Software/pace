@@ -158,7 +158,7 @@ namespace
     /// point: a section nobody anticipated is scanned, which costs at most a miss. Not
     /// keyed on the format, because no two formats spell these names alike -- a COFF
     /// object cannot carry a `__DWARF,` section, nor ELF a `.chks64`.
-    constexpr std::array<SectionRule, 25> SectionRules { {
+    constexpr std::array<SectionRule, 28> SectionRules { {
         // COFF CodeView (`.debug$S`, `.debug$T`, ...) and DWARF in every format that
         // names it with a leading dot.
         { .prefix = ".debug", .role = SectionRole::Debug },
@@ -193,6 +193,14 @@ namespace
         // wrong answer about them is the unsafe one.
         { .prefix = ".llvm.offloading", .role = SectionRole::Opaque },
         { .prefix = ".nv_fatbin", .role = SectionRole::Opaque },
+        // HIP's fat binary, which `--offload-compress` (the default in recent ROCm) writes as a
+        // compressed offload bundle -- a `CCOB` header, then a zstd or zlib stream, whose own
+        // magic is therefore not the section's first bytes. And Mach-O's spellings of both,
+        // which no leading-dot row matches: clang's `__HIP,__hip_fatbin` and
+        // `__NV_CUDA,__nv_fatbin`. NOT measured either: no AMDGPU target here.
+        { .prefix = ".hip_fatbin", .role = SectionRole::Opaque },
+        { .prefix = "__HIP,", .role = SectionRole::Opaque },
+        { .prefix = "__NV_CUDA,", .role = SectionRole::Opaque },
         // Sections whose opening bytes say nothing about compression. Each was measured
         // tripping the compressed-content rule on real objects: `cl` Release `.pdata`
         // tables opening `78 01` (2 of 410 objects), and an ELF `.rodata.cst8` holding the
@@ -236,8 +244,10 @@ namespace
     /// accepts `48 89`, which is how most x86-64 functions begin. So zlib is the one
     /// window size a compressor writes (`0x78`) with each of its four check-valid levels,
     /// and zstd is its full four-byte frame magic. A stream behind a header of its own --
-    /// clang's coverage map -- is caught by name in `SectionRules` instead.
-    constexpr std::array<CompressedHeader, 5> CompressedHeaders { {
+    /// clang's coverage map -- is caught by name in `SectionRules` instead, and so is a
+    /// compressed offload bundle where its section is known; the bundle's four-byte magic
+    /// `CCOB` is a row too, for one under a name nobody listed.
+    constexpr std::array<CompressedHeader, 6> CompressedHeaders { {
         { .magic = { std::byte { 0x78 }, std::byte { 0x01 } }, .length = 2, .name = "a zlib stream" },
         { .magic = { std::byte { 0x78 }, std::byte { 0x5E } }, .length = 2, .name = "a zlib stream" },
         { .magic = { std::byte { 0x78 }, std::byte { 0x9C } }, .length = 2, .name = "a zlib stream" },
@@ -245,6 +255,9 @@ namespace
         { .magic = { std::byte { 0x28 }, std::byte { 0xB5 }, std::byte { 0x2F }, std::byte { 0xFD } },
           .length = 4,
           .name = "a zstd frame" },
+        { .magic = { std::byte { 'C' }, std::byte { 'C' }, std::byte { 'O' }, std::byte { 'B' } },
+          .length = 4,
+          .name = "a compressed offload bundle" },
     } };
 
     /// @param bytes A section's contents. @return The compression it opens with, if any.
