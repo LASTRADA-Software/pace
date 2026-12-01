@@ -2682,7 +2682,9 @@ zero exit code, and stays that way, because a direct hit never re-records. Batch
   manifest stores them (`probedIncludes`, so a hit re-reads no file), and the census joins each
   to every directory -- appearing AND disappearing both differ. A text scan expands nothing, so
   an operand that is not a header name (a macro, a wrapper's parameter) is `unresolved` and NO
-  manifest is recorded over that file: **refuse, never guess**, because a wrapper followed
+  manifest is recorded over that file -- except `#define __has_include(x) 0`, the operator's own
+  fallback DEFINITION, which Apple's `sys/cdefs.h` carries and which refused every macOS unit
+  until it was read as one: **refuse, never guess**, because a wrapper followed
   wrongly is a stale object and a refusal is a preprocess. It does not reach a probe in a
   compiler's own headers, which are not recorded. The control that makes its test mean anything
   is the unchanged rebuild that must still direct-hit: a launcher refusing every file that names

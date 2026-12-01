@@ -148,13 +148,45 @@ namespace
     [[nodiscard]] std::string_view WithoutLeadingBlanks(std::string_view text) noexcept
     {
         constexpr std::array<std::string_view, 4> Blanks { " ", "\t", "\\\n", "\\\r\n" };
-        auto blank = std::ranges::find_if(Blanks, [&text](std::string_view each) { return text.starts_with(each); });
-        while (blank != Blanks.end())
+        bool trimmed = true;
+        while (trimmed)
         {
-            text.remove_prefix(blank->size());
-            blank = std::ranges::find_if(Blanks, [&text](std::string_view each) { return text.starts_with(each); });
+            trimmed = false;
+            for (auto const blank: Blanks)
+                if (text.starts_with(blank))
+                {
+                    text.remove_prefix(blank.size());
+                    trimmed = true;
+                }
         }
         return text;
+    }
+
+    /// Whether the name at @p at is the one a `#define` on its line DEFINES, as in the
+    /// customary fallback `#define __has_include(x) 0`. That is the operator's own definition
+    /// for a compiler without it, not a question about a header: the parenthesis after it
+    /// opens a parameter list. Apple's `sys/cdefs.h` carries exactly this line, and it is a
+    /// recorded header, so reading it as an unreadable probe refused a manifest for every
+    /// translation unit on macOS.
+    /// @param text The file's contents.
+    /// @param at   Where the name starts.
+    [[nodiscard]] bool IsTheNameADefineDefines(std::string_view text, std::size_t at) noexcept
+    {
+        constexpr std::string_view Blank = " \t";
+        constexpr std::string_view Directive = "define";
+
+        auto const lineStart = text.rfind('\n', at);
+        auto before = text.substr(0, at).substr(lineStart == std::string_view::npos ? 0 : lineStart + 1);
+        // Read backwards from the name: blanks, `define`, blanks, `#`, blanks, the line's start.
+        auto const withoutTrailingBlanks = [](std::string_view piece) {
+            auto const last = piece.find_last_not_of(Blank);
+            return last == std::string_view::npos ? std::string_view {} : piece.substr(0, last + 1);
+        };
+        auto const spaced = withoutTrailingBlanks(before);
+        if (spaced.size() == before.size() || !spaced.ends_with(Directive))
+            return false;
+        before = withoutTrailingBlanks(spaced.substr(0, spaced.size() - Directive.size()));
+        return before.ends_with('#') && withoutTrailingBlanks(before.substr(0, before.size() - 1)).empty();
     }
 
     /// The header name a probe's operand spells, or nothing when it spells none.
@@ -259,7 +291,7 @@ IncludeProbes ScanIncludeProbes(std::string_view text)
         // parenthesis after it (`defined __has_include`, `#ifdef`) asks about no header.
         bool const endsAName = rest.empty() || !IsIdentifierCharacter(rest.front());
         rest = WithoutLeadingBlanks(rest);
-        if (startsAName && endsAName && rest.starts_with('('))
+        if (startsAName && endsAName && rest.starts_with('(') && !IsTheNameADefineDefines(text, at))
         {
             if (auto name = LiteralOperand(WithoutLeadingBlanks(rest.substr(1))))
                 probes.tails.push_back(*std::move(name));

@@ -237,6 +237,27 @@ TEST_CASE("Asking whether __has_include exists probes no header", "[shadow-censu
     CHECK_FALSE(probes.unresolved);
 }
 
+TEST_CASE("A #define of __has_include itself is a definition, not a probe", "[shadow-census][1755]")
+{
+    // Apple's `sys/cdefs.h`, a recorded header on every macOS compile, carries exactly this
+    // fallback. Read as a probe with the operand `x`, it refused a manifest for every translation
+    // unit there -- found by `dist-compile-e2e` on macOS, not by any case in this file.
+    auto const fallback = ScanIncludeProbes("#ifndef __has_include\n"
+                                            "#define __has_include(x) 0\n"
+                                            "  # \t define\t__has_include_next(x) 0\n"
+                                            "#endif\n"
+                                            "#if __has_include(<ptrcheck.h>)\n"
+                                            "#endif\n");
+    CHECK(fallback.tails == Paths { "ptrcheck.h" });
+    CHECK_FALSE(fallback.unresolved);
+
+    // The control: a `#define` of ANOTHER name whose body probes a parameter is the wrapper the
+    // case below refuses, and so is a probe that merely follows the word `define` in a comment.
+    CHECK(ScanIncludeProbes("#define HAS(x) __has_include(x)\n").unresolved);
+    CHECK(ScanIncludeProbes("// we define __has_include(x) below\n").unresolved);
+    CHECK(ScanIncludeProbes("#if 1\n#define X 1\n#endif\n#if __has_include(Y)\n").unresolved);
+}
+
 TEST_CASE("An operand that is not a header name leaves the probes unresolved", "[shadow-census][1755]")
 {
     // What a text scan cannot list. Each alone, so a scan reading only one of them is caught.
