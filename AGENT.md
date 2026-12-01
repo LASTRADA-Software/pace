@@ -165,7 +165,7 @@ launcher's cache key is made of. Before `apps/pace-cc/`, `CompileCache/`.
 - Only machine-independent dependency paths are hashed, and a path is classified
   by what it *resolves to*, never by its spelling. A CPM cache is a ROOT (`<DEPROOT>`, `PACE_DEPS_DIR`).
 - The toolchain headers the key drops are covered by the compiler's *banner*; bare `cl` is its probe (no `--version`).
-  The direct-mode MANIFEST is not the key: only a compiler's OWN install rides the stamp, and `CL`, `@rsp` and shadows are input.
+  The direct-mode MANIFEST is not the key: only a compiler's OWN install rides the stamp, and `CL`, `@rsp`, shadows and `__has_include` operands are input.
 - A root and the paths a driver emits are reconciled on both sides, or neither.
 - Bump `manifest-v*` whenever `objkey-v*` moves. The reverse is not required.
 - The key, the object and the manifest are taken at THREE moments, so a save between them files one

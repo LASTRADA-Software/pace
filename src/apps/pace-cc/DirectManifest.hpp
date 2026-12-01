@@ -73,6 +73,12 @@ struct DirectManifest
     /// (#1754). Root tokens where the candidate has one, else absolute paths.
     std::vector<std::string> shadowCensus;
 
+    /// What the recorded files ask `__has_include` about (`ScanIncludeProbes`), sorted and
+    /// deduplicated: relative header names as written, `/`-separated. Recorded so a hit takes its
+    /// census over the same operands without reading the files again -- they are re-hashed on a
+    /// hit, so the list cannot have gone stale (#1755). The census joins each to every directory.
+    std::vector<std::string> probedIncludes;
+
     [[nodiscard]] friend bool operator==(DirectManifest const&, DirectManifest const&) = default;
 };
 

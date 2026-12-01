@@ -54,6 +54,24 @@ namespace Pace::Cc
 ///
 /// Directories inside a compiler's own install are not searched for shadows: their contents
 /// change only with the compiler, which the toolchain stamp already keys.
+///
+/// ## A header that was only ASKED about (#1755)
+///
+/// `__has_include("opt.hpp")` that answered false opens nothing, so the compiler reports nothing
+/// and no recorded header has that tail: creating `opt.hpp` later changed the compile and kept the
+/// hit. This is the one place the launcher DOES read source text. `ScanIncludeProbes` collects the
+/// operands of every `__has_include` and `__has_include_next` in the recorded files, the manifest
+/// stores them, and the census takes each as one more tail, joined to every directory -- so a
+/// probed header that appears, or one that was there and goes, is a census that differs.
+///
+/// The scan reads text and expands nothing, which is the safe direction for a LITERAL operand (one
+/// in a comment or a dead branch costs a candidate) and no direction at all for any other: an
+/// operand that is a macro, or a wrapper's parameter (`#define HAS(x) __has_include(x)`), names a
+/// header only after expansion. Such a file is reported `unresolved` and no manifest is recorded
+/// over it; the preprocessed key, which evaluates the probe, decides instead.
+///
+/// It does not reach a probe written in a compiler's own headers, which are not recorded and so
+/// not scanned -- nor a wrapper DEFINED there and used in a recorded file.
 
 /// Lists one directory's entry names. Injected so the census is testable without a disk.
 class IDirectoryListing
@@ -92,15 +110,39 @@ class IDirectoryListing
                                                                PathCanon::Layout const& layout,
                                                                std::span<std::string const> includeSearch);
 
+/// What one file's text asks `__has_include` about.
+struct IncludeProbes
+{
+    /// The literal operands, without their delimiters, `/`-separated, in the order met.
+    std::vector<std::string> tails;
+
+    /// Whether some `__has_include(` here has an operand the text does not spell as a header
+    /// name: a macro, a wrapper's parameter, an absolute path or an unterminated one. What it
+    /// probes cannot be listed, so a manifest over this file would validate across the probe.
+    bool unresolved = false;
+};
+
+/// The headers a file's text probes with `__has_include` or `__has_include_next` (#1755).
+///
+/// A text scan, deliberately: nothing is expanded and no directive is evaluated. `defined
+/// __has_include`, `defined(__has_include)` and `#ifdef __has_include` carry no operand and are
+/// neither a tail nor unresolved.
+/// @param text The file's contents.
+/// @return The operands, and whether any could not be read as a header name.
+[[nodiscard]] IncludeProbes ScanIncludeProbes(std::string_view text);
+
 /// Every candidate shadow of @p headers that exists, in the form a manifest records it: a root
 /// token where the candidate has one, else its absolute path. Sorted, deduplicated, and never
 /// naming one of @p headers itself.
 /// @param headers            The resolved paths a manifest records, the translation unit included.
+/// @param probedTails        What those files ask `__has_include` about (`ScanIncludeProbes`), as
+///                           the manifest records it. Required: a caller with no probes says so.
 /// @param searchDirectories  `HeaderSearchDirectories`' answer.
 /// @param layout             This build's roots.
 /// @param listing            The filesystem.
 /// @return The census.
 [[nodiscard]] std::vector<std::string> ShadowCensus(std::span<std::string const> headers,
+                                                    std::span<std::string const> probedTails,
                                                     std::span<std::string const> searchDirectories,
                                                     PathCanon::Layout const& layout,
                                                     IDirectoryListing const& listing);

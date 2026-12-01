@@ -4,6 +4,7 @@
 #include <Pace/Platform/NarrowText.hpp>
 
 #include <algorithm>
+#include <array>
 #include <filesystem>
 #include <map>
 #include <ranges>
@@ -101,6 +102,84 @@ namespace
         std::map<std::string, std::set<std::string>, std::less<>> _names;
     };
 
+    /// `directory/tail` with its `.` and `..` components resolved by spelling, which is how a
+    /// compiler joins a probe's operand to a search directory. A climb past the root stays there.
+    [[nodiscard]] std::string JoinedLexically(std::string_view directory, std::string_view tail)
+    {
+        std::vector<std::string_view> kept;
+        auto const take = [&kept](std::string_view path) {
+            for (auto const piece: path | std::views::split('/'))
+            {
+                std::string_view const component { piece.begin(), piece.end() };
+                if (component.empty() || component == ".")
+                    continue;
+                if (component != "..")
+                    kept.push_back(component);
+                else if (kept.size() > 1)
+                    kept.pop_back();
+            }
+        };
+        take(directory);
+        take(tail);
+
+        std::string joined;
+        if (directory.starts_with('/'))
+            joined += '/';
+        for (auto const component: kept)
+        {
+            if (!joined.empty() && !joined.ends_with('/'))
+                joined += '/';
+            joined += component;
+        }
+        return joined;
+    }
+
+    constexpr std::string_view ProbeName = "__has_include";
+    constexpr std::string_view ProbeNextSuffix = "_next";
+
+    [[nodiscard]] constexpr bool IsIdentifierCharacter(char character) noexcept
+    {
+        return character == '_' || (character >= '0' && character <= '9') || (character >= 'a' && character <= 'z')
+               || (character >= 'A' && character <= 'Z');
+    }
+
+    /// @p text with leading blanks and backslash-newline splices removed: what may stand between
+    /// `__has_include`, its parenthesis and its operand inside one directive.
+    [[nodiscard]] std::string_view WithoutLeadingBlanks(std::string_view text) noexcept
+    {
+        constexpr std::array<std::string_view, 4> Blanks { " ", "\t", "\\\n", "\\\r\n" };
+        auto blank = std::ranges::find_if(Blanks, [&text](std::string_view each) { return text.starts_with(each); });
+        while (blank != Blanks.end())
+        {
+            text.remove_prefix(blank->size());
+            blank = std::ranges::find_if(Blanks, [&text](std::string_view each) { return text.starts_with(each); });
+        }
+        return text;
+    }
+
+    /// The header name a probe's operand spells, or nothing when it spells none.
+    /// @param operand The text after the probe's opening parenthesis.
+    [[nodiscard]] std::optional<std::string> LiteralOperand(std::string_view operand)
+    {
+        if (operand.empty() || (operand.front() != '"' && operand.front() != '<'))
+            return std::nullopt;
+        char const closing = operand.front() == '"' ? '"' : '>';
+        // The operand ends on its own line, or it is not one this scan can read.
+        auto const line = operand.substr(0, operand.find('\n'));
+        auto const end = line.find(closing, 1);
+        if (end == std::string_view::npos || end == 1)
+            return std::nullopt;
+
+        std::string name { line.substr(1, end - 1) };
+        std::ranges::replace(name, '\\', '/');
+        // An absolute operand names one file whatever is searched, which no tail can say.
+        bool const absolute =
+            name.starts_with('/') || (name.size() >= 2 && PathCanon::IsDriveLetter(name[0]) && name[1] == ':');
+        if (absolute)
+            return std::nullopt;
+        return name;
+    }
+
     /// The entries of a path-list variable's value: `;`-separated when it has one, else
     /// `:`-separated unless the value is a single drive-letter path.
     [[nodiscard]] std::vector<std::string_view> PathListEntries(std::string_view value)
@@ -166,7 +245,34 @@ std::vector<std::string> HeaderSearchDirectories(std::span<std::string const> ar
     return resolved;
 }
 
+IncludeProbes ScanIncludeProbes(std::string_view text)
+{
+    IncludeProbes probes;
+    std::size_t at = text.find(ProbeName);
+    while (at != std::string_view::npos)
+    {
+        auto rest = text.substr(at + ProbeName.size());
+        bool const startsAName = at == 0 || !IsIdentifierCharacter(text[at - 1]);
+        if (rest.starts_with(ProbeNextSuffix))
+            rest.remove_prefix(ProbeNextSuffix.size());
+        // `__has_include_nextish` or `my__has_include` is another identifier, and a name with no
+        // parenthesis after it (`defined __has_include`, `#ifdef`) asks about no header.
+        bool const endsAName = rest.empty() || !IsIdentifierCharacter(rest.front());
+        rest = WithoutLeadingBlanks(rest);
+        if (startsAName && endsAName && rest.starts_with('('))
+        {
+            if (auto name = LiteralOperand(WithoutLeadingBlanks(rest.substr(1))))
+                probes.tails.push_back(*std::move(name));
+            else
+                probes.unresolved = true;
+        }
+        at = text.find(ProbeName, at + ProbeName.size());
+    }
+    return probes;
+}
+
 std::vector<std::string> ShadowCensus(std::span<std::string const> headers,
+                                      std::span<std::string const> probedTails,
                                       std::span<std::string const> searchDirectories,
                                       PathCanon::Layout const& layout,
                                       IDirectoryListing const& listing)
@@ -206,6 +312,21 @@ std::vector<std::string> ShadowCensus(std::span<std::string const> headers,
             candidate += '/';
             candidate += tail;
             if (folded.contains(candidate) || !cache.Exists(directory, tail))
+                continue;
+            auto token = PathCanon::CanonicalToken(candidate, layout);
+            census.push_back(token.has_value() ? *std::move(token) : std::move(candidate));
+        }
+
+    // What the recorded files only ASKED about (#1755). Each operand is one more spelling a
+    // search could find, joined as the compiler joins it -- so a climbing `"../x.h"` is resolved
+    // here, where a header's tail cannot be, because this spelling was read rather than inferred.
+    for (auto const& directory: directories)
+        for (auto const& tail: probedTails)
+        {
+            auto candidate = JoinedLexically(directory, Folded(tail, foldCase));
+            auto const leaf = candidate.rfind('/');
+            if (leaf == std::string::npos || folded.contains(candidate)
+                || !cache.Exists(candidate.substr(0, leaf), std::string_view { candidate }.substr(leaf + 1)))
                 continue;
             auto token = PathCanon::CanonicalToken(candidate, layout);
             census.push_back(token.has_value() ? *std::move(token) : std::move(candidate));

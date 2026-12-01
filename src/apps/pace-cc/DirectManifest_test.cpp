@@ -51,6 +51,7 @@ DirectManifest SampleManifest()
             { .canonicalPath = "<SRCROOT>/src/Toolbox/unicode.hpp", .contentHash = "ccdd3344" },
         },
         .shadowCensus = { "<SRCROOT>/src/inc0/AppCore.hpp" },
+        .probedIncludes = { "optional/feature.hpp" },
     };
 }
 } // namespace
@@ -71,9 +72,10 @@ TEST_CASE("EncodeManifest writes the layout DecodeManifest reads, byte for byte"
     manifest.objectKey = "objkey";
     manifest.entries.push_back({ .canonicalPath = "<SRCROOT>/a.h", .contentHash = "hash" });
     manifest.shadowCensus.emplace_back("<SRCROOT>/inc0/a.h");
+    manifest.probedIncludes.emplace_back("opt.h");
 
     auto const expected = Pace::Testing::DeclaredCountBlob {}
-                              .Byte(0x02) // ManifestVersion: 2 appended the shadow census (#1754)
+                              .Byte(0x03) // ManifestVersion: 3 appended the probed includes (#1755)
                               .Field("stamp")
                               .Field("objkey")
                               .U32(1) // entryCount
@@ -81,6 +83,8 @@ TEST_CASE("EncodeManifest writes the layout DecodeManifest reads, byte for byte"
                               .Field("hash")
                               .U32(1) // censusCount
                               .Field("<SRCROOT>/inc0/a.h")
+                              .U32(1) // probedCount
+                              .Field("opt.h")
                               .String();
 
     CHECK(EncodeManifest(manifest) == expected);
@@ -96,7 +100,9 @@ TEST_CASE("EncodeManifest and DecodeManifest round-trip a manifest")
 
 TEST_CASE("DecodeManifest round-trips an empty entry list")
 {
-    DirectManifest const empty { .toolchainStamp = "cl 19.51", .objectKey = "k", .entries = {}, .shadowCensus = {} };
+    DirectManifest const empty {
+        .toolchainStamp = "cl 19.51", .objectKey = "k", .entries = {}, .shadowCensus = {}, .probedIncludes = {}
+    };
     auto const decoded = DecodeManifest(EncodeManifest(empty));
     REQUIRE(decoded.has_value());
     CHECK(decoded->entries.empty());
@@ -137,7 +143,7 @@ TEST_CASE("DecodeManifest rejects a length field that overruns the buffer")
     // Claim a 0xFFFFFF00-byte toolchain stamp in a handful of bytes. A decoder that
     // trusts the length would read far past the input.
     std::string hostile;
-    hostile.push_back('\x02');
+    hostile.push_back('\x03');
     hostile.append("\xff\xff\xff\x00", 4);
     hostile.append("short");
     auto const decoded = DecodeManifest(hostile);
@@ -156,7 +162,7 @@ namespace
 [[nodiscard]] std::string BlobDeclaring(std::uint32_t count, std::size_t trailing)
 {
     return Pace::Testing::DeclaredCountBlob {}
-        .Byte(0x02)   // version
+        .Byte(0x03)   // version
         .EmptyField() // toolchainStamp
         .EmptyField() // objectKey
         .U32(count)
@@ -198,14 +204,15 @@ TEST_CASE("DecodeManifest bounds an entry count by the bytes actually left")
     // One entry does fit, and those eight zero bytes really are one entry: two empty
     // fields. So the guard admits exactly what the blob can carry rather than capping
     // it at something smaller.
-    // Four more zero bytes are the census count that follows the entries: an empty census.
-    auto const exact = DecodeManifest(BlobDeclaring(1, 8 + 4));
+    // Eight more zero bytes are the two counts that follow the entries: an empty census and no
+    // probed includes.
+    auto const exact = DecodeManifest(BlobDeclaring(1, 8 + 4 + 4));
     REQUIRE(exact.has_value());
     REQUIRE(exact->entries.size() == 1);
     CHECK(exact->entries[0].canonicalPath.empty());
 
-    // And a manifest with no entries is ordinary: its trailing bytes are the empty census count.
-    CHECK(DecodeManifest(BlobDeclaring(0, 4)).has_value());
+    // And a manifest with no entries is ordinary: its trailing bytes are the two empty counts.
+    CHECK(DecodeManifest(BlobDeclaring(0, 4 + 4)).has_value());
 }
 
 TEST_CASE("MinEntryBytes tracks the encoder rather than a comment")
@@ -214,7 +221,7 @@ TEST_CASE("MinEntryBytes tracks the encoder rather than a comment")
     // which is comment discipline. This pins it structurally: the cost of one EMPTY
     // entry is measured from the encoder itself, so a field added to that loop fails
     // here rather than quietly leaving the guard weaker than the format it guards.
-    DirectManifest empty { .toolchainStamp = {}, .objectKey = {}, .entries = {}, .shadowCensus = {} };
+    DirectManifest empty { .toolchainStamp = {}, .objectKey = {}, .entries = {}, .shadowCensus = {}, .probedIncludes = {} };
     DirectManifest one = empty;
     one.entries.push_back(DirectManifest::Entry { .canonicalPath = {}, .contentHash = {} });
 
@@ -850,7 +857,9 @@ TEST_CASE("ValidateManifest refuses an empty manifest rather than validating on 
     // presence is that function's own precondition (issue #49 / issue #51). So an
     // empty entry set is a decode artifact or an older format, and a matching stamp
     // says nothing at all about the sources.
-    DirectManifest const empty { .toolchainStamp = "cl-19.51", .objectKey = "k", .entries = {}, .shadowCensus = {} };
+    DirectManifest const empty {
+        .toolchainStamp = "cl-19.51", .objectKey = "k", .entries = {}, .shadowCensus = {}, .probedIncludes = {}
+    };
     CHECK_FALSE(ValidateManifest(empty, WindowsLayout(), "cl-19.51"));
     CHECK_FALSE(ValidateManifest(empty, WindowsLayout(), "cl-20.00"));
 }
@@ -1746,7 +1755,7 @@ TEST_CASE("The manifest digests are pinned, so changing them is deliberate")
     // to disagree about what was hashed.
     std::vector<std::string> const args { "/O2", "<SRCROOT>/src/a.cpp" };
     auto const manifestKey = ComputeManifestKey("<SRCROOT>/src/a.cpp", args, "cl-19.51", {});
-    CHECK(manifestKey == "b7e580c5f28a2f7582ff637acf989b50");
+    CHECK(manifestKey == "ed480edfc6215ff99923f67194f6c4bb");
 
     // And the generations it has retired stay retired. This is the half the vector
     // above cannot cover: a v5 manifest is only safe because no launcher carrying
@@ -1777,6 +1786,9 @@ TEST_CASE("The manifest digests are pinned, so changing them is deliberate")
         // Retired with `objkey-v10` (the line structure): a v11 manifest points at an object of
         // the generation before it. Only the tag moved.
         { .key = "manifest-v11", .digest = "88fad3f9230114ec78ee0aa163916054" },
+        // Retired by #1755: a v12 manifest recorded nothing about a header its sources only asked
+        // `__has_include` about, so it validated after that header was created. Only the tag moved.
+        { .key = "manifest-v12", .digest = "b7e580c5f28a2f7582ff637acf989b50" },
     });
     RequireNoRetiredDigest<std::string_view>(manifestKey, Retired);
 

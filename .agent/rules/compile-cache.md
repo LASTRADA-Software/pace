@@ -2675,6 +2675,18 @@ zero exit code, and stays that way, because a direct hit never re-records. Batch
   exists -- and a hit whose census differs is refused. It over-approximates on purpose, which
   costs a manifest miss and never a wrong hit; what it cannot see is a spelling that climbs out
   of its search directory (`"../x.h"`), since the launcher never reads `#include` text.
+- **So is a header the sources only ASKED about.** `__has_include("opt.hpp")` answering false
+  opens nothing, so the compiler reports nothing, no recorded header has that tail, and creating
+  `opt.hpp` kept the hit (#1755, `manifest-v13`). This is the one place the launcher reads
+  source text: `ScanIncludeProbes` takes the LITERAL operands out of every recorded file, the
+  manifest stores them (`probedIncludes`, so a hit re-reads no file), and the census joins each
+  to every directory -- appearing AND disappearing both differ. A text scan expands nothing, so
+  an operand that is not a header name (a macro, a wrapper's parameter) is `unresolved` and NO
+  manifest is recorded over that file: **refuse, never guess**, because a wrapper followed
+  wrongly is a stale object and a refusal is a preprocess. It does not reach a probe in a
+  compiler's own headers, which are not recorded. The control that makes its test mean anything
+  is the unchanged rebuild that must still direct-hit: a launcher refusing every file that names
+  `__has_include` passes every other case.
 - **The KEY has the same blind spot for what a FLAG names**, and the answer there is a refusal
   by table rather than a hash (#1688, #1689, #1691, #1692, #1700): `-march/-mcpu/-mtune=native`
   (this machine's CPU), a profile, a plugin, a specs file, `-B`, and a depfile named through

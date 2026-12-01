@@ -1574,6 +1574,37 @@ constexpr std::size_t ReplayRegionCount = 2;
     return Cc::TextReferencesVolatileMacro(std::string_view { reinterpret_cast<char const*>(bytes->data()), bytes->size() });
 }
 
+/// What the files a manifest records ask `__has_include` about (#1755).
+struct RecordedProbes
+{
+    std::vector<std::string> tails;        ///< Every literal operand, sorted and deduplicated.
+    std::optional<std::string> unresolved; ///< The first file whose probes could not be listed.
+};
+
+/// Scans every recorded file once. A file that cannot be read is one whose probes are unknown,
+/// which is the same answer as an operand that is not a header name: no manifest over it.
+/// @param paths The recorded files, localized.
+/// @return The probes, and the file that stops a manifest being recorded when there is one.
+[[nodiscard]] RecordedProbes ProbesOfRecordedFiles(std::span<std::string const> paths)
+{
+    RecordedProbes all;
+    for (auto const& path: paths)
+    {
+        auto const bytes = Cc::ReadFileBytes(std::filesystem::path { path });
+        auto probes =
+            bytes.has_value()
+                ? Cc::ScanIncludeProbes(std::string_view { reinterpret_cast<char const*>(bytes->data()), bytes->size() })
+                : Cc::IncludeProbes { .tails = {}, .unresolved = true };
+        if (probes.unresolved && !all.unresolved.has_value())
+            all.unresolved = path;
+        std::ranges::move(probes.tails, std::back_inserter(all.tails));
+    }
+    std::ranges::sort(all.tails);
+    auto const duplicates = std::ranges::unique(all.tails);
+    all.tails.erase(duplicates.begin(), duplicates.end());
+    return all;
+}
+
 // --- preprocess + compiler identity ----------------------------------------
 
 /// Remove a file when the enclosing scope ends.
@@ -2390,13 +2421,28 @@ void NoteNoManifest(InvocationRecord const& record, std::string_view reason)
     // misconfigured root in every way but the one that trips the refusal.
     // Taken over the manifest's OWN entries, localized, so the census a hit takes later is over
     // exactly the same set by exactly the same derivation (#1754).
-    manifest->shadowCensus = Cc::ShadowCensus(Cc::LocalizedEntries(*manifest, layout), searchDirectories, layout, listing);
+    auto const recordedFiles = Cc::LocalizedEntries(*manifest, layout);
+
+    // A header a recorded file only ASKED about -- `__has_include` answering false -- was opened
+    // by nobody, so it is in no entry and no tail: created later, it changed the compile and kept
+    // the hit (#1755). Its operands join the census; a probe whose operand is not a header name
+    // (a macro, a wrapper's parameter) cannot be listed, so nothing is recorded over that file.
+    auto probes = ProbesOfRecordedFiles(recordedFiles);
+    if (probes.unresolved.has_value())
+    {
+        NoteNoManifest(record,
+                       std::format("{} uses __has_include on something other than a literal header name, so what it "
+                                   "probes cannot be recorded",
+                                   *probes.unresolved));
+        return ManifestRecorded::No;
+    }
+    manifest->probedIncludes = std::move(probes.tails);
+    manifest->shadowCensus = Cc::ShadowCensus(recordedFiles, manifest->probedIncludes, searchDirectories, layout, listing);
 
     // A header expanding the clock makes the unit's KEY change every second, but a manifest
     // validates on that header's bytes, which do not: recorded, it served yesterday's date the
     // next day (#1695). Only the main source used to be scanned.
-    if (std::ranges::any_of(Cc::LocalizedEntries(*manifest, layout),
-                            [](std::string const& path) { return SourceReferencesVolatileMacro(path); }))
+    if (std::ranges::any_of(recordedFiles, [](std::string const& path) { return SourceReferencesVolatileMacro(path); }))
     {
         NoteNoManifest(record, "a recorded header uses __TIME__/__DATE__/__TIMESTAMP__");
         return ManifestRecorded::No;
@@ -2404,10 +2450,12 @@ void NoteNoManifest(InvocationRecord const& record, std::string_view reason)
 
     Note(record.verbose,
          std::format(
-             "manifest: {} entries from {} reported dependency path(s) plus the source; {} shadow candidate(s) present",
+             "manifest: {} entries from {} reported dependency path(s) plus the source; {} shadow candidate(s) present, "
+             "{} __has_include operand(s)",
              manifest->entries.size(),
              reported,
-             manifest->shadowCensus.size()));
+             manifest->shadowCensus.size(),
+             manifest->probedIncludes.size()));
 
     auto const manifestKey = Cc::ComputeManifestKey(*canonicalSource, relativizedArgs, toolchainStamp, includeSearch);
 
@@ -2659,13 +2707,16 @@ void NoteNoManifest(InvocationRecord const& record, std::string_view reason)
         return giveUp();
 
     // Every recorded header still holds what it held -- but a header created since, somewhere the
-    // compiler searches before one of them, would now be read instead (#1754). Said, because a
-    // manifest refused for this looks exactly like a cold cache otherwise.
-    if (Cc::ShadowCensus(Cc::LocalizedEntries(*manifest, layout), searchDirectories, layout, listing)
+    // compiler searches before one of them, would now be read instead (#1754), and one a recorded
+    // file asks `__has_include` about answers differently once it appears or goes (#1755). Said,
+    // because a manifest refused for this looks exactly like a cold cache otherwise.
+    if (Cc::ShadowCensus(
+            Cc::LocalizedEntries(*manifest, layout), manifest->probedIncludes, searchDirectories, layout, listing)
         != manifest->shadowCensus)
     {
         Note(record.verbose,
-             "direct mode: a header now exists where the compiler would look before one the manifest recorded; "
+             "direct mode: the headers present where the compiler looks differ from the ones the manifest recorded "
+             "(one appeared in front of a recorded header, or one a __has_include asks about came or went); "
              "preprocessing instead");
         return giveUp();
     }
