@@ -162,6 +162,13 @@ namespace
         return text;
     }
 
+    /// @p piece without the spaces and tabs it ends in.
+    [[nodiscard]] constexpr std::string_view WithoutTrailingBlanks(std::string_view piece) noexcept
+    {
+        auto const last = piece.find_last_not_of(" \t");
+        return last == std::string_view::npos ? std::string_view {} : piece.substr(0, last + 1);
+    }
+
     /// Whether the name at @p at is the one a `#define` on its line DEFINES, as in the
     /// customary fallback `#define __has_include(x) 0`. That is the operator's own definition
     /// for a compiler without it, not a question about a header: the parenthesis after it
@@ -172,21 +179,16 @@ namespace
     /// @param at   Where the name starts.
     [[nodiscard]] bool IsTheNameADefineDefines(std::string_view text, std::size_t at) noexcept
     {
-        constexpr std::string_view Blank = " \t";
         constexpr std::string_view Directive = "define";
 
         auto const lineStart = text.rfind('\n', at);
         auto before = text.substr(0, at).substr(lineStart == std::string_view::npos ? 0 : lineStart + 1);
         // Read backwards from the name: blanks, `define`, blanks, `#`, blanks, the line's start.
-        auto const withoutTrailingBlanks = [](std::string_view piece) {
-            auto const last = piece.find_last_not_of(Blank);
-            return last == std::string_view::npos ? std::string_view {} : piece.substr(0, last + 1);
-        };
-        auto const spaced = withoutTrailingBlanks(before);
+        auto const spaced = WithoutTrailingBlanks(before);
         if (spaced.size() == before.size() || !spaced.ends_with(Directive))
             return false;
-        before = withoutTrailingBlanks(spaced.substr(0, spaced.size() - Directive.size()));
-        return before.ends_with('#') && withoutTrailingBlanks(before.substr(0, before.size() - 1)).empty();
+        before = WithoutTrailingBlanks(spaced.substr(0, spaced.size() - Directive.size()));
+        return before.ends_with('#') && WithoutTrailingBlanks(before.substr(0, before.size() - 1)).empty();
     }
 
     /// The header name a probe's operand spells, or nothing when it spells none.
