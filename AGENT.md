@@ -161,7 +161,7 @@ the only place it is written down.
 **[`.agent/rules/compile-cache.md`](.agent/rules/compile-cache.md)** — what the
 launcher's cache key is made of. Before `apps/pace-cc/`, `CompileCache/`.
 - Preprocess KEEPING line markers; the key keeps their line numbers and drops their paths — `/E`, never `/P`.
-- `/` introduces an option only on a Windows layout; on POSIX it starts a path.
+- `/` introduces an option only on a Windows layout; on POSIX it starts a path. Which argument is the SOURCE is the HOST's question (`SlashArguments`).
 - Only machine-independent dependency paths are hashed, and a path is classified
   by what it *resolves to*, never by its spelling. A CPM cache is a ROOT (`<DEPROOT>`, `PACE_DEPS_DIR`).
 - The toolchain headers the key drops are covered by the compiler's *banner*; bare `cl` is its probe (no `--version`).
@@ -215,7 +215,7 @@ launcher's cache key is made of. Before `apps/pace-cc/`, `CompileCache/`.
   every other failure is NO RULE, and the worker's skip is `ScratchRootMappingWarnings` at STARTUP.
 - An object file is not a byte string. Every MSVC driver stamps the clock into the COFF `TimeDateStamp`, so
   `PACE_VERIFY` cannot `memcmp` there; ELF keeps the byte comparison. Parsing never grants an excuse, it only
-  says WHERE: a FRESH object that will not lay out is `Unsupported`, a SERVED one `Mismatched`. Never `/Brepro`.
+  says WHERE: a FRESH object that will not lay out is `Unsupported`, a SERVED one `Mismatched`. Never `/Brepro`. Path records ALONE are `CROSS-CHECKOUT` only on TWO witnesses.
 
 **[`.agent/rules/distributed-compilation.md`](.agent/rules/distributed-compilation.md)**
 — dispatch, workers, the scheduler, the node's tiers. Before `Distributed/`,

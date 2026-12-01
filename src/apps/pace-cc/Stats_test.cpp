@@ -167,6 +167,7 @@ TEST_CASE("ToStringView names every outcome by its token")
     CHECK(ToStringView(Outcome::InputsMoved) == "INPUTS-MOVED");
     CHECK(ToStringView(Outcome::StoreFailed) == "STORE-FAILED");
     CHECK(ToStringView(Outcome::Stale) == "STALE");
+    CHECK(ToStringView(Outcome::VerifyCrossCheckout) == "VERIFY-CROSS-CHECKOUT");
     CHECK(ToStringView(Outcome::VerifyFailed) == "VERIFY-FAILED");
 }
 
@@ -178,8 +179,8 @@ TEST_CASE("Every outcome reads back from the log as itself", "[stats][1650]")
     // back as, so a token the parser lost would pass for it; every other entry cannot.
     ScopedStateDir const scoped;
     constexpr std::array outcomes {
-        Outcome::Hit,         Outcome::Miss,  Outcome::Uncacheable,  Outcome::VerifyMismatch, Outcome::InputsMoved,
-        Outcome::StoreFailed, Outcome::Stale, Outcome::VerifyFailed, Outcome::Unavailable
+        Outcome::Hit,         Outcome::Miss,  Outcome::Uncacheable,  Outcome::VerifyMismatch,      Outcome::InputsMoved,
+        Outcome::StoreFailed, Outcome::Stale, Outcome::VerifyFailed, Outcome::VerifyCrossCheckout, Outcome::Unavailable
     };
     for (auto const outcome: outcomes)
         AppendRecord(MakeRecord(outcome, "main", std::string { ToStringView(outcome) } + ".cpp", 10));
@@ -1339,4 +1340,20 @@ TEST_CASE("A failed store, a stale hit and a failed verify are each named in the
     CHECK(report.contains("store failed : 1"));
     CHECK(report.contains("stale hits   : 1"));
     CHECK(report.contains("verify failed: 1"));
+}
+
+TEST_CASE("A verified hit built in another checkout is reported apart from a wrong object", "[stats][1787]")
+{
+    // #1787: stderr says CROSS-CHECKOUT, and the report must not then count it under WRONG
+    // OBJECT SERVED -- which is where 171 of 172 such hits were counted before.
+    ScopedStateDir const scoped;
+    AppendRecord(MakeRecord(Outcome::VerifyCrossCheckout, "main", "a.cpp", 10));
+    AppendRecord(MakeRecord(Outcome::VerifyCrossCheckout, "main", "b.cpp", 10));
+    AppendRecord(MakeRecord(Outcome::VerifyMismatch, "main", "c.cpp", 10));
+    CHECK(OutcomeOfServedHit(HitVerdict::ForeignBuildPath) == Outcome::VerifyCrossCheckout);
+
+    auto const report = FormatReport("");
+    CHECK(report.contains("compiles     : 3"));
+    CHECK(report.contains("elsewhere    : 2"));
+    CHECK(report.contains("wrong object : 1"));
 }

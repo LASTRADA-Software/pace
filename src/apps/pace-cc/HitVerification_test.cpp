@@ -28,6 +28,25 @@ using namespace Pace::Cc::Test;
 namespace
 {
 
+/// A checkout witness for cases that never reach a path-record-only difference.
+/// @return False: no debug record names the checkout.
+[[nodiscard]] bool NamesNothing(std::span<std::byte const> /*image*/)
+{
+    return false;
+}
+
+/// A checkout witness answering by whether @p image contains @p root anywhere -- a
+/// stand-in for `DebugRecordsNameCheckout` over stubs whose only path is in `.debug$S`.
+/// @param root The checkout's spelling to look for.
+/// @return The witness.
+[[nodiscard]] CheckoutWitness NamesRoot(std::string root)
+{
+    return [root = std::move(root)](std::span<std::byte const> image) {
+        auto const text = std::string_view { reinterpret_cast<char const*>(image.data()), image.size() };
+        return text.contains(root);
+    };
+}
+
 /// Write @p bytes to a scratch file.
 /// @param dir Where it goes.
 /// @param name Its name.
@@ -67,15 +86,20 @@ namespace
     return { { .name = ".text$mn", .data = "CODE-AND-DATA" } };
 }
 
+/// An image as a byte string, for `WriteFile`.
+/// @param image The bytes.
+/// @return The same bytes.
+[[nodiscard]] std::string ToString(std::vector<std::byte> const& image)
+{
+    return std::string { AsStringView(image) };
+}
+
 /// A stub object as a byte string, for `WriteFile`.
 /// @param timestamp What to put in `TimeDateStamp`.
 /// @return The image.
 [[nodiscard]] std::string StubCoff(std::uint32_t timestamp)
 {
-    auto const image = BuildCoff(OneCodeSection(), timestamp);
-    std::string bytes;
-    std::ranges::transform(image, std::back_inserter(bytes), [](std::byte byte) { return static_cast<char>(byte); });
-    return bytes;
+    return ToString(BuildCoff(OneCodeSection(), timestamp));
 }
 
 /// Where `StubCoff` puts a byte that is section DATA.
@@ -171,17 +195,18 @@ TEST_CASE("Identical objects match and differing ones do not", "[launcher][verif
 
     auto const served = WriteFile(dir, "served.o", std::string(4096, '\x7f'));
     auto const same = WriteFile(dir, "same.o", std::string(4096, '\x7f'));
-    CHECK(CompareObjectFiles(served, same).verdict == HitVerdict::Matched);
+    CHECK(CompareObjectFiles(served, same, NamesNothing).verdict == HitVerdict::Matched);
 
     // A single byte, deep inside: a comparison that only checked a prefix, or a
     // length, would pass this and is exactly what a wrong object looks like -- an
     // object file that differs in one instruction still links.
     auto differing = std::string(4096, '\x7f');
     differing[3000] = '\x00';
-    CHECK(CompareObjectFiles(served, WriteFile(dir, "differs.o", differing)).verdict == HitVerdict::Mismatched);
+    CHECK(CompareObjectFiles(served, WriteFile(dir, "differs.o", differing), NamesNothing).verdict
+          == HitVerdict::Mismatched);
 
     // A length difference is a mismatch, not an error.
-    CHECK(CompareObjectFiles(served, WriteFile(dir, "short.o", std::string(4095, '\x7f'))).verdict
+    CHECK(CompareObjectFiles(served, WriteFile(dir, "short.o", std::string(4095, '\x7f')), NamesNothing).verdict
           == HitVerdict::Mismatched);
 }
 
@@ -199,7 +224,7 @@ TEST_CASE("A hit whose object differs only in the COFF clock verifies clean", "[
     auto const served = WriteFile(dir, "served.obj", StubCoff(1000));
     auto const fresh = WriteFile(dir, "fresh.obj", StubCoff(2000));
 
-    auto const clean = CompareObjectFiles(served, fresh);
+    auto const clean = CompareObjectFiles(served, fresh, NamesNothing);
     CHECK(clean.verdict == HitVerdict::Matched);
     CHECK_FALSE(clean.detail.empty());
 
@@ -208,7 +233,7 @@ TEST_CASE("A hit whose object differs only in the COFF clock verifies clean", "[
     // looking would pass the case above and fail this one.
     auto corrupted = StubCoff(2000);
     corrupted[CodeByteOffset] = 'Z';
-    auto const caught = CompareObjectFiles(served, WriteFile(dir, "wrong.obj", corrupted));
+    auto const caught = CompareObjectFiles(served, WriteFile(dir, "wrong.obj", corrupted), NamesNothing);
     CHECK(caught.verdict == HitVerdict::Mismatched);
     CHECK_FALSE(caught.detail.empty());
 }
@@ -222,8 +247,8 @@ TEST_CASE("A comparison that could not be made says so rather than guessing", "[
     auto const& dir = scratch.Path();
     auto const present = WriteFile(dir, "present.o", "abc");
 
-    CHECK(CompareObjectFiles(present, dir / "not-here.o").verdict == HitVerdict::Inconclusive);
-    CHECK(CompareObjectFiles(dir / "not-here.o", present).verdict == HitVerdict::Inconclusive);
+    CHECK(CompareObjectFiles(present, dir / "not-here.o", NamesNothing).verdict == HitVerdict::Inconclusive);
+    CHECK(CompareObjectFiles(dir / "not-here.o", present, NamesNothing).verdict == HitVerdict::Inconclusive);
 }
 
 TEST_CASE("A mismatch is described, and says what was linked", "[launcher][verify]")
@@ -402,4 +427,84 @@ TEST_CASE("A fresh compile that failed is described as evidence against the entr
     CHECK(line.contains("VERIFY FAILED"));
     CHECK(line.contains("exited 2"));
     CHECK_FALSE(line.contains("could not verify"));
+}
+
+TEST_CASE("A difference only in path records is judged by whose paths they are", "[launcher][verify][1787]")
+{
+    // #1787. The comparison can say that only the records of WHERE the compile happened
+    // differ; only the checkout can say whether that is a hit built elsewhere or a stale
+    // one built here. Every combination, because the one kind verdict must need BOTH.
+    struct Row
+    {
+        bool freshNames;
+        bool servedNames;
+        HitVerdict verdict;
+        std::string_view because;
+    };
+    constexpr auto Rows = std::to_array<Row>({
+        { .freshNames = true, .servedNames = false, .verdict = HitVerdict::ForeignBuildPath, .because = {} },
+        { .freshNames = true, .servedNames = true, .verdict = HitVerdict::Mismatched, .because = "stale" },
+        { .freshNames = false, .servedNames = true, .verdict = HitVerdict::Mismatched, .because = "stale" },
+        { .freshNames = false, .servedNames = false, .verdict = HitVerdict::Mismatched, .because = "name no part" },
+    });
+    for (auto const& row: Rows)
+    {
+        INFO("fresh names the checkout: " << row.freshNames << ", served: " << row.servedNames);
+        auto const judged = JudgePathRecordDifference("the two differ only in .debug$S", row.freshNames, row.servedNames);
+        CHECK(judged.verdict == row.verdict);
+        CHECK(judged.comparison == ObjectComparison::PathRecordsOnly);
+        CHECK(judged.detail.starts_with("the two differ only in .debug$S"));
+        if (!row.because.empty())
+        {
+            CHECK(judged.detail.contains(row.because));
+            CHECK(DescribeVerdict(judged, "k").contains("WRONG OBJECT"));
+        }
+    }
+}
+
+TEST_CASE("A hit built in another checkout is reported as such, never as a wrong object", "[launcher][verify][1787]")
+{
+    HitComparison const foreign { .verdict = HitVerdict::ForeignBuildPath,
+                                  .comparison = ObjectComparison::PathRecordsOnly,
+                                  .detail = "the two differ only in .debug$S and .chks64" };
+    auto const line = DescribeVerdict(foreign, "objkey-v7:abcdef");
+    CHECK(line.contains("CROSS-CHECKOUT"));
+    CHECK(line.contains("objkey-v7:abcdef"));
+    CHECK(line.contains(".debug$S and .chks64"));
+    CHECK(line.contains("freshly compiled"));
+    CHECK_FALSE(line.contains("WRONG OBJECT"));
+    // Not a hit in the log -- the build links the fresh object -- and not a wrong one either.
+    CHECK(OutcomeOfServedHit(HitVerdict::ForeignBuildPath) == Outcome::VerifyCrossCheckout);
+    // And not re-examined as a mismatch: two compiles at one path cannot speak to another.
+    HitComparison const freshDiffer { .verdict = HitVerdict::Mismatched,
+                                      .comparison = ObjectComparison::Different,
+                                      .detail = "x" };
+    CHECK(ConfirmMismatch(foreign, freshDiffer).verdict == HitVerdict::ForeignBuildPath);
+}
+
+TEST_CASE("The file layer asks the checkout only about a path-record-only difference", "[launcher][verify][1787]")
+{
+    // End to end through `CompareObjectFiles`, with roots of DIFFERENT length so the two
+    // images differ in size -- the case that read only "N bytes where this compile
+    // produces M" before #1787.
+    Testing::ScratchDirectory const scratch { "hit-verify-foreign" };
+    auto const& dir = scratch.Path();
+    auto const served = WriteFile(dir, "served.obj", ToString(BuildCoff(ClSections("CODE", "C:/checkout-a/tu.obj"), 1000)));
+    auto const fresh =
+        WriteFile(dir, "fresh.obj", ToString(BuildCoff(ClSections("CODE", "C:/checkout-bbbbbb/tu.obj"), 2000)));
+
+    auto const foreign = CompareObjectFiles(served, fresh, NamesRoot("checkout-bbbbbb"));
+    CHECK(foreign.verdict == HitVerdict::ForeignBuildPath);
+    CHECK(foreign.detail.contains(".debug$S"));
+
+    // The served object names THIS checkout as well: built here, so stale.
+    auto const stale = CompareObjectFiles(served, fresh, NamesRoot("checkout-"));
+    CHECK(stale.verdict == HitVerdict::Mismatched);
+    CHECK(stale.detail.contains("stale"));
+
+    // And code that differs is a wrong object whatever the checkout says.
+    auto const wrong = WriteFile(dir, "wrong.obj", ToString(BuildCoff(ClSections("C0DE", "C:/checkout-a/tu.obj"), 1000)));
+    auto const caught = CompareObjectFiles(wrong, fresh, NamesRoot("checkout-bbbbbb"));
+    CHECK(caught.verdict == HitVerdict::Mismatched);
+    CHECK(caught.detail.contains(".text$mn"));
 }

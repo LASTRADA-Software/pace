@@ -158,7 +158,7 @@ namespace
     /// point: a section nobody anticipated is scanned, which costs at most a miss. Not
     /// keyed on the format, because no two formats spell these names alike -- a COFF
     /// object cannot carry a `__DWARF,` section, nor ELF a `.chks64`.
-    constexpr std::array<SectionRule, 24> SectionRules { {
+    constexpr std::array<SectionRule, 28> SectionRules { {
         // COFF CodeView (`.debug$S`, `.debug$T`, ...) and DWARF in every format that
         // names it with a leading dot.
         { .prefix = ".debug", .role = SectionRole::Debug },
@@ -193,6 +193,14 @@ namespace
         // wrong answer about them is the unsafe one.
         { .prefix = ".llvm.offloading", .role = SectionRole::Opaque },
         { .prefix = ".nv_fatbin", .role = SectionRole::Opaque },
+        // HIP's fat binary, which `--offload-compress` (the default in recent ROCm) writes as a
+        // compressed offload bundle -- a `CCOB` header, then a zstd or zlib stream, whose own
+        // magic is therefore not the section's first bytes. And Mach-O's spellings of both,
+        // which no leading-dot row matches: clang's `__HIP,__hip_fatbin` and
+        // `__NV_CUDA,__nv_fatbin`. NOT measured either: no AMDGPU target here.
+        { .prefix = ".hip_fatbin", .role = SectionRole::Opaque },
+        { .prefix = "__HIP,", .role = SectionRole::Opaque },
+        { .prefix = "__NV_CUDA,", .role = SectionRole::Opaque },
         // Sections whose opening bytes say nothing about compression. Each was measured
         // tripping the compressed-content rule on real objects: `cl` Release `.pdata`
         // tables opening `78 01` (2 of 410 objects), and an ELF `.rodata.cst8` holding the
@@ -205,6 +213,20 @@ namespace
         { .prefix = ".rodata.str", .role = SectionRole::Records, .tail = NameTail::Digit },
         { .prefix = "__TEXT,__cstring", .role = SectionRole::Records },
         { .prefix = "__TEXT,__literal", .role = SectionRole::Records },
+        // COFF read-only data, whole and with every `$` grouping (#1786). `cl` gives each
+        // string literal and floating-point constant a COMDAT `.rdata` section of its own,
+        // so its opening bytes are one constant: `"x^2"` opens `78 5E`, and a double whose
+        // low bytes are `78 9C` opens with zlib's default header. Measured binding an
+        // object with no compressed data in it at all.
+        //
+        // Exempting it from the header sniff gives up nothing the sniff could catch. Bytes
+        // the SOURCE wrote are in the preprocessed text, so two checkouts sharing a key wrote
+        // the same bytes, and serving one's object to the other is right whatever they encode.
+        // A checkout path reaches `.rdata` only through the COMPILER -- `__FILE__`,
+        // `source_location`, `assert` -- and lands there uncompressed, where this scan still
+        // reads it: COFF has no compressed-section flag and no MSVC-family driver compresses
+        // read-only data. ELF and Mach-O never spell `.rdata`.
+        { .prefix = ".rdata", .role = SectionRole::Records },
     } };
 
     /// A compression format recognised by the bytes a section OPENS with.
@@ -222,8 +244,10 @@ namespace
     /// accepts `48 89`, which is how most x86-64 functions begin. So zlib is the one
     /// window size a compressor writes (`0x78`) with each of its four check-valid levels,
     /// and zstd is its full four-byte frame magic. A stream behind a header of its own --
-    /// clang's coverage map -- is caught by name in `SectionRules` instead.
-    constexpr std::array<CompressedHeader, 5> CompressedHeaders { {
+    /// clang's coverage map -- is caught by name in `SectionRules` instead, and so is a
+    /// compressed offload bundle where its section is known; the bundle's four-byte magic
+    /// `CCOB` is a row too, for one under a name nobody listed.
+    constexpr std::array<CompressedHeader, 6> CompressedHeaders { {
         { .magic = { std::byte { 0x78 }, std::byte { 0x01 } }, .length = 2, .name = "a zlib stream" },
         { .magic = { std::byte { 0x78 }, std::byte { 0x5E } }, .length = 2, .name = "a zlib stream" },
         { .magic = { std::byte { 0x78 }, std::byte { 0x9C } }, .length = 2, .name = "a zlib stream" },
@@ -231,6 +255,9 @@ namespace
         { .magic = { std::byte { 0x28 }, std::byte { 0xB5 }, std::byte { 0x2F }, std::byte { 0xFD } },
           .length = 4,
           .name = "a zstd frame" },
+        { .magic = { std::byte { 'C' }, std::byte { 'C' }, std::byte { 'O' }, std::byte { 'B' } },
+          .length = 4,
+          .name = "a compressed offload bundle" },
     } };
 
     /// @param bytes A section's contents. @return The compression it opens with, if any.
@@ -359,6 +386,67 @@ namespace
         }
     }
 
+    /// What a section of a given role is to one search.
+    enum class SectionVisit : std::uint8_t
+    {
+        Skip,       ///< Not looked in.
+        Scan,       ///< Searched for the needles.
+        Unreadable, ///< Ends the search: its content cannot be read as the bytes it encodes.
+    };
+
+    /// What `WalkSections` found.
+    struct SectionWalk
+    {
+        Findings found;
+        /// The section that ended the walk as `Unreadable`, if one did.
+        std::optional<std::string> unreadable;
+    };
+
+    /// Search @p image section by section, each section's role deciding by @p visit whether
+    /// it is searched -- the one walk the root scan and the verifier's witness share, so
+    /// "lay it out, or scan it whole" is decided in one place.
+    /// @param image The object file.
+    /// @param needles What to look for.
+    /// @param visit What each `SectionRole` is to this search.
+    /// @return The parts found and their evidence, and the section that ended it, if any.
+    template <typename Visit>
+    [[nodiscard]] SectionWalk WalkSections(std::span<std::byte const> image, std::span<Needle const> needles, Visit visit)
+    {
+        std::uint8_t wanted = 0;
+        for (auto const& needle: needles)
+            wanted |= needle.parts;
+
+        SectionWalk walk;
+        std::string buffer;
+        auto const laidOut = ReadObjectSections(image);
+        if (!laidOut.has_value())
+        {
+            // A format the walk cannot lay out is scanned WHOLE: header, symbol tables and
+            // any debug records included. Broad -- for the root scan that costs a miss, for
+            // the witness the kinder verdict.
+            FindParts(image, "an object this scan cannot lay out", needles, wanted, buffer, walk.found);
+            return walk;
+        }
+        for (auto const& section: laidOut->sections)
+        {
+            auto const bytes = image.subspan(section.at, section.size);
+            switch (visit(RoleOf(section, bytes)))
+            {
+                case SectionVisit::Skip:
+                    continue;
+                case SectionVisit::Unreadable:
+                    walk.unreadable = section.name;
+                    return walk;
+                case SectionVisit::Scan:
+                    break;
+            }
+            FindParts(bytes, section.name, needles, wanted, buffer, walk.found);
+            if (walk.found.parts == wanted)
+                break;
+        }
+        return walk;
+    }
+
     /// Scan @p image for every needle.
     /// @param image The object file.
     /// @param needles What to look for.
@@ -376,39 +464,24 @@ namespace
         if (auto const opaque = OpaqueImageName(image))
             return unreadable(std::format("is {}, whose strings this scan cannot read", *opaque));
 
-        std::uint8_t wanted = 0;
-        for (auto const& needle: needles)
-            wanted |= needle.parts;
-
-        Findings found;
-        std::string buffer;
-        auto const laidOut = ReadObjectSections(image);
-        if (!laidOut.has_value())
-        {
-            // A format the walk cannot lay out is scanned WHOLE: header, symbol tables and
-            // any debug records included. Broad, so it can only cost a miss.
-            FindParts(image, "an object this scan cannot lay out", needles, wanted, buffer, found);
-        }
-        else
-        {
-            for (auto const& section: laidOut->sections)
+        // Program data is what a linked program can see; debug records are #203's accepted
+        // cost and never asked; content that cannot be read binds the object.
+        auto const walked = WalkSections(image, needles, [](SectionRole role) {
+            switch (role)
             {
-                auto const bytes = image.subspan(section.at, section.size);
-                switch (RoleOf(section, bytes))
-                {
-                    case SectionRole::Debug:
-                        continue;
-                    case SectionRole::Opaque:
-                        return unreadable(std::format("carries {}, whose strings this scan cannot read", section.name));
-                    case SectionRole::Records:
-                    case SectionRole::Program:
-                        break;
-                }
-                FindParts(bytes, section.name, needles, wanted, buffer, found);
-                if (found.parts == wanted)
+                case SectionRole::Debug:
+                    return SectionVisit::Skip;
+                case SectionRole::Opaque:
+                    return SectionVisit::Unreadable;
+                case SectionRole::Records:
+                case SectionRole::Program:
                     break;
             }
-        }
+            return SectionVisit::Scan;
+        });
+        if (walked.unreadable.has_value())
+            return unreadable(std::format("carries {}, whose strings this scan cannot read", *walked.unreadable));
+        auto found = walked.found;
         if (found.parts == 0)
             return { RootBindingScan { .binding = RootBinding::Portable, .evidence = {}, .parts = {} }, 0 };
         return { RootBindingScan { .binding = RootBinding::Bound, .evidence = std::move(found.evidence), .parts = {} },
@@ -665,6 +738,45 @@ RootBindingScan ScanCheckout(std::span<std::byte const> image, CheckoutRoots con
     if (scan.binding == RootBinding::Bound)
         scan.evidence += std::format("; bound to its {}", scan.parts.Names());
     return scan;
+}
+
+bool DebugRecordsNameCheckout(std::span<std::byte const> image, CheckoutRoots const& checkout)
+{
+    // Only the part no OTHER checkout's paths can contain: the build tree, which is where an
+    // object built HERE lands, and `cl` and clang-cl write the object's absolute path into
+    // every debug record set. Every other part can CONTAIN another checkout. The dependency
+    // root is shared by every checkout on a machine (`PACE_DEPS_DIR`, the CPM cache). The
+    // source root contains any checkout nested inside it -- `<root>/.claude/worktrees/x` is
+    // how this project's own agents work. And the working directory is whatever the build
+    // was started from: a script at the repository root building trees beneath it names
+    // that root in every object path, another checkout's included (measured on CI's Windows
+    // E2E job). Where the working directory IS the build tree, as under Ninja, the build tree
+    // already covers it. An in-source build, whose build tree IS the source root, keeps the
+    // nesting gap.
+    //
+    // And a part counts only where a path ENDS it -- a separator, the terminator, a closing
+    // quote -- or `D:\repo\pace\build` would be found inside `D:\repo\pace\build-x\...`.
+    constexpr auto Witnessed = BitOf(CheckoutPart::BuildTree);
+    constexpr std::array<char, 3> PathEnds { '/', '\0', '"' };
+    std::vector<Needle> needles;
+    for (auto const& needle: NeedlesOf(checkout))
+    {
+        auto const parts = static_cast<std::uint8_t>(needle.parts & Witnessed);
+        if (parts == 0)
+            continue;
+        if (needle.folded.ends_with('/'))
+        {
+            needles.push_back(Needle { .spelling = needle.spelling, .folded = needle.folded, .parts = parts });
+            continue;
+        }
+        for (auto const end: PathEnds)
+            needles.push_back(Needle { .spelling = needle.spelling, .folded = needle.folded + end, .parts = parts });
+    }
+    // The debug records alone: the sections the root scan skips.
+    auto const walked = WalkSections(image, needles, [](SectionRole role) {
+        return role == SectionRole::Debug ? SectionVisit::Scan : SectionVisit::Skip;
+    });
+    return walked.found.parts != 0;
 }
 
 std::string ComputeRootBoundKey(std::string_view portableKey, CheckoutRoots const& checkout, CheckoutParts parts)

@@ -64,6 +64,17 @@ pace-kv --storage-max-value=512M
 | `cl` | MSVC | `/Fo` | `/showIncludes` on **stderr** — *unverified, [#825](https://github.com/LASTRADA-Software/pace/issues/825)* |
 | `clang-cl` | MSVC | `/Fo` | `/showIncludes` on **stdout** |
 
+`cl` and `clang-cl` are cached on a Linux or macOS host too — msvc-wine's `cl`, or a
+clang-cl cross build — including the absolute POSIX source CMake writes
+(`/home/u/src/a.cpp`): where the host's own paths open with `/`, such an argument is the
+source unless it begins with a `/` option spelling the launcher knows (`/D`, `/U`, `/Tc`,
+`/Tp`, `/o`): `/Users/me/a.cpp` is `/U` to clang-cl and `/opt/a.cpp` is `/o`, so such a
+source is cached only when it follows `--`, as CMake's clang-cl rule writes it. The
+launcher does not model every clang-cl option, so a path that a different joined option
+claims can still be taken as the source; that compile then fails exactly as it would
+without the launcher. On Windows a leading `/` is always an option. Whenever a line is
+not cached, `PACE_VERBOSE=1` names the reason.
+
 The stream column describes a *compile* run, which is what the replay path
 reproduces. It does not describe the key probe, and nothing keys off it: a
 preprocess-only run moves the notes (clang-cl puts them on stderr under `/EP`,
@@ -753,6 +764,10 @@ Three outcomes say a cache answer was not the healthy one it looked like:
 - **`VERIFY-FAILED`**: `PACE_VERIFY`'s fresh compile of a served hit failed. The served object is
   kept for the build, but a source the compiler now rejects did not produce it, so the entry is
   suspect.
+- **`VERIFY-CROSS-CHECKOUT`**: `PACE_VERIFY` found the served object built in another checkout
+  — it differs from a fresh compile only in its debug records and checksum, which name another
+  checkout. The build used the fresh object; the entry is right and is kept. Counted as
+  `elsewhere`, apart from `wrong object`.
 
 `--show-stats` and the HTML report count each on its own line, and only when there is one.
 
@@ -1038,14 +1053,15 @@ A hit that *does* differ there was built somewhere else — another checkout, or
 another machine — and is reported, with the message saying so rather than leaving
 "wrong object" to mean either that or stale code.
 
-Four outcomes reach you, and only one of them is a finding. The last two are
+These outcomes reach you, and only one of them is a finding. The last two are
 different from each other in the way that decides what to do next — one is worth
 retrying, the other never will be:
 
 | Outcome | Meaning |
 |---|---|
 | *(silence)* | The cached object is the object this compiler produces. |
-| `WRONG OBJECT served for key …` | It is not. The message names what differed — a section such as `.text$mn` is stale code; `.debug$S` or `.chks64` is a foreign build path. The fresh object was used, so this build is unaffected. Find the machine that stored it. The compile is recorded as `VERIFY-MISMATCH` rather than `HIT` — in `invocations.log`, on the `PACE_VERBOSE` trace line, and as `wrong object` in `--show-stats`, which rates the hit rate against it — because the build did not use what the cache served. |
+| `WRONG OBJECT served for key …` | It is not. The message names what differed — a section such as `.text$mn`, a relocation, the symbol table — and it is printed even when only the debug records differ if they name *this* checkout (the entry was built here and is stale) or if this compile's records name no path at all (`/pathmap`, so a difference there is content). The fresh object was used, so this build is unaffected. Find the machine that stored it. The compile is recorded as `VERIFY-MISMATCH` rather than `HIT` — in `invocations.log`, on the `PACE_VERBOSE` trace line, and as `wrong object` in `--show-stats`, which rates the hit rate against it — because the build did not use what the cache served. |
+| `CROSS-CHECKOUT hit for key …` | The cached object was built in another checkout or on another machine. It differs from this compile only in `.debug$S`, `.debug$T` and `.chks64` — the debug records and checksum of where the compile happened — and its code, data, relocations and symbols are identical, compared section by section even when the two differ in length. The cache shares such objects across checkouts on purpose ([#203](https://github.com/LASTRADA-Software/pace/issues/203)); debug info then points at the producing checkout. Nothing to fix. Recorded as `VERIFY-CROSS-CHECKOUT` — not `HIT`, because the build linked the fresh object, and not `VERIFY-MISMATCH`, because the cached object was not wrong; `--show-stats` counts it as `elsewhere`. |
 | `NONDETERMINISTIC compiler for key …` | Not a cache fault. The served object differed from a fresh compile, so the launcher compiled a second time — and the two fresh objects differ from each other too: this compiler does not reproduce its own output for this translation unit (seen with `cl` on some units). Nothing is known about the cached object either way, and the entry is kept. Recorded as `HIT`. |
 | `VERIFY FAILED for key …` | The fresh compile of this source failed, so the served object cannot be what this compiler produces from it. The served object is kept for this build. Find what changed in the source or the toolchain, and treat the entry as suspect. Recorded as `VERIFY-FAILED`. |
 | `could not verify the hit for key …` | The check did not complete: a file could not be read, or the served object could not be put back after a failed fresh compile. Nothing is known about the cached object either way, and the next hit may well answer. |

@@ -1200,6 +1200,23 @@ same on both — the same defect with no MSVC anywhere near it.
   which headers the text is made of (`IncludeDir`, `ForcedInclude` and
   `PrecompiledHeaderInput` stay; `DroppedFromPreprocess`), so a spelling added to the
   table is dropped by construction rather than by someone remembering the fourth place.
+- **Which argument is the SOURCE is the HOST's question, and the key's spelling is the
+  layout's** ([#1785](https://github.com/LASTRADA-Software/pace/issues/1785)). The parser
+  asked `IsOption` alone, so on a Linux host running msvc-wine's `cl` or clang-cl the
+  absolute source CMake always writes (`/home/u/src/a.cpp`) read as an option, the line had
+  no source, and every such cross build passed through uncached in silence. What the
+  spawned DRIVER reads is a fact about this machine, so `ParseCommand` takes a
+  `SlashArguments` -- `HostSlashArguments` in production, both values in every test -- and
+  under `MayNameAPath` a `/`-led argument with a source suffix is the source unless a `/`
+  spelling the launcher knows claims it (`/U`, `/D`, `/Tc`, `/Tp`, `/o`: clang-cl reads
+  `/Users/x.cpp` as `/U sers/x.cpp` and `/opt/a.cpp` as `/o`, so the model errs NARROW and
+  that compile misses).
+  Everything after `--` is an input, the driver's own rule and CMake's clang-cl rule
+  (`-c -- $in`), and nothing after it is a macro switch for a worker. A source named
+  through joined `/Tp<file>` is refused, never keyed on the line's other source. No key tag
+  moved: these lines were never cached, so no entry changes meaning. Every line that is not
+  cached now records WHICH reason (`NotCacheable`, one ordered list in `ParseCommand`), and
+  `PACE_VERBOSE` says it.
   - **This did not bump `objkey-*` / `manifest-*`, and that is the deliberate half.**
     (The tags now read `v4`, moved by issue #64's manifest half — a different change, for
     a reason this one does not reach; the re-key here rides along in that invalidation
@@ -1595,8 +1612,9 @@ What was measured, on this tree, rather than reasoned from "ELF is reproducible"
 | nothing — same object path, 2 s and 300 s apart | the 4-byte `TimeDateStamp`, and **nothing else** | the same | **identical**, with and without `-g` |
 | the object's directory | + `.debug$S`, `.chks64` | nothing more | identical |
 | the source's directory | + `.debug$S`, `.chks64` | nothing more | identical |
+| the checkout's root, `/Z7`, roots of different LENGTH (`cl` 19.51, VS clang-cl; 2026-11-30, #1787) | + `.debug$S` **and `.debug$T`** (`LF_BUILDINFO`), `.chks64`, each a different SIZE, so every later file pointer, the symbol-table pointer and those sections' aux lengths move | + `.debug$S`, `.debug$T`, their aux checksums | identical |
 
-Five rules follow, and the second is the one an obvious fix gets wrong:
+Six rules follow, and the second is the one an obvious fix gets wrong:
 
 - **ELF keeps the byte comparison.** This is a platform gap, not a total failure.
   Normalising a field there would overlook a real difference to fix a problem that
@@ -1610,11 +1628,35 @@ Five rules follow, and the second is the one an obvious fix gets wrong:
   from another checkout, whose entire difference lives in `.debug$S`. That is the
   case an operator turns verification on to catch, and excusing it is #493 cured by
   no longer looking — which passes every test written for #493 itself.
+- **Reported is not the same as reported WRONG** ([#1787](https://github.com/LASTRADA-Software/pace/issues/1787)).
+  171 of 172 verified hits over a second checkout read `WRONG OBJECT` for their path
+  records alone, which made the line useless for the one it exists for. So a hit whose
+  ONLY difference is in `.debug$S`, `.debug$T` and `.chks64` is `CROSS-CHECKOUT` —
+  recorded `VERIFY-CROSS-CHECKOUT`, never `HIT` (the fresh object is still linked) and
+  never counted as a wrong object — but **only on two witnesses**:
+  the fresh object's debug records name this checkout (paths are recorded at all; under
+  `/pathmap` they are not, and a difference there is content) and the served one's do
+  not (it was not built HERE, which would make it a stale entry whose line tables moved).
+  Either witness missing is `WRONG OBJECT`, saying which. The witness is the root
+  scan's matching -- both separators, case folded, every encoding -- NARROWED twice
+  (`DebugRecordsNameCheckout`): it asks only the build tree, because every other part can
+  CONTAIN another checkout -- the dependency root is shared, the source root contains any
+  checkout nested in it (`<root>/.claude/worktrees/x`, how this project's agents work), and
+  a working directory that is an ANCESTOR of the checkout contains every tree built beneath
+  it (CI's Windows E2E job runs its script from the repository root, and every `cl` object
+  path there began with it: a cross-checkout hit read as stale, `WRONG OBJECT`) -- and a part
+  counts only where a path ends it. A false "names it" is never free: on the SERVED object
+  it is the `WRONG OBJECT` this exists to withhold, on the FRESH one the kinder verdict for
+  a difference that may be content. An in-source build, whose build tree IS the source root,
+  keeps the nested gap, which errs toward `WRONG OBJECT`.
 - **Parsing never grants an excuse.** The one normalised region is a single header
   field whose offset is read from a two-row layout table (`/bigobj` is an allowed
-  argument, so such a build is cacheable and its clock is at offset 8). The section
-  walk exists only to say WHERE a difference was, so a parser defect can make a
-  message vague and cannot make a wrong object pass.
+  argument, so such a build is cacheable and its clock is at offset 8). The only
+  verdict the section walk decides is `PathRecordsOnly`, which is still a reported
+  difference, and it is reached only from the STRICT walk (`ReadCoffStructure`): every
+  header, section, relocation table (`NRELOC_OVFL` honoured), line-number table, symbol
+  and string table accounted for, or no structure and plain `Different`. A parser
+  defect can make a message vague and cannot make a wrong object pass.
 - **Which image is unreadable decides the answer, and it is asymmetric.** A FRESH
   object this build cannot lay out is this build's blind spot — `HitVerdict::Unsupported`,
   refusing by name, because an operator who reads "cannot verify" as "your cache is
@@ -1627,9 +1669,11 @@ Five rules follow, and the second is the one an obvious fix gets wrong:
 And the acceptance shape, because a verifier is the one component whose *failure to
 fire* is invisible: a correct hit verifying clean proves nothing on its own — a
 verifier that stops crying wolf by no longer looking passes that perfectly. Every
-change here also shows a deliberately corrupted object still answering `Mismatched`,
-and an object from another checkout still answering `Mismatched`, on **real compiler
-output** rather than only on synthetic bytes.
+change here also shows a deliberately corrupted object still answering `Different`,
+and an object from another path answering `PathRecordsOnly` — never `Identical` or
+`EquivalentApartFromVolatile` — on **real compiler output** rather than only on
+synthetic bytes; and a change in code, a relocation, a `.bss` size, a symbol or a COMDAT
+selection beside a path-record difference still answering `Different`.
 
 ## A compiler records WHERE it was built, and the key cannot see that
 
@@ -2153,8 +2197,10 @@ path HITs across the two checkouts in every spelling.
   The verifier compiles to the same path, so the build links the fresh object; logging
   it as a hit counted every wrong object the verifier caught as a success. Note what it
   still reports on `cl`: a cross-checkout hit of a portable object differs in
-  `.debug$S`, which the verifier does not excuse (the section above), so a verified
-  cross-checkout `cl` hit is a `VERIFY-MISMATCH` by design.
+  `.debug$S` and `.debug$T`, which the verifier does not excuse (the section above), so a
+  verified cross-checkout `cl` hit is never a `HIT` by design -- and, when the debug records
+  witness it, `VERIFY-CROSS-CHECKOUT` with `CROSS-CHECKOUT` on stderr, never `VERIFY-MISMATCH`
+  or `WRONG OBJECT` (#1787).
 - **Residuals, stated where they apply**: a root reached through an alias neither spelling
   names is not found; and two spellings of ONE root that tokenize alike share the
   portable key, so only an exported root spelled differently keys apart.

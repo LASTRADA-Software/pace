@@ -47,6 +47,11 @@ struct CoffLayout
     std::size_t symbolPointerAt {};   ///< Offset of `PointerToSymbolTable`.
     std::size_t symbolCountAt {};     ///< Offset of `NumberOfSymbols`.
     std::size_t symbolRecordSize {};  ///< 18 bytes, 20 on `/bigobj`.
+    /// Width of a symbol record's `SectionNumber`, which sits at offset 12 in both
+    /// layouts: a signed 16-bit field, a signed 32-bit one on `/bigobj`.
+    std::size_t symbolSectionNumberWidth {};
+    std::size_t symbolStorageClassAt {}; ///< Offset of `StorageClass` within a symbol record.
+    std::size_t symbolAuxCountAt {};     ///< Offset of `NumberOfAuxSymbols` within a symbol record.
     /// Offset of `SizeOfOptionalHeader`, or nothing where the layout has no optional
     /// header at all -- which is a different fact from one of size zero.
     std::optional<std::size_t> optionalHeaderSizeAt {};
@@ -119,19 +124,86 @@ struct ObjectSections
     std::vector<ObjectSection> sections;
 };
 
-/// The sections of a COFF image read by @p layout, whose data lies inside the image.
+/// One field of a COFF record: where it starts within the record, and how wide it is.
+struct CoffField
+{
+    std::size_t at {};    ///< Offset of the field within its record.
+    std::size_t width {}; ///< Width of the field, in bytes.
+};
+
+/// The section-header fields a structural reader follows. One section-header layout
+/// serves both file-header layouts.
+struct CoffSectionHeaderFields
+{
+    CoffField size;            ///< `SizeOfRawData`.
+    CoffField data;            ///< `PointerToRawData`.
+    CoffField relocations;     ///< `PointerToRelocations`.
+    CoffField lineNumbers;     ///< `PointerToLinenumbers`.
+    CoffField relocationCount; ///< `NumberOfRelocations`.
+    CoffField lineNumberCount; ///< `NumberOfLinenumbers`.
+    CoffField characteristics; ///< `Characteristics`.
+};
+
+/// Where each of them sits in the forty-byte section header.
+inline constexpr CoffSectionHeaderFields CoffSectionHeader {
+    .size = { .at = 16, .width = 4 },
+    .data = { .at = 20, .width = 4 },
+    .relocations = { .at = 24, .width = 4 },
+    .lineNumbers = { .at = 28, .width = 4 },
+    .relocationCount = { .at = 32, .width = 2 },
+    .lineNumberCount = { .at = 34, .width = 2 },
+    .characteristics = { .at = 36, .width = 4 },
+};
+
+/// A section-definition auxiliary record's leading fields -- `Length`,
+/// `NumberOfRelocations`, `NumberOfLinenumbers` and `CheckSum` -- which describe the
+/// section's CONTENTS, at the same offsets in both layouts. `Number` and `Selection`
+/// follow them.
+inline constexpr CoffField CoffSectionDefinitionContents { .at = 0, .width = 12 };
+
+/// `IMAGE_SYM_CLASS_STATIC`, the storage class of a section-definition symbol.
+inline constexpr std::uint8_t CoffStaticStorageClass = 3;
+
+/// One COFF section as every byte the file holds for it, read by INDEX.
 ///
-/// Lenient, for `ObjectEquivalence`, whose walk is purely descriptive: a section whose
-/// data does not fit is left out rather than failing the walk, so a parser defect can
-/// make a message vague and cannot change a verdict.
+/// For a reader that compares two images structurally, so nothing is left out: a
+/// section with no data in the file is still listed (its position is its
+/// `SectionNumber`), and its relocation and line-number records are spans of their own.
+struct CoffSectionRecord
+{
+    std::string name;                       ///< Resolved through the string table.
+    std::span<std::byte const> header;      ///< The forty-byte section header.
+    std::span<std::byte const> data;        ///< The raw data; empty where the file holds none.
+    std::span<std::byte const> relocations; ///< Every relocation record (`NRELOC_OVFL` honoured).
+    std::span<std::byte const> lineNumbers; ///< Every COFF line-number record.
+};
+
+/// A COFF image cut into the regions that carry meaning.
+struct CoffStructure
+{
+    /// The file header and any optional header: everything before the section table.
+    std::span<std::byte const> header;
+    /// Every section, in table order, so the record at index `i` is `SectionNumber` `i + 1`.
+    std::vector<CoffSectionRecord> sections;
+    std::span<std::byte const> symbols; ///< The symbol table's records.
+    std::span<std::byte const> strings; ///< The string table, through to the end of the file.
+};
+
+/// Cut @p image into its structure, STRICTLY.
+///
+/// It feeds a reader that DECIDES, so it is strict: a section header, data range, relocation table,
+/// line-number table or symbol table that does not fit inside the image is no structure
+/// at all, never a partial one -- a region left out would be a region nobody compared.
+/// A relocation count past 16 bits (`IMAGE_SCN_LNK_NRELOC_OVFL`) is read from the first
+/// relocation record, as the format specifies, so the span holds every record.
 /// @param layout The layout to read by.
 /// @param image The bytes.
-/// @return The sections; empty when the table cannot be followed.
-[[nodiscard]] std::vector<ObjectSection> CoffSections(CoffLayout const& layout, std::span<std::byte const> image);
+/// @return The structure, or nothing when any part of it cannot be followed.
+[[nodiscard]] std::optional<CoffStructure> ReadCoffStructure(CoffLayout const& layout, std::span<std::byte const> image);
 
 /// Lay out @p image as whichever format it is.
 ///
-/// **Strict, unlike `CoffSections`**: a section claiming data that does not fit, or a
+/// **Strict**: a section claiming data that does not fit, or a
 /// table that cannot be followed, is no layout at all. A reader deciding what a program
 /// can see must not be handed a partial list and take it for the whole one.
 /// @param image The bytes.

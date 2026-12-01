@@ -839,6 +839,51 @@ struct PassThroughMatch
 ///         an object tied to an artefact the key cannot see.
 [[nodiscard]] bool ProducesSideArtefact(std::string_view arg, DriverSpec const& driver);
 
+/// What an MSVC-family argument opening with `/` may mean on the host that runs the
+/// compiler (#1785).
+///
+/// The HOST's question, not the layout's: it is about what the driver spawned on this
+/// machine reads, and on a POSIX host `cl` under wine and clang-cl both read
+/// `/home/u/a.cpp` as the file it names. How a path is SPELLED in the key is the
+/// layout's question, and `RelativizeArgs` already answers it. Injected rather than read
+/// from the build, so both directions run on every host.
+///
+/// Private: never transmitted or persisted, so no enumerator carries an explicit value.
+enum class SlashArguments : std::uint8_t
+{
+    /// A leading `/` always introduces an option -- a Windows host.
+    OptionsOnly,
+    /// A leading `/` may begin an absolute path -- every other host.
+    MayNameAPath,
+};
+
+/// What a leading `/` may mean on the host this launcher was built for.
+#if defined(_WIN32)
+inline constexpr SlashArguments HostSlashArguments = SlashArguments::OptionsOnly;
+#else
+inline constexpr SlashArguments HostSlashArguments = SlashArguments::MayNameAPath;
+#endif
+
+/// Why a command line is not a cacheable compile -- the first reason that holds, in the
+/// order `ParseCommand` asks them, so `PACE_VERBOSE` can name it (#1785: the compile that
+/// lost its source to an option spelling was passed through in silence).
+///
+/// Private: never transmitted or persisted, so no enumerator carries an explicit value.
+enum class NotCacheable : std::uint8_t
+{
+    UnknownCompiler,       ///< No compiler, or one the launcher does not classify.
+    UncacheableFlag,       ///< An argument says so: `ParsedCommand::uncacheable` names which.
+    SideArtefact,          ///< A second artefact, or `cl /Yu`: `ParsedCommand::sideArtefact`.
+    SeparatedPassThrough,  ///< `-clang:-MF` with its value apart: `ParsedCommand::separatedPassThrough`.
+    PreprocessOnly,        ///< `-E`, `/EP`, `/P`.
+    NotCompileOnly,        ///< No `/c` or `-c`: a link, or a compile-and-link.
+    SourceThroughSelector, ///< A source named by `/Tp<file>` or `/Tc<file>`.
+    AmbiguousSource,       ///< More than one source.
+    NoSource,              ///< No argument names one.
+    NoObjectPath,          ///< No `/Fo` or `-o`.
+    Last,                  ///< The count; not a reason.
+};
+
 /// The pieces of a compile command line the launcher needs to key, cache, and
 /// reproduce a compilation.
 struct ParsedCommand
@@ -865,8 +910,36 @@ struct ParsedCommand
     /// guessed at: a hit writes the depfile the build named, and a misread name is a
     /// build whose headers stop triggering rebuilds (#1531). See `PathValueFlag::joinedOnly`.
     bool separatedPassThrough { false };
-    bool parsedOk { false }; ///< False if the line is not a cacheable compile.
+    /// Why the line is not a cacheable compile, or nothing when it is -- the one record of
+    /// that fact, which `ParsedOk()` reads. A command nobody parsed is not cacheable.
+    std::optional<NotCacheable> notCacheable { NotCacheable::UnknownCompiler };
+    /// Where `--` stood in the command line `ParseCommand` read, by its index there; nothing
+    /// when there was none. Everything after it is an input -- the driver's rule -- so no
+    /// walker that reads OPTIONS goes past it (`OptionsEnd`).
+    std::optional<std::size_t> endOfOptions;
+
+    /// @return True when the line is a cacheable compile.
+    [[nodiscard]] bool ParsedOk() const noexcept
+    {
+        return !notCacheable.has_value();
+    }
 };
+
+/// Where the options end in @p argv: the index of its `--`, or its length when it has none.
+///
+/// The one answer every walker that reads options asks (#1785), decided once by
+/// `ParseCommand` from the same arguments, rather than each walker matching `--` or the
+/// source by itself: a walker that forgot `--` read a source after it as an option -- clang-cl's
+/// `/Users/x.cpp` as an `#undef`, a `/Tcache/x.c` as a language selector.
+/// @param cmd  The command, parsed from @p argv.
+/// @param argv The command line `cmd` was parsed from; a longer one is cut at its length.
+/// @return An index into @p argv: `[1, OptionsEnd)` are the arguments that may be options.
+[[nodiscard]] std::size_t OptionsEnd(ParsedCommand const& cmd, std::span<std::string const> argv) noexcept;
+
+/// What `PACE_VERBOSE` says about a line that is not cached.
+/// @param cmd A parsed command.
+/// @return The sentence for its `notCacheable` reason; empty when it is cacheable.
+[[nodiscard]] std::string DescribeNotCacheable(ParsedCommand const& cmd);
 
 /// Look up the descriptor for a compiler flavor.
 /// @param flavor The flavor to describe.
@@ -961,11 +1034,14 @@ struct ParsedCommand
 /// defaults to `./a.o` — a path the launcher cannot reconstruct), is
 /// preprocess-only, or writes a second artefact besides the object (a BMI or a
 /// precompiled header) or uses a precompiled header under `cl` (see
-/// `ProducesSideArtefact`) — the launcher then falls back to a plain exec.
+/// `ProducesSideArtefact`) — the launcher then falls back to a plain exec, and
+/// `notCacheable` says which.
 ///
 /// @param argv The full invocation, argv[0] being the compiler.
+/// @param slashes What a leading `/` may mean on the host -- `HostSlashArguments` in
+///        production. Required, so no caller inherits a host's answer by omission.
 /// @return The parsed command; `parsedOk` gates cacheability.
-[[nodiscard]] ParsedCommand ParseCommand(std::span<std::string const> argv);
+[[nodiscard]] ParsedCommand ParseCommand(std::span<std::string const> argv, SlashArguments slashes);
 
 /// Build the argv that preprocesses `cmd`'s translation unit to stdout.
 ///

@@ -524,6 +524,7 @@ namespace
             case Outcome::StoreFailed:
             case Outcome::Stale:
             case Outcome::VerifyFailed:
+            case Outcome::VerifyCrossCheckout:
                 return true;
             case Outcome::Uncacheable:
             case Outcome::Unavailable:
@@ -549,6 +550,8 @@ namespace
         std::map<std::string, std::uint64_t> localDefenses;
         /// Hits `PACE_VERIFY` rejected; see `Outcome::VerifyMismatch`.
         std::uint64_t verifyMismatches {};
+        /// Verified hits built in another checkout; see `Outcome::VerifyCrossCheckout`.
+        std::uint64_t crossCheckoutHits {};
         /// Compiles an input changed during; see `Outcome::InputsMoved`.
         std::uint64_t inputsMoved {};
         /// Compiles whose STORE was not taken; see `Outcome::StoreFailed`.
@@ -597,7 +600,7 @@ namespace
         [[nodiscard]] std::uint64_t Total() const noexcept
         {
             return hits + misses + uncacheable + unavailable + verifyMismatches + inputsMoved + storeFailures + staleHits
-                   + verifyFailures;
+                   + verifyFailures + crossCheckoutHits;
         }
 
         /// The compiles the cache was ASKED for, which is what a hit rate is rated against;
@@ -698,6 +701,8 @@ namespace
             return Outcome::Stale;
         if (token == "VERIFY-FAILED")
             return Outcome::VerifyFailed;
+        if (token == "VERIFY-CROSS-CHECKOUT")
+            return Outcome::VerifyCrossCheckout;
         return Outcome::Unavailable;
     }
 
@@ -1190,6 +1195,10 @@ namespace
             out << "  wrong object : " << Colorize(std::to_string(tally.verifyMismatches), palette.bad, palette.reset)
                 << "  (hits PACE_VERIFY rejected -- " << Colorize("WRONG OBJECT SERVED", palette.bad, palette.reset)
                 << "; the fresh compile was used)\n";
+        if (tally.crossCheckoutHits > 0)
+            out << "  elsewhere    : " << Colorize(std::to_string(tally.crossCheckoutHits), palette.neutral, palette.reset)
+                << "  (hits PACE_VERIFY found built in another checkout -- shared by design; the fresh compile was "
+                   "used)\n";
         if (tally.verifyFailures > 0)
             out << "  verify failed: " << Colorize(std::to_string(tally.verifyFailures), palette.bad, palette.reset)
                 << "  (hits PACE_VERIFY could not recompile -- the source no longer compiles, so the served object is "
@@ -1270,6 +1279,8 @@ std::string_view ToStringView(Outcome outcome) noexcept
             return "STALE";
         case Outcome::VerifyFailed:
             return "VERIFY-FAILED";
+        case Outcome::VerifyCrossCheckout:
+            return "VERIFY-CROSS-CHECKOUT";
         case Outcome::Unavailable:
             break;
     }
@@ -1284,6 +1295,10 @@ Outcome OutcomeOfServedHit(HitVerdict verdict) noexcept
             return Outcome::VerifyFailed;
         case HitVerdict::Mismatched:
             return Outcome::VerifyMismatch;
+        // Not a hit either -- the verifier compiled to the same path, so the build links the
+        // fresh object -- and not a wrong one (#1787).
+        case HitVerdict::ForeignBuildPath:
+            return Outcome::VerifyCrossCheckout;
         case HitVerdict::NotChecked:
         case HitVerdict::Matched:
         case HitVerdict::Inconclusive:
@@ -1532,6 +1547,9 @@ namespace
                         break;
                     case Outcome::VerifyFailed:
                         ++tally->verifyFailures;
+                        break;
+                    case Outcome::VerifyCrossCheckout:
+                        ++tally->crossCheckoutHits;
                         break;
                 }
                 if (CountsAsServable(record.outcome))
@@ -2061,6 +2079,8 @@ std::string FormatHtmlReport(std::string_view groupFilter)
     // dashboard of a machine that never verifies would teach a reader to skip it.
     if (overall.verifyMismatches > 0)
         AppendTallyCard(out, "wrong objects", overall.verifyMismatches, "bad");
+    if (overall.crossCheckoutHits > 0)
+        AppendTallyCard(out, "other checkout", overall.crossCheckoutHits, "uncache");
     // Conditional for the same reason: most dashboards have no editor racing a build.
     if (overall.inputsMoved > 0)
         AppendTallyCard(out, "inputs moved", overall.inputsMoved, "uncache");

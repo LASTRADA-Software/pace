@@ -33,8 +33,8 @@
 #      program data -- `__FILE__`, or the builtin `std::source_location` is made
 #      of -- is NOT served into a second checkout, in either direct mode, while
 #      one that bakes none still is; the first checkout still hits its own copy;
-#      and a hit `PACE_VERIFY` rejects is logged `VERIFY-MISMATCH`, never
-#      `HIT`. No key can see those paths -- the direct-mode key never sees the
+#      and a verified cross-checkout `cl` hit is logged `VERIFY-CROSS-CHECKOUT`,
+#      never `HIT` and never a WRONG OBJECT. No key can see those paths -- the direct-mode key never sees the
 #      `__FILE__` expansion and `source_location` reaches no key at all -- so
 #      the launcher reads the object (apps/pace-cc/RootBinding.hpp).
 #   9. Roots that do not identify the checkout: a RELATIVE export (`.` and `build`),
@@ -444,6 +444,7 @@ function Get-Outcome([string]$stderr) {
 # verifier rejected is its own word. Anchored on the launcher's own trace spelling.
 function Get-BoundOutcome([string]$stderr) {
     if ($stderr -match "pace-cc: VERIFY-MISMATCH key=") { return "VERIFY-MISMATCH" }
+    if ($stderr -match "pace-cc: VERIFY-CROSS-CHECKOUT key=") { return "VERIFY-CROSS-CHECKOUT" }
     if ($stderr -match "pace-cc: HIT key=\S+ \(root-bound:")  { return "BOUND-HIT" }
     if ($stderr -match "pace-cc: MISS key=\S+ \(root-bound:") { return "BOUND-MISS" }
     return Get-Outcome $stderr
@@ -1391,12 +1392,14 @@ try {
             }
         }
 
-        # A verified hit that the verifier rejects is VERIFY-MISMATCH in the log and on
-        # the trace, never HIT. `cl` records the object's absolute path in `.debug$S`
-        # with no debug flag at all and the verifier does not excuse it, so a
-        # cross-checkout `cl` hit is rejected by design; `clang-cl` records no such path
-        # and verifies clean. Both directions are asserted, which is what keeps this from
-        # passing under a launcher that logged every verified hit one way.
+        # A verified hit is logged as what the build USED, never HIT unless that was the
+        # cached object. `cl` records the object's absolute path in `.debug$S` with no
+        # debug flag at all, so a cross-checkout `cl` hit differs from the fresh compile
+        # in the path records alone: the verifier links the fresh object and logs
+        # VERIFY-CROSS-CHECKOUT with a CROSS-CHECKOUT line, and NO WRONG OBJECT line,
+        # because the cached object was not wrong (#1787). `clang-cl` records no such
+        # path and verifies clean as HIT. Both directions are asserted, which is what
+        # keeps this from passing under a launcher that logged every verified hit one way.
         Write-Host "=== verified cross-checkout hit ($cc) ==="
         $tag = "rootbound-$cc-verify"
         $case = Join-Path $BoundTemp $tag
@@ -1422,12 +1425,14 @@ try {
         $logged = @(Get-Content (Join-Path $state "pace-cc\invocations.log") -ErrorAction SilentlyContinue | ForEach-Object { Get-E2ELauncherLogField $_ 'outcome' })
         $oB = Get-BoundOutcome $rB.stderr
         $wrongLine = [bool]($rB.stderr -match "WRONG OBJECT served")
-        $want = if ($cc -eq "cl") { "VERIFY-MISMATCH" } else { "HIT" }
+        $crossLine = [bool]($rB.stderr -match "pace-cc: CROSS-CHECKOUT hit for key")
+        $want = if ($cc -eq "cl") { "VERIFY-CROSS-CHECKOUT" } else { "HIT" }
         if ($rB.code -eq 0 -and (Get-Outcome $rA.stderr) -eq "MISS" -and $oB -eq $want -and $logged.Count -eq 2 `
-            -and $logged[1] -eq $want -and $wrongLine -eq ($want -eq "VERIFY-MISMATCH")) {
-            Write-Host "  a verified hit is logged $want, WRONG OBJECT line=${wrongLine}: OK ($cc)" -ForegroundColor Green
+            -and $logged[1] -eq $want -and -not $wrongLine -and $crossLine -eq ($want -eq "VERIFY-CROSS-CHECKOUT")) {
+            Write-Host "  a verified hit is logged $want, CROSS-CHECKOUT line=${crossLine}, WRONG OBJECT line=${wrongLine}: OK ($cc)" -ForegroundColor Green
         } else {
-            Write-Host ("  VERIFY FAIL ($cc): b=$oB (want $want) logged=[$($logged -join ',')] wrongLine=$wrongLine") -ForegroundColor Red
+            Write-Host ("  VERIFY FAIL ($cc): b=$oB (want $want) logged=[$($logged -join ',')] " +
+                        "crossLine=$crossLine wrongLine=$wrongLine (want False)") -ForegroundColor Red
             Write-Host $rB.stderr
             $exit = 1
         }

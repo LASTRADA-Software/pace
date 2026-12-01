@@ -667,8 +667,29 @@ TEST_CASE("An object whose strings cannot be read as bytes is bound", "[launcher
                   .binding
               == RootBinding::Bound);
     }
+    SECTION("a GPU fat binary, in every format's spelling")
+    {
+        // HIP's `--offload-compress` bundle hides a device `assert`'s `__FILE__` behind its
+        // own header, and Mach-O names both fat binaries under a segment of its own. The
+        // data here is plain text on purpose: these are bound by NAME, whatever they hold.
+        CHECK(ScanForRoots(BuildElf({ { .name = ".hip_fatbin", .data = "bundle", .flags = 0 } }), roots).binding
+              == RootBinding::Bound);
+        CHECK(ScanForRoots(BuildCoff({ { .name = ".hip_fatbin", .data = "bundle" } }, 1000), roots).binding
+              == RootBinding::Bound);
+        CHECK(ScanForRoots(BuildMachO64({ { .name = "__hip_fatbin", .data = "bundle", .segment = "__HIP" } }), roots).binding
+              == RootBinding::Bound);
+        CHECK(ScanForRoots(BuildMachO64({ { .name = "__nv_fatbin", .data = "bundle", .segment = "__NV_CUDA" } }), roots)
+                  .binding
+              == RootBinding::Bound);
+    }
     SECTION("any section opening with a compressor's header")
     {
+        // A compressed offload bundle under a name nobody listed, and its control: one byte
+        // off the magic is ordinary data.
+        CHECK(ScanForRoots(BuildElf({ { .name = ".rodata.blob", .data = "CCOB\x01", .flags = 0 } }), roots).binding
+              == RootBinding::Bound);
+        CHECK(ScanForRoots(BuildElf({ { .name = ".rodata.blob", .data = "CCOA\x01", .flags = 0 } }), roots).binding
+              == RootBinding::Portable);
         auto const zlib =
             BuildElf({ { .name = ".rodata.blob", .data = std::string { "\x78\xDA\x01\x02", 4 }, .flags = 0 } });
         CHECK(ScanForRoots(zlib, roots).binding == RootBinding::Bound);
@@ -689,6 +710,30 @@ TEST_CASE("An object whose strings cannot be read as bytes is bound", "[launcher
         CHECK(ScanForRoots(BuildCoff({ { .name = ".pdata", .data = std::string { "\x78\x01\x00\x00", 4 } } }, 1000), roots)
                   .binding
               == RootBinding::Portable);
+        // `cl`'s one-constant `.rdata` COMDATs (#1786): the string `"x^2"` and a double whose
+        // low bytes are `78 9C`, each measured binding a real object to its checkout. Every
+        // `$` grouping is the same section to the linker. And a `.rdata` naming the root is
+        // still found -- the exemption is from the sniff, never from the scan.
+        struct RdataRow
+        {
+            std::string_view name;
+            std::string data;
+            RootBinding expected;
+        };
+        auto const rdataRows = std::to_array<RdataRow>({
+            { .name = ".rdata", .data = std::string { "x^2\0", 4 }, .expected = RootBinding::Portable },
+            { .name = ".rdata",
+              .data = std::string { "\x78\x9C\x00\x00\x00\x00\xF0\x3F", 8 },
+              .expected = RootBinding::Portable },
+            { .name = ".rdata$r", .data = std::string { "\x78\xDA\x01\x02", 4 }, .expected = RootBinding::Portable },
+            { .name = ".rdata", .data = "/home/ci/checkout-a/tu.cpp", .expected = RootBinding::Bound },
+        });
+        for (auto const& row: rdataRows)
+        {
+            INFO(row.name << " opening " << static_cast<int>(static_cast<unsigned char>(row.data.front())));
+            CHECK(ScanForRoots(BuildCoff({ { .name = std::string { row.name }, .data = row.data } }, 1000), roots).binding
+                  == row.expected);
+        }
         CHECK(ScanForRoots(
                   BuildMachO64(
                       { { .name = "__cstring", .data = std::string { "\x28\xB5\x2F\xFD\x00", 5 }, .segment = "__TEXT" } }),
@@ -1335,4 +1380,86 @@ TEST_CASE("A worker-shaped compile of a client's preprocessed text is bound to t
     auto const scan = ScanForRoots(bytes, RootSpellings(CheckoutWith(client.string(), clientBuild, clientBuild)));
     INFO("evidence: " << scan.evidence);
     CHECK(scan.binding == RootBinding::Bound);
+}
+
+TEST_CASE("The verifier's witness reads the debug records the scan skips", "[launcher][rootbinding][1787]")
+{
+    // #1787's witness: whether an object's DEBUG records name this checkout. The
+    // opposite set from the scan's, so each row has its mirror: a root in program data
+    // alone is not a debug record naming it, and a root in a debug record is.
+    auto const checkout = CheckoutAt("/home/ci/checkout-a");
+    auto const named = std::string { "/home/ci/checkout-a/build/tu.o" };
+    struct Row
+    {
+        std::string_view where;
+        std::string section;
+        std::string data;
+        bool names;
+    };
+    auto const rows = std::to_array<Row>({
+        { .where = "CodeView symbols", .section = ".debug$S", .data = named, .names = true },
+        { .where = "CodeView types", .section = ".debug$T", .data = named, .names = true },
+        { .where = "a debug record naming another checkout",
+          .section = ".debug$S",
+          .data = "/home/ci/checkout-b/build/tu.o",
+          .names = false },
+        { .where = "a sibling checkout whose root begins with this one's",
+          .section = ".debug$S",
+          .data = "/home/ci/checkout-a2/build/tu.o",
+          .names = false },
+        { .where = "the build tree itself, terminated",
+          .section = ".debug$S",
+          .data = std::string { "/home/ci/checkout-a/build\0", 26 },
+          .names = true },
+        // A checkout NESTED in this one -- `<root>/.claude/worktrees/x`, how this project's
+        // agents work -- names `<root>/` in every path, and was still built elsewhere.
+        { .where = "a checkout nested inside this one",
+          .section = ".debug$S",
+          .data = "/home/ci/checkout-a/.claude/worktrees/x/build/tu.o",
+          .names = false },
+        { .where = "a sibling build tree whose name begins with this one's",
+          .section = ".debug$S",
+          .data = "/home/ci/checkout-a/build-x/tu.o",
+          .names = false },
+        { .where = "program data only", .section = ".rdata", .data = named, .names = false },
+    });
+    for (auto const& row: rows)
+    {
+        INFO(row.where);
+        auto const image =
+            BuildCoff({ { .name = ".text$mn", .data = "CODE" }, { .name = row.section, .data = row.data } }, 1000);
+        CHECK(DebugRecordsNameCheckout(image, checkout) == row.names);
+    }
+
+    // A case-folded, back-slashed spelling is the same root, as it is to the scan: a missed
+    // spelling here would call a stale entry harmless.
+    auto const windowsCheckout = CheckoutAt(R"(C:\src\checkout-a)");
+    auto const spelled = BuildCoff({ { .name = ".debug$S", .data = "c:/SRC/checkout-a/build/tu.obj" } }, 1000);
+    CHECK(DebugRecordsNameCheckout(spelled, windowsCheckout));
+
+    // The dependency root is every checkout's on this machine, so an object built in
+    // another checkout names it as well: it witnesses nothing, while the build tree
+    // beside it still does.
+    auto withDeps = CheckoutAt("/home/ci/checkout-a");
+    withDeps.exported.dependencyRoot = "/home/ci/.cache/cpm";
+    withDeps.resolved.dependencyRoot = withDeps.exported.dependencyRoot;
+    auto const depsOnly = BuildCoff({ { .name = ".debug$S", .data = "/home/ci/.cache/cpm/catch2/catch.hpp" } }, 1000);
+    CHECK_FALSE(DebugRecordsNameCheckout(depsOnly, withDeps));
+    CHECK(DebugRecordsNameCheckout(BuildCoff({ { .name = ".debug$S", .data = named } }, 1000), withDeps));
+
+    // Nor is the working directory: a compile run from an ANCESTOR of the checkout -- a
+    // script at the repository root building trees beneath it, `/home/ci` here -- has it
+    // in every object path below it, another checkout's included (measured: CI's Windows
+    // E2E job, `cl` naming nothing but its object path). The build tree still witnesses.
+    auto const fromAncestor = CheckoutWith("/home/ci/checkout-a", "/home/ci/checkout-a/build", "/home/ci");
+    auto const otherCheckout = BuildCoff({ { .name = ".debug$S", .data = "/home/ci/checkout-b/build/tu.o" } }, 1000);
+    CHECK_FALSE(DebugRecordsNameCheckout(otherCheckout, fromAncestor));
+    CHECK(DebugRecordsNameCheckout(BuildCoff({ { .name = ".debug$S", .data = named } }, 1000), fromAncestor));
+
+    // An object the walk cannot lay out is scanned whole: broad, the safe direction here.
+    std::vector<std::byte> unreadable;
+    std::ranges::transform(std::string_view { "some format naming /home/ci/checkout-a/build/tu.o" },
+                           std::back_inserter(unreadable),
+                           [](char c) { return static_cast<std::byte>(c); });
+    CHECK(DebugRecordsNameCheckout(unreadable, checkout));
 }

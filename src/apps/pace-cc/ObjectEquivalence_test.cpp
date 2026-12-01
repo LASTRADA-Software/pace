@@ -134,17 +134,17 @@ TEST_CASE("An object built in another checkout is reported, not excused", "[laun
     // #493's false positives by no longer looking -- and would go silent on the
     // case an operator turns verification on to catch.
     //
-    // It is reported as a DIFFERENCE, and the message says which kind, because a
-    // foreign build path and stale code are acted on differently and "wrong object"
-    // alone names neither.
+    // It is reported as a difference of its own kind (#1787), because a foreign build
+    // path and stale code are acted on differently and "wrong object" alone names
+    // neither. Whether it IS a foreign path is `HitVerification`'s question.
     auto const served = BuildCoff(ClSections("CODE", "C:\\checkout-a\\tu.obj"), 1000);
     auto const fresh = BuildCoff(ClSections("CODE", "C:\\checkout-b\\tu.obj"), 2000);
     REQUIRE(served.size() == fresh.size());
 
     auto const result = CompareObjectImages(served, fresh);
-    CHECK(result.outcome == ObjectComparison::Different);
+    CHECK(result.outcome == ObjectComparison::PathRecordsOnly);
     CHECK(result.detail.contains(".debug$S"));
-    CHECK(result.detail.contains("different path"));
+    CHECK(result.detail.contains("where the compile happened"));
     CHECK_FALSE(result.detail.contains(".text$mn"));
 }
 
@@ -154,7 +154,7 @@ TEST_CASE("A differing source checksum is reported as a place, not as code", "[l
     auto const fresh = BuildCoff(ClSections("CODE", "C:\\build\\tu.obj", "BBBBBBBB"), 1000);
 
     auto const result = CompareObjectImages(served, fresh);
-    CHECK(result.outcome == ObjectComparison::Different);
+    CHECK(result.outcome == ObjectComparison::PathRecordsOnly);
     CHECK(result.detail.contains(".chks64"));
 }
 
@@ -169,7 +169,186 @@ TEST_CASE("A path record AND different code reads as different code", "[launcher
     auto const result = CompareObjectImages(served, fresh);
     CHECK(result.outcome == ObjectComparison::Different);
     CHECK(result.detail.contains(".text$mn"));
-    CHECK_FALSE(result.detail.contains("different path"));
+    CHECK_FALSE(result.detail.contains("differ only"));
+}
+
+namespace
+{
+
+/// The parts of a stub object the structural cases vary, each defaulted to one fixed
+/// object. A case copies it and changes ONE thing.
+struct ObjectShape
+{
+    std::string path { R"(C:\checkout-a\build\tu.obj)" };
+    std::string types { R"(C:\checkout-a\build)" };
+    std::string code { "\xE8\x00\x00\x00\x00\xC3", 6 };
+    std::string relocations { StubRelocation(1, 4, 4) };
+    std::uint32_t textCharacteristics { 0x60501020 };
+    std::uint32_t bssSize { 16 };
+    std::uint8_t textSelection { 2 };
+    std::uint32_t textChecksum { 0x1234 };
+    std::string function { "answer" };
+};
+
+/// A `cl /Z7 /Gy`-shaped object: a directive, both debug sections, code with a
+/// relocation, a `.bss`, the checksum, and a symbol table with section definitions.
+/// @param shape What varies.
+/// @param timestamp The clock.
+/// @param layout Which header layout.
+/// @return The image.
+[[nodiscard]] std::vector<std::byte> BuildShaped(ObjectShape const& shape,
+                                                 std::uint32_t timestamp,
+                                                 StubLayout layout = StubLayout::Standard)
+{
+    auto const section = [](std::string name, std::string data) {
+        return StubCoffSection {
+            .name = std::move(name), .data = std::move(data), .relocations = {}, .characteristics = 0, .uninitializedSize = 0
+        };
+    };
+    auto text = section(".text$mn", shape.code);
+    text.relocations = shape.relocations;
+    text.characteristics = shape.textCharacteristics;
+    auto bss = section(".bss", {});
+    bss.uninitializedSize = shape.bssSize;
+
+    // Section numbers are 1-based table positions: .debug$S is 2, .debug$T 3, .text$mn 4.
+    constexpr std::uint8_t Static = 3;
+    constexpr std::uint8_t External = 2;
+    auto const debugLength = static_cast<std::uint32_t>(shape.path.size());
+    auto const typesLength = static_cast<std::uint32_t>(shape.types.size());
+    return BuildCoffDetailed(
+        { section(".drectve", "-defaultlib:libcpmt"),
+          section(".debug$S", shape.path),
+          section(".debug$T", shape.types),
+          text,
+          bss,
+          section(".chks64", "01234567") },
+        { StubSymbol(".debug$S", 2, Static, 1, layout),
+          StubSectionAux(debugLength, 0xA000 + debugLength, 0, 0, layout),
+          StubSymbol(".debug$T", 3, Static, 1, layout),
+          StubSectionAux(typesLength, 0xB000 + typesLength, 0, 0, layout),
+          StubSymbol(".text$mn", 4, Static, 1, layout),
+          StubSectionAux(static_cast<std::uint32_t>(shape.code.size()), shape.textChecksum, 0, shape.textSelection, layout),
+          StubSymbol(shape.function, 4, External, 0, layout) },
+        timestamp,
+        layout);
+}
+
+/// The shape a hit built in another checkout has: both debug sections name a root of
+/// another LENGTH, so the two images differ in size.
+/// @return The shape.
+[[nodiscard]] ObjectShape ElsewhereShape()
+{
+    auto shape = ObjectShape {};
+    shape.path = R"(C:\another-checkout-entirely\build\tu.obj)";
+    shape.types = R"(C:\another-checkout-entirely\build)";
+    return shape;
+}
+
+} // namespace
+
+TEST_CASE("A hit from a checkout of another length is placed in its path records", "[launcher][verify][object][1787]")
+{
+    // #1787: the roots differ in length, so the images differ in size, and the
+    // comparison used to say only "N bytes where this compile produces M". The
+    // structure places it: both debug sections, every pointer after them moved, and
+    // their section-definition lengths and checksums -- and nothing else.
+    for (auto const layout: { StubLayout::Standard, StubLayout::BigObj })
+    {
+        INFO("bigobj: " << (layout == StubLayout::BigObj));
+        auto const served = BuildShaped(ObjectShape {}, 1000, layout);
+        auto const fresh = BuildShaped(ElsewhereShape(), 2000, layout);
+        REQUIRE(served.size() != fresh.size());
+
+        auto const result = CompareObjectImages(served, fresh);
+        INFO(result.detail);
+        CHECK(result.outcome == ObjectComparison::PathRecordsOnly);
+        CHECK(result.detail.contains(".debug$S and .debug$T"));
+    }
+}
+
+TEST_CASE("A change outside the path records is still a wrong object at another length", "[launcher][verify][object][1787]")
+{
+    // Each row changes ONE thing beside the path records, and each must keep the
+    // verdict at `Different` and NAME the place. Every region the structural walk
+    // compares has a row, so removing any one comparison turns one row red.
+    struct Row
+    {
+        std::string_view what;
+        std::string_view named;
+        void (*change)(ObjectShape&);
+    };
+    auto const rows = std::to_array<Row>({
+        { .what = "code", .named = ".text$mn", .change = [](ObjectShape& s) { s.code[5] = '\x90'; } },
+        { .what = "a relocation's target",
+          .named = ".text$mn",
+          .change = [](ObjectShape& s) { s.relocations = StubRelocation(1, 5, 4); } },
+        { .what = "the .bss size", .named = ".bss", .change = [](ObjectShape& s) { s.bssSize = 32; } },
+        { .what = "a section's characteristics",
+          .named = ".text$mn",
+          .change = [](ObjectShape& s) { s.textCharacteristics = 0x60301020; } },
+        { .what = "a COMDAT selection", .named = "the symbol table", .change = [](ObjectShape& s) { s.textSelection = 1; } },
+        // Only a PATH RECORD's section definition may differ in its contents fields.
+        { .what = "a code section's checksum",
+          .named = "the symbol table",
+          .change = [](ObjectShape& s) { s.textChecksum = 0x4321; } },
+        { .what = "a symbol's name", .named = "the symbol table", .change = [](ObjectShape& s) { s.function = "answer2"; } },
+    });
+    for (auto const layout: { StubLayout::Standard, StubLayout::BigObj })
+    {
+        for (auto const& row: rows)
+        {
+            INFO(row.what << ", bigobj: " << (layout == StubLayout::BigObj));
+            auto changed = ElsewhereShape();
+            row.change(changed);
+            auto const result =
+                CompareObjectImages(BuildShaped(ObjectShape {}, 1000, layout), BuildShaped(changed, 2000, layout));
+            INFO(result.detail);
+            CHECK(result.outcome == ObjectComparison::Different);
+            CHECK(result.detail.contains(row.named));
+        }
+    }
+}
+
+TEST_CASE("A relocation table past 16 bits is compared whole", "[launcher][verify][object][1787]")
+{
+    // `IMAGE_SCN_LNK_NRELOC_OVFL`: the count field is saturated and the first record
+    // carries the real count, itself included. Read as 0xFFFF records the table does
+    // not fit, and a walk that compared only that many would miss a later difference.
+    auto overflowed = [](std::uint32_t lastTarget) {
+        auto shape = ObjectShape {};
+        shape.textCharacteristics |= StubRelocationOverflow;
+        shape.relocations = StubRelocation(3, 0, 0) + StubRelocation(1, 4, 4) + StubRelocation(2, lastTarget, 4);
+        return shape;
+    };
+    auto const served = BuildShaped(overflowed(4), 1000);
+
+    // Followed: an otherwise path-only difference is still recognised as one...
+    auto elsewhere = overflowed(4);
+    elsewhere.path = ElsewhereShape().path;
+    auto const placed = CompareObjectImages(served, BuildShaped(elsewhere, 2000));
+    INFO(placed.detail);
+    CHECK(placed.outcome == ObjectComparison::PathRecordsOnly);
+
+    // ...and its LAST record is compared.
+    elsewhere.relocations = overflowed(5).relocations;
+    auto const caught = CompareObjectImages(served, BuildShaped(elsewhere, 2000));
+    INFO(caught.detail);
+    CHECK(caught.outcome == ObjectComparison::Different);
+    CHECK(caught.detail.contains(".text$mn"));
+}
+
+TEST_CASE("A structure that cannot be followed is never path-records-only", "[launcher][verify][object][1787]")
+{
+    // The strict walk: a served image whose relocation table runs past its end is no
+    // structure, and the verdict falls back to the plain difference.
+    auto const fresh = BuildShaped(ElsewhereShape(), 2000);
+    auto served = BuildShaped(ObjectShape {}, 1000);
+    // `.text$mn` is the fourth section header; claim a relocation table far past the end.
+    PutLe(served, StubHeaderSize(StubLayout::Standard) + (3 * StubSectionHeaderSize) + 24, 4, 0x7FFFFFF0);
+    auto const result = CompareObjectImages(served, fresh);
+    CHECK(result.outcome == ObjectComparison::Different);
+    CHECK(result.detail.contains("bytes"));
 }
 
 TEST_CASE("A shorter object is a difference and says so", "[launcher][verify][object]")
@@ -409,10 +588,14 @@ TEST_CASE("A real compiler's two objects verify clean, and a corrupted one does 
     if (driver == "cl.exe")
     {
         // #489's case: `cl` writes the object's absolute path into `.debug$S` and the
-        // source's hash into `.chks64`, so two output paths are two different images.
-        // Reported, never excused.
-        CHECK(crossPath.outcome == ObjectComparison::Different);
-        CHECK_FALSE(crossPath.detail.empty());
+        // source's hash into `.chks64`, so two output paths are two different images --
+        // reported, never excused, and now PLACED (#1787): the two paths differ in
+        // length, so the images do too, and the structure still finds every difference
+        // in the path records. The corrupted case above is the other half: a byte
+        // outside them is still `Different` on the same real output.
+        CHECK(crossPath.outcome == ObjectComparison::PathRecordsOnly);
+        CHECK(crossPath.detail.contains(".debug$S"));
+        CHECK_FALSE(crossPath.detail.contains(".text$mn"));
     }
     else
     {

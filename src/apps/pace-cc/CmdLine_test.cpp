@@ -33,14 +33,14 @@ namespace
 
 ParsedCommand Parse(std::vector<std::string> const& argv)
 {
-    return ParseCommand(std::span<std::string const> { argv });
+    return ParseCommand(std::span<std::string const> { argv }, SlashArguments::OptionsOnly);
 }
 } // namespace
 
 TEST_CASE("ParseCommand extracts source/obj/flavor from a cl line with fused /Fo")
 {
     auto const p = Parse({ "cl.exe", "/nologo", "/c", "/showIncludes", R"(/FoD:\b\x.obj)", R"(D:\s\x.cpp)" });
-    CHECK(p.parsedOk);
+    CHECK(p.ParsedOk());
     CHECK(p.flavor == Flavor::Cl);
     CHECK(p.source == R"(D:\s\x.cpp)");
     CHECK(p.objPath == R"(D:\b\x.obj)");
@@ -51,7 +51,7 @@ TEST_CASE("ParseCommand extracts source/obj/flavor from a cl line with fused /Fo
 TEST_CASE("ParseCommand handles clang-cl and detects the flavor by basename")
 {
     auto const p = Parse({ R"(C:\llvm\bin\clang-cl.exe)", "/c", R"(/Foout\y.obj)", R"(src\y.cpp)" });
-    CHECK(p.parsedOk);
+    CHECK(p.ParsedOk());
     CHECK(p.flavor == Flavor::ClangCl);
     CHECK(p.source == R"(src\y.cpp)");
     CHECK(p.objPath == R"(out\y.obj)");
@@ -61,7 +61,7 @@ TEST_CASE("ParseCommand handles clang-cl and detects the flavor by basename")
 TEST_CASE("ParseCommand accepts a separate /Fo argument")
 {
     auto const p = Parse({ "cl", "/c", "/Fo", R"(b\z.obj)", R"(z.cpp)" });
-    CHECK(p.parsedOk);
+    CHECK(p.ParsedOk());
     CHECK(p.objPath == R"(b\z.obj)");
     CHECK(p.source == "z.cpp");
 }
@@ -69,7 +69,7 @@ TEST_CASE("ParseCommand accepts a separate /Fo argument")
 TEST_CASE("ParseCommand accepts -o for the object output")
 {
     auto const p = Parse({ "clang-cl", "-c", "-o", "obj/a.o", "a.cpp" });
-    CHECK(p.parsedOk);
+    CHECK(p.ParsedOk());
     CHECK(p.objPath == "obj/a.o");
     CHECK(p.source == "a.cpp");
 }
@@ -77,7 +77,7 @@ TEST_CASE("ParseCommand accepts -o for the object output")
 TEST_CASE("ParseCommand marks a line with no source file as not cacheable")
 {
     auto const p = Parse({ "cl.exe", "/nologo", "link", "/OUT:app.exe", "a.obj", "b.obj" });
-    CHECK_FALSE(p.parsedOk);
+    CHECK_FALSE(p.ParsedOk());
 }
 
 TEST_CASE("ParseCommand recognises .cc and .cxx sources")
@@ -116,7 +116,7 @@ TEST_CASE("ParseCommand classifies every supported driver by basename")
 TEST_CASE("ParseCommand extracts source and object from a gcc line")
 {
     auto const p = Parse({ "g++", "-std=c++23", "-c", "src/a.cpp", "-o", "build/a.o" });
-    CHECK(p.parsedOk);
+    CHECK(p.ParsedOk());
     CHECK(p.flavor == Flavor::Gcc);
     CHECK(p.source == "src/a.cpp");
     CHECK(p.objPath == "build/a.o");
@@ -154,7 +154,7 @@ TEST_CASE("ParseCommand captures clang-cl's depfile from CMake's -clang:-MF pass
         R"(C:\src\main.cpp)",
     };
     auto const p = Parse(argv);
-    CHECK(p.parsedOk);
+    CHECK(p.ParsedOk());
     CHECK(p.flavor == Flavor::ClangCl);
     CHECK(p.depPath == R"(CMakeFiles\r.dir\main.cpp.obj.d)");
     CHECK(p.objPath == R"(CMakeFiles\r.dir\main.cpp.obj)");
@@ -171,13 +171,13 @@ TEST_CASE("A pass-through dependency flag with a separated value is refused, not
     // `-clang:dep.d`, and a hit would write that file while the build waits on another.
     auto const p = Parse({ "clang-cl.exe", "/c", "-clang:-MD", "-clang:-MF", "-clang:dep.d", "/Foa.obj", "a.cpp" });
     CHECK(p.separatedPassThrough);
-    CHECK_FALSE(p.parsedOk);
+    CHECK_FALSE(p.ParsedOk());
     CHECK(p.depPath.empty());
 
     // The control: the fused spelling on the same line is cacheable.
     auto const fused = Parse({ "clang-cl.exe", "/c", "-clang:-MD", "-clang:-MFdep.d", "/Foa.obj", "a.cpp" });
     CHECK_FALSE(fused.separatedPassThrough);
-    CHECK(fused.parsedOk);
+    CHECK(fused.ParsedOk());
 }
 
 TEST_CASE("The key probe and the dispatched line drop clang-cl's pass-through dependency flags (#1531)")
@@ -207,7 +207,7 @@ TEST_CASE("The key probe and the dispatched line drop clang-cl's pass-through de
         R"(C:\src\main.cpp)",
     };
     auto const cmd = Parse(argv);
-    REQUIRE(cmd.parsedOk);
+    REQUIRE(cmd.ParsedOk());
 
     auto const pp = PreprocessCommand(cmd, argv);
     auto const remote = RemoteCompileArgs(cmd, argv, {});
@@ -242,7 +242,7 @@ TEST_CASE("A source prefix map stays on the preprocess line; the macro map trave
         auto const map = std::format("{}=/home/ci/src/=", flag);
         auto const argv = lineWith(map);
         auto const cmd = Parse(argv);
-        REQUIRE(cmd.parsedOk);
+        REQUIRE(cmd.ParsedOk());
 
         auto const pp = PreprocessCommand(cmd, argv);
         CHECK(std::ranges::contains(pp, map));
@@ -377,14 +377,14 @@ TEST_CASE("A compile writing a file beside its object is not cached", "[launcher
         std::vector<std::string> const argv { "g++", std::string { flag }, "-O2", "-c", "a.cpp", "-o", "a.o" };
         auto const cmd = Parse(argv);
         CHECK(cmd.sideArtefact);
-        CHECK_FALSE(cmd.parsedOk);
+        CHECK_FALSE(cmd.ParsedOk());
     }
     // Controls: flags that change the object but write nothing beside it stay cacheable.
     for (std::string_view const flag: { "-g", "-gdwarf-5", "-fprofile-arcs", "-fprofile-generate", "-ftrapv" })
     {
         INFO(flag);
         std::vector<std::string> const argv { "g++", std::string { flag }, "-O2", "-c", "a.cpp", "-o", "a.o" };
-        CHECK(Parse(argv).parsedOk);
+        CHECK(Parse(argv).ParsedOk());
     }
 }
 
@@ -404,14 +404,14 @@ TEST_CASE("A compile reading a file the key cannot see is not cached", "[launche
     {
         INFO(flag);
         std::vector<std::string> const argv { "g++", std::string { flag }, "-O2", "-c", "a.cpp", "-o", "a.o" };
-        CHECK_FALSE(Parse(argv).parsedOk);
+        CHECK_FALSE(Parse(argv).ParsedOk());
     }
     // Controls: generating a profile writes it at run time, not at compile time.
     for (std::string_view const flag: { "-fprofile-generate", "-fprofile-instr-generate", "-fprofile-update=atomic" })
     {
         INFO(flag);
         std::vector<std::string> const argv { "g++", std::string { flag }, "-O2", "-c", "a.cpp", "-o", "a.o" };
-        CHECK(Parse(argv).parsedOk);
+        CHECK(Parse(argv).ParsedOk());
     }
 }
 
@@ -425,7 +425,7 @@ TEST_CASE("The end-of-options marker stays with the source, which never travels"
         R"(C:\LLVM\bin\clang-cl.exe)", "/nologo", "-TP", "/EHsc", "/W4", R"(/Foa.obj)", "-c", "--", R"(C:\src\main.cpp)",
     };
     auto const cmd = Parse(argv);
-    REQUIRE(cmd.parsedOk);
+    REQUIRE(cmd.ParsedOk());
     CHECK(cmd.source == R"(C:\src\main.cpp)");
 
     auto const remote = RemoteCompileArgs(cmd, argv, {});
@@ -442,22 +442,22 @@ TEST_CASE("ParseCommand does not treat an absolute path as an option for GNU dri
     // A GNU driver only introduces options with '-', so /usr/src/a.cpp is a
     // source path — under an MSVC driver the same token would be an option.
     auto const p = Parse({ "gcc", "-c", "/usr/src/a.cpp", "-o", "a.o" });
-    CHECK(p.parsedOk);
+    CHECK(p.ParsedOk());
     CHECK(p.source == "/usr/src/a.cpp");
 }
 
 TEST_CASE("ParseCommand rejects lines that do not compile exactly one TU to an object")
 {
     // Link step: no -c.
-    CHECK_FALSE(Parse({ "g++", "a.o", "b.o", "-o", "app" }).parsedOk);
+    CHECK_FALSE(Parse({ "g++", "a.o", "b.o", "-o", "app" }).ParsedOk());
     // Compile-and-link in one step: a source, but still no -c.
-    CHECK_FALSE(Parse({ "g++", "a.cpp", "-o", "app" }).parsedOk);
+    CHECK_FALSE(Parse({ "g++", "a.cpp", "-o", "app" }).ParsedOk());
     // Preprocess-only: produces text, not an object.
-    CHECK_FALSE(Parse({ "g++", "-E", "a.cpp" }).parsedOk);
+    CHECK_FALSE(Parse({ "g++", "-E", "a.cpp" }).ParsedOk());
     // Two translation units on one line.
-    CHECK_FALSE(Parse({ "g++", "-c", "a.cpp", "b.cpp" }).parsedOk);
+    CHECK_FALSE(Parse({ "g++", "-c", "a.cpp", "b.cpp" }).ParsedOk());
     // Unknown driver.
-    CHECK_FALSE(Parse({ "rustc", "-c", "a.cpp", "-o", "a.o" }).parsedOk);
+    CHECK_FALSE(Parse({ "rustc", "-c", "a.cpp", "-o", "a.o" }).ParsedOk());
 }
 
 // --- preprocess command construction ---------------------------------------
@@ -701,13 +701,13 @@ TEST_CASE("ParseCommand refuses a compile with no explicit object output")
     auto const p = Parse({ "g++", "-c", "a.cpp" });
     CHECK(p.source == "a.cpp");
     CHECK(p.objPath.empty());
-    CHECK_FALSE(p.parsedOk);
+    CHECK_FALSE(p.ParsedOk());
 
     // The MSVC spelling of the same thing.
-    CHECK_FALSE(Parse({ "cl.exe", "/c", "a.cpp" }).parsedOk);
+    CHECK_FALSE(Parse({ "cl.exe", "/c", "a.cpp" }).ParsedOk());
     // ...while the explicit forms stay cacheable.
-    CHECK(Parse({ "g++", "-c", "a.cpp", "-o", "a.o" }).parsedOk);
-    CHECK(Parse({ "cl.exe", "/c", "a.cpp", "/Foa.obj" }).parsedOk);
+    CHECK(Parse({ "g++", "-c", "a.cpp", "-o", "a.o" }).ParsedOk());
+    CHECK(Parse({ "cl.exe", "/c", "a.cpp", "/Foa.obj" }).ParsedOk());
 }
 
 TEST_CASE("DriverOf reports how each driver reports its dependencies")
@@ -830,7 +830,7 @@ TEST_CASE("A path-valued flag's family is honoured, so /MT's dash spelling is no
     auto const msvc = Parse({ "cl.exe", "/c", "-MT", "a.cpp", "/Foa.obj" });
     CHECK(msvc.source == "a.cpp");
     CHECK(msvc.objPath == "a.obj");
-    CHECK(msvc.parsedOk);
+    CHECK(msvc.ParsedOk());
     CHECK(msvc.depPath.empty());
 
     // ...while the GNU driver, whose family the row does belong to, still reads it.
@@ -893,8 +893,8 @@ TEST_CASE("RemoteCompileArgs keeps the flags that change generated code")
     // the compiler emits, so an object compiled without them is not the object the
     // client asked for.
     std::vector<std::string> const argv { "g++", "-std=c++23", "-O2", "-g", "-Wall", "-fPIC", "-c", "a.cpp", "-o", "a.o" };
-    auto const cmd = ParseCommand(argv);
-    REQUIRE(cmd.parsedOk);
+    auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
+    REQUIRE(cmd.ParsedOk());
 
     auto const parsed = RemoteCompileArgs(cmd, argv, /*targetTriple=*/ {});
     REQUIRE(parsed.has_value());
@@ -917,8 +917,8 @@ TEST_CASE("A path-valued -D is dispatchable, and the macro leaves only the worke
     // got the same silence.
     std::vector<std::string> const argv { "g++", "-std=c++23", "-DPACE_SOURCE_DIR=\"/mnt/d/pace\"", "-O2", "-c", "a.cpp",
                                           "-o",  "a.o" };
-    auto const cmd = ParseCommand(argv);
-    REQUIRE(cmd.parsedOk);
+    auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
+    REQUIRE(cmd.ParsedOk());
 
     // **The regression**, and it is the `has_value` rather than anything below it: while
     // this was `unexpected`, every other assertion in this case was unreachable.
@@ -957,7 +957,7 @@ TEST_CASE("Both macro spellings leave the dispatched line, and an undefine is th
     //
     // `-o a.o` is not decoration. `ParseCommand` requires an object output -- measured on
     // this branch, where an earlier version of this case omitted it and died on
-    // `REQUIRE(cmd.parsedOk)`. The cause looked like the separated `-D` spelling and was
+    // `REQUIRE(cmd.ParsedOk())`. The cause looked like the separated `-D` spelling and was
     // not: a plain `g++ -Wall -c a.cpp` fails the same way, and the separated form parses
     // and dispatches perfectly well once the output is named.
     std::vector<std::string> const fused { "g++", "-DFOO=1", "-UBAR", "-Wall", "-c", "a.cpp", "-o", "a.o" };
@@ -966,8 +966,8 @@ TEST_CASE("Both macro spellings leave the dispatched line, and an undefine is th
     for (auto const& argv: std::array { fused, separated })
     {
         INFO("argv[1] " << argv[1]);
-        auto const cmd = ParseCommand(argv);
-        REQUIRE(cmd.parsedOk);
+        auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
+        REQUIRE(cmd.ParsedOk());
 
         auto const parsed = RemoteCompileArgs(cmd, argv, /*targetTriple=*/ {});
         REQUIRE(parsed.has_value());
@@ -1068,7 +1068,7 @@ TEST_CASE("gcc is identified but never pinned, because it has no --target")
     CHECK(TargetPinPrefixFor(TargetDiscovery::None).empty());
 
     std::vector<std::string> const argv { "g++", "-c", "-O2", "a.cpp", "-o", "a.o" };
-    auto const cmd = ParseCommand(argv);
+    auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
     auto const parsed = RemoteCompileArgs(cmd, argv, "x86_64-linux-gnu");
 
     REQUIRE(parsed.has_value());
@@ -1078,7 +1078,7 @@ TEST_CASE("gcc is identified but never pinned, because it has no --target")
 TEST_CASE("RemoteCompileArgs states the client's target so the worker cannot pick its own")
 {
     std::vector<std::string> const argv { "clang-cl", "/c", "/O2", "a.cpp", "/Foa.obj" };
-    auto const cmd = ParseCommand(argv);
+    auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
 
     auto const parsed = RemoteCompileArgs(cmd, argv, "x86_64-pc-windows-msvc19.51.36252");
 
@@ -1101,7 +1101,7 @@ TEST_CASE("RemoteCompileArgs states nothing when there is no target to state")
     // is invoked. A caller handing it a triple anyway must not put one on the line,
     // because the driver would refuse the argument and the whole compile with it.
     std::vector<std::string> const argv { "cl", "/c", "a.cpp", "/Foa.obj" };
-    auto const cmd = ParseCommand(argv);
+    auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
 
     auto const parsed = RemoteCompileArgs(cmd, argv, "x86_64-pc-windows-msvc19.51.36252");
 
@@ -1114,7 +1114,7 @@ TEST_CASE("An empty triple leaves the dispatched line exactly as it was")
     // The probe fails open, so empty is an answer this receives in practice: a
     // driver that would not say, or one with nothing to say. It must cost nothing.
     std::vector<std::string> const argv { "clang-cl", "/c", "/O2", "a.cpp", "/Foa.obj" };
-    auto const cmd = ParseCommand(argv);
+    auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
 
     auto const pinned = RemoteCompileArgs(cmd, argv, "x86_64-pc-windows-msvc19.33.0");
     auto const bare = RemoteCompileArgs(cmd, argv, /*targetTriple=*/ {});
@@ -1131,7 +1131,7 @@ TEST_CASE("A build that names its own target still wins over the stated default"
     // asked for would be a wrong object rather than a failed one, and the two are
     // not comparable: one fails the link, the other is cached and shipped.
     std::vector<std::string> const argv { "clang-cl", "/c", "--target=aarch64-pc-windows-msvc", "a.cpp", "/Foa.obj" };
-    auto const cmd = ParseCommand(argv);
+    auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
 
     auto const parsed = RemoteCompileArgs(cmd, argv, "x86_64-pc-windows-msvc19.51.36252");
 
@@ -1149,8 +1149,8 @@ TEST_CASE("RemoteCompileArgs drops the source, the output and the compile marker
     // The worker compiles preprocessed text from a file of its own, into a path
     // only it knows, and adds its own -c.
     std::vector<std::string> const argv { "g++", "-c", "a.cpp", "-o", "build/a.o" };
-    auto const cmd = ParseCommand(argv);
-    REQUIRE(cmd.parsedOk);
+    auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
+    REQUIRE(cmd.ParsedOk());
 
     auto const parsed = RemoteCompileArgs(cmd, argv, /*targetTriple=*/ {});
     REQUIRE(parsed.has_value());
@@ -1168,8 +1168,8 @@ TEST_CASE("RemoteCompileArgs drops include directories in both spellings")
     // needs -I because it is resolving headers; the worker must NOT have it,
     // because the headers are already inlined and the path names nothing there.
     std::vector<std::string> const argv { "g++", "-Iinc", "-I", "other", "-O2", "-c", "a.cpp", "-o", "a.o" };
-    auto const cmd = ParseCommand(argv);
-    REQUIRE(cmd.parsedOk);
+    auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
+    REQUIRE(cmd.ParsedOk());
 
     auto const parsed = RemoteCompileArgs(cmd, argv, /*targetTriple=*/ {});
     REQUIRE(parsed.has_value());
@@ -1193,7 +1193,7 @@ TEST_CASE("RemoteCompileArgs refuses a command line it cannot fully account for"
     // to make a worker read or run a file of its choosing. Refusing costs one local
     // compile, which is the only one of the three that is not a defect.
     auto const refuses = [](std::vector<std::string> const& argv) {
-        auto const cmd = ParseCommand(argv);
+        auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
         return !RemoteCompileArgs(cmd, argv, /*targetTriple=*/ {}).has_value();
     };
 
@@ -1254,8 +1254,8 @@ TEST_CASE("The GNU header-search flags leave the worker's line and stay on the p
         "-o",
         "a.o",
     };
-    auto const cmd = ParseCommand(argv);
-    REQUIRE(cmd.parsedOk);
+    auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
+    REQUIRE(cmd.ParsedOk());
 
     auto const remote = RemoteCompileArgs(cmd, argv, /*targetTriple=*/ {});
     INFO("refused: " << remote.error_or(""));
@@ -1315,8 +1315,8 @@ TEST_CASE("A forced include leaves the worker's line and stays on the preprocess
     for (auto const& [argv, gone]: lines)
     {
         INFO("line starting " << argv.front() << ' ' << argv[1]);
-        auto const cmd = ParseCommand(argv);
-        REQUIRE(cmd.parsedOk);
+        auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
+        REQUIRE(cmd.ParsedOk());
         auto const remote = RemoteCompileArgs(cmd, argv, /*targetTriple=*/ {});
         INFO("refused: " << remote.error_or(""));
         REQUIRE(remote.has_value());
@@ -1337,8 +1337,8 @@ TEST_CASE("A precompiled header is still never dispatched beside a forced includ
     // spelling than `-include`, and it must not be read as a forced include named
     // `-pch`: no preprocess inlines a precompiled header.
     std::vector<std::string> const gnu { "clang++", "-include-pch", "pch.h.pch", "-c", "a.cpp", "-o", "a.o" };
-    auto const gnuCmd = ParseCommand(gnu);
-    REQUIRE(gnuCmd.parsedOk);
+    auto const gnuCmd = ParseCommand(gnu, SlashArguments::OptionsOnly);
+    REQUIRE(gnuCmd.ParsedOk());
     auto const refused = RemoteCompileArgs(gnuCmd, gnu, /*targetTriple=*/ {});
     REQUIRE_FALSE(refused.has_value());
     CHECK(refused.error().contains("-include-pch"));
@@ -1350,8 +1350,8 @@ TEST_CASE("A precompiled header is still never dispatched beside a forced includ
     // leaves the line while `/Yu` stays on it -- where the launcher's pre-lease check
     // refuses it by the `Y` row before anything is asked of the fleet.
     std::vector<std::string> const clangCl { "clang-cl", "/FIpch.h", "/Yupch.h", "/c", "a.cpp", "/Foa.obj" };
-    auto const clangClCmd = ParseCommand(clangCl);
-    REQUIRE(clangClCmd.parsedOk);
+    auto const clangClCmd = ParseCommand(clangCl, SlashArguments::OptionsOnly);
+    REQUIRE(clangClCmd.ParsedOk());
     auto const remote = RemoteCompileArgs(clangClCmd, clangCl, /*targetTriple=*/ {});
     REQUIRE(remote.has_value());
     CHECK_FALSE(std::ranges::contains(*remote, "/FIpch.h"));
@@ -1368,8 +1368,8 @@ TEST_CASE("The dispatch preprocess keeps warnings-as-errors, where the key probe
     // reaches the worker's text, so dropping `/WX` there would let an UNSILENCED one
     // pass on the fleet where the local compile fails (measured; see the declaration).
     std::vector<std::string> const argv { "cl", "/W4", "/WX", "/WX-", "/EHsc", "/c", "a.cpp", "/Foa.obj" };
-    auto const cmd = ParseCommand(argv);
-    REQUIRE(cmd.parsedOk);
+    auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
+    REQUIRE(cmd.ParsedOk());
     auto const dispatch = DispatchPreprocessCommand(cmd, argv);
     REQUIRE(std::ranges::contains(dispatch, "/WX"));
     auto const remote = RemoteCompileArgs(cmd, argv, /*targetTriple=*/ {});
@@ -1387,19 +1387,20 @@ TEST_CASE("clang-cl dispatches include-rewritten text and cl does not", "[dispat
     // suppresses there fired on the worker under `/WX`. clang-cl inlines the includes and
     // leaves the macros; `cl` has no such mode and keeps `/E`.
     std::vector<std::string> const clangCl { "clang-cl", "/W3", "/WX", "/c", "a.cpp", "/Foa.obj" };
-    auto const clangClLine = DispatchPreprocessCommand(ParseCommand(clangCl), clangCl);
+    auto const clangClLine = DispatchPreprocessCommand(ParseCommand(clangCl, SlashArguments::OptionsOnly), clangCl);
     CHECK(std::ranges::contains(clangClLine, "/E"));
     CHECK(std::ranges::contains(clangClLine, "/clang:-frewrite-includes"));
 
     std::vector<std::string> const cl { "cl", "/W3", "/WX", "/c", "a.cpp", "/Foa.obj" };
-    auto const clLine = DispatchPreprocessCommand(ParseCommand(cl), cl);
+    auto const clLine = DispatchPreprocessCommand(ParseCommand(cl, SlashArguments::OptionsOnly), cl);
     CHECK(std::ranges::contains(clLine, "/E"));
     CHECK_FALSE(std::ranges::contains(clLine, "/clang:-frewrite-includes"));
 
     // The worker is still told its language and nothing else changes on ITS line: `/TP`, no
     // macro switch (#1481), which is why the prologue below exists.
     std::vector<std::string> const withMacros { "clang-cl", "/DA=1", "/c", "a.cpp", "/Foa.obj" };
-    auto const remote = RemoteCompileArgs(ParseCommand(withMacros), withMacros, /*targetTriple=*/ {});
+    auto const remote =
+        RemoteCompileArgs(ParseCommand(withMacros, SlashArguments::OptionsOnly), withMacros, /*targetTriple=*/ {});
     REQUIRE(remote.has_value());
     CHECK(std::ranges::contains(*remote, "/TP"));
     CHECK_FALSE(std::ranges::contains(*remote, "/DA=1"));
@@ -1412,7 +1413,7 @@ TEST_CASE("clang-cl's dispatched text carries every macro switch as a directive,
     // pass-through. Order is the command line's, which is how the driver applies them.
     std::vector<std::string> const argv { "clang-cl", "/DA", "-DB=2",        "/DC#3", "/DD=",  "/D",
                                           "E=5",      "/UF", "-clang:-DG=7", "/c",    "a.cpp", "/Foa.obj" };
-    auto const prologue = DispatchedMacroPrologue(ParseCommand(argv), argv);
+    auto const prologue = DispatchedMacroPrologue(ParseCommand(argv, SlashArguments::OptionsOnly), argv);
     REQUIRE(prologue.has_value());
     CHECK(*prologue == "#define A 1\n#define B 2\n#define C 3\n#define D \n#define E 5\n#undef F\n#define G 7\n");
 }
@@ -1424,7 +1425,7 @@ TEST_CASE("A driver whose dispatched text is expanded needs no prologue", "[disp
     for (std::vector<std::string> const& argv: { std::vector<std::string> { "cl", "/DA=1", "/c", "a.cpp", "/Foa.obj" },
                                                  std::vector<std::string> { "g++", "-DA=1", "-c", "a.cpp", "-o", "a.o" } })
     {
-        auto const prologue = DispatchedMacroPrologue(ParseCommand(argv), argv);
+        auto const prologue = DispatchedMacroPrologue(ParseCommand(argv, SlashArguments::OptionsOnly), argv);
         REQUIRE(prologue.has_value());
         CHECK(prologue->empty());
     }
@@ -1434,7 +1435,7 @@ TEST_CASE("A separated pass-through macro switch cannot be written as a directiv
 {
     // Its value is the next PASS-THROUGH anywhere on the line, not the next argument.
     std::vector<std::string> const argv { "clang-cl", "-clang:-D", "/O2", "-clang:FOO=3", "/c", "a.cpp", "/Foa.obj" };
-    CHECK_FALSE(DispatchedMacroPrologue(ParseCommand(argv), argv).has_value());
+    CHECK_FALSE(DispatchedMacroPrologue(ParseCommand(argv, SlashArguments::OptionsOnly), argv).has_value());
 }
 
 TEST_CASE("A failed preprocess is described by its exit and its first error line", "[dispatch]")
@@ -1460,8 +1461,8 @@ TEST_CASE("RemoteCompileArgs drops a separated flag together with its value")
     // The failure this rejects is a stray bare value: dropping `-MF` but keeping
     // `dep.d` would hand the worker a filename it would treat as a second source.
     std::vector<std::string> const argv { "g++", "-MF", "dep.d", "-O2", "-c", "a.cpp", "-o", "a.o" };
-    auto const cmd = ParseCommand(argv);
-    REQUIRE(cmd.parsedOk);
+    auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
+    REQUIRE(cmd.ParsedOk());
 
     auto const parsed = RemoteCompileArgs(cmd, argv, /*targetTriple=*/ {});
     REQUIRE(parsed.has_value());
@@ -1479,7 +1480,7 @@ TEST_CASE("RemoteCompileArgs leaves nothing that names a path")
     // worker separately refuses to take its COMPILER from the client.
     std::vector<std::string> const argv { "clang++", "-Isecret", "-o",  "/etc/passwd", "-MF",  "/tmp/x.d",
                                           "-MT",     "target",   "-O2", "-c",          "a.cpp" };
-    auto const cmd = ParseCommand(argv);
+    auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
 
     auto const parsed = RemoteCompileArgs(cmd, argv, /*targetTriple=*/ {});
     REQUIRE(parsed.has_value());
@@ -1496,8 +1497,8 @@ TEST_CASE("RemoteCompileArgs leaves nothing that names a path")
 TEST_CASE("RemoteCompileArgs drops the MSVC spellings too")
 {
     std::vector<std::string> const argv { "cl", "/std:c++20", "/O2", "/Iinc", "/Foa.obj", "/c", "a.cpp" };
-    auto const cmd = ParseCommand(argv);
-    REQUIRE(cmd.parsedOk);
+    auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
+    REQUIRE(cmd.ParsedOk());
 
     auto const parsed = RemoteCompileArgs(cmd, argv, /*targetTriple=*/ {});
     REQUIRE(parsed.has_value());
@@ -1517,8 +1518,8 @@ TEST_CASE("The dispatch preprocess keeps line markers, as the key's now does")
     // from a system header, the key's because they carry the line structure -- which the
     // key keeps while `KeyedPreprocessedText` drops the paths.
     std::vector<std::string> const argv { "g++", "-O2", "-c", "a.cpp", "-o", "a.o" };
-    auto const cmd = ParseCommand(argv);
-    REQUIRE(cmd.parsedOk);
+    auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
+    REQUIRE(cmd.ParsedOk());
 
     auto const forKey = PreprocessCommand(cmd, argv);
     auto const forWorker = DispatchPreprocessCommand(cmd, argv);
@@ -1537,7 +1538,7 @@ TEST_CASE("The dispatch preprocess asks for no dependency reporting")
     // The key's probe already reported them. Asking again would make this run write
     // a depfile the caller has no use for -- and, worse, over the build's own.
     std::vector<std::string> const argv { "g++", "-MD", "-MF", "dep.d", "-c", "a.cpp", "-o", "a.o" };
-    auto const cmd = ParseCommand(argv);
+    auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
     auto const forWorker = DispatchPreprocessCommand(cmd, argv);
 
     CHECK(std::ranges::find(forWorker, "-MD") == forWorker.end());
@@ -1555,7 +1556,7 @@ TEST_CASE("A remote compile is told its input is already preprocessed")
     // -Wall -Wextra -pedantic -Werror dispatches and returns a byte-identical
     // object, where before it failed and was retried locally.
     std::vector<std::string> const argv { "g++", "-O2", "-c", "a.cpp", "-o", "a.o" };
-    auto const cmd = ParseCommand(argv);
+    auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
     auto const parsed = RemoteCompileArgs(cmd, argv, /*targetTriple=*/ {});
     REQUIRE(parsed.has_value());
     auto const remote = Unwrap(parsed);
@@ -1571,7 +1572,7 @@ TEST_CASE("A C source is told the C preprocessed language, not the C++ one")
     // `c++-cpp-output` on a C translation unit compiles it as C++, which changes
     // overload resolution, name mangling and what even parses.
     std::vector<std::string> const argv { "gcc", "-O2", "-c", "a.c", "-o", "a.o" };
-    auto const cmd = ParseCommand(argv);
+    auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
     auto const parsed = RemoteCompileArgs(cmd, argv, /*targetTriple=*/ {});
     REQUIRE(parsed.has_value());
     auto const remote = Unwrap(parsed);
@@ -1590,7 +1591,7 @@ TEST_CASE("An MSVC remote compile is told its language too, in MSVC's own spelli
     // compiled as C++: a failed remote compile where C is not valid C++, and an
     // object with C++ mangling under the C key where it is.
     std::vector<std::string> const argv { "cl", "/O2", "/c", "a.cpp", "/Foa.obj" };
-    auto const cmd = ParseCommand(argv);
+    auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
     auto const parsed = RemoteCompileArgs(cmd, argv, /*targetTriple=*/ {});
     REQUIRE(parsed.has_value());
     auto const remote = Unwrap(parsed);
@@ -1605,7 +1606,7 @@ TEST_CASE("An MSVC remote compile is told its language too, in MSVC's own spelli
 TEST_CASE("An MSVC C translation unit is told /TC")
 {
     std::vector<std::string> const argv { "cl", "/O2", "/c", "a.c", "/Foa.obj" };
-    auto const cmd = ParseCommand(argv);
+    auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
     auto const parsed = RemoteCompileArgs(cmd, argv, /*targetTriple=*/ {});
     REQUIRE(parsed.has_value());
     auto const remote = Unwrap(parsed);
@@ -1620,14 +1621,14 @@ TEST_CASE("A language the driver has no spelling for is refused, and says so")
     // so there is no flag that would make this work and sending it anyway is how a
     // job comes back compiled as something else.
     std::vector<std::string> const argv { "cl", "/c", "a.m", "/Foa.obj" };
-    auto const cmd = ParseCommand(argv);
+    auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
     auto const parsed = RemoteCompileArgs(cmd, argv, /*targetTriple=*/ {});
     REQUIRE_FALSE(parsed.has_value());
     CHECK(parsed.error().contains("Objective-C"));
 
     // The same source IS dispatchable to a GNU driver.
     std::vector<std::string> const gnu { "clang", "-c", "a.m", "-o", "a.o" };
-    auto const gnuCmd = ParseCommand(gnu);
+    auto const gnuCmd = ParseCommand(gnu, SlashArguments::OptionsOnly);
     auto const gnuParsed = RemoteCompileArgs(gnuCmd, gnu, /*targetTriple=*/ {});
     REQUIRE(gnuParsed.has_value());
     CHECK(Unwrap(gnuParsed).back() == "objective-c-cpp-output");
@@ -1638,7 +1639,7 @@ TEST_CASE("An extension whose language depends on the driver is never guessed at
     // `.C` is C++ to a GNU driver and C to an MSVC one, so the extension does not
     // answer the question and a guess would hand a worker the wrong language.
     std::vector<std::string> const argv { "g++", "-c", "a.C", "-o", "a.o" };
-    auto const cmd = ParseCommand(argv);
+    auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
     auto const parsed = RemoteCompileArgs(cmd, argv, /*targetTriple=*/ {});
     REQUIRE_FALSE(parsed.has_value());
     CHECK(parsed.error().contains("a.C"));
@@ -1660,20 +1661,20 @@ TEST_CASE("A compile that writes a second artefact is not cacheable")
                              std::vector<std::string> { "clang++", "-c", "-fmodule-output=a.pcm", "a.cpp", "-o", "a.o" },
                              std::vector<std::string> { "g++", "-c", "-fmodule-mapper=a.modmap", "a.cpp", "-o", "a.o" } })
     {
-        auto const cmd = ParseCommand(argv);
+        auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
         INFO("flag: " << argv[2]);
         CHECK(cmd.sideArtefact);
-        CHECK_FALSE(cmd.parsedOk);
+        CHECK_FALSE(cmd.ParsedOk());
     }
 
     // And an ordinary compile is untouched.
     for (auto const& argv: { std::vector<std::string> { "cl", "/c", "/O2", "a.cpp", "/Foa.obj" },
                              std::vector<std::string> { "g++", "-c", "-fmodules-ts", "a.cpp", "-o", "a.o" } })
     {
-        auto const cmd = ParseCommand(argv);
+        auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
         INFO("flag: " << argv[2]);
         CHECK_FALSE(cmd.sideArtefact);
-        CHECK(cmd.parsedOk);
+        CHECK(cmd.ParsedOk());
     }
 }
 
@@ -1687,7 +1688,7 @@ TEST_CASE("cl's shared-PDB debug formats are not cacheable, and clang-cl's same 
         auto const cl = Parse({ "cl.exe", "/nologo", "/c", flag, "/Foa.obj", "a.cpp" });
         INFO("cl " << flag);
         CHECK(cl.sideArtefact);
-        CHECK_FALSE(cl.parsedOk);
+        CHECK_FALSE(cl.ParsedOk());
     }
 
     // clang-cl reads the same spellings as `/Z7` -- debug info INSIDE the object -- so a
@@ -1698,7 +1699,7 @@ TEST_CASE("cl's shared-PDB debug formats are not cacheable, and clang-cl's same 
         auto const clangCl = Parse({ "clang-cl.exe", "/nologo", "/c", flag, "/Foa.obj", "a.cpp" });
         INFO("clang-cl " << flag);
         CHECK_FALSE(clangCl.sideArtefact);
-        CHECK(clangCl.parsedOk);
+        CHECK(clangCl.ParsedOk());
     }
 
     // A later `/Z7` does not rescue the line: which one `cl` obeys is its own override
@@ -1708,7 +1709,7 @@ TEST_CASE("cl's shared-PDB debug formats are not cacheable, and clang-cl's same 
     // The control: `/Z7` alone is the embedded format and stays cacheable.
     auto const embedded = Parse({ "cl.exe", "/c", "/Z7", "/Foa.obj", "a.cpp" });
     CHECK_FALSE(embedded.sideArtefact);
-    CHECK(embedded.parsedOk);
+    CHECK(embedded.ParsedOk());
 }
 
 TEST_CASE("A compile that USES a precompiled header is not cacheable either", "[cmdline][pch]")
@@ -1728,7 +1729,7 @@ TEST_CASE("A compile that USES a precompiled header is not cacheable either", "[
         auto const cmd = Parse({ "cl.exe", "/nologo", "/c", flag, "/Fppch.pch", "/Foa.obj", "a.cpp" });
         INFO("cl " << flag);
         CHECK(cmd.sideArtefact);
-        CHECK_FALSE(cmd.parsedOk);
+        CHECK_FALSE(cmd.ParsedOk());
     }
 
     // `/Y-` makes `cl` ignore `/Yu` wherever it appears, and the launcher deliberately
@@ -1745,7 +1746,7 @@ TEST_CASE("A compile that USES a precompiled header is not cacheable either", "[
         auto const clangCl = Parse({ "clang-cl.exe", "/nologo", "/c", flag, "/Fppch.pch", "/Foa.obj", "a.cpp" });
         INFO("clang-cl " << flag);
         CHECK_FALSE(clangCl.sideArtefact);
-        CHECK(clangCl.parsedOk);
+        CHECK(clangCl.ParsedOk());
     }
 
     // The neighbours that must survive: a bare `/Y-` or `/Yd` is not `/Yu`.
@@ -1754,7 +1755,7 @@ TEST_CASE("A compile that USES a precompiled header is not cacheable either", "[
         auto const neighbour = Parse({ "cl.exe", "/c", flag, "/Foa.obj", "a.cpp" });
         INFO("cl " << flag);
         CHECK_FALSE(neighbour.sideArtefact);
-        CHECK(neighbour.parsedOk);
+        CHECK(neighbour.ParsedOk());
     }
 }
 
@@ -1772,11 +1773,11 @@ TEST_CASE("A module interface unit is not cacheable, by extension")
                                std::string { "m.mxx" } })
     {
         std::vector<std::string> const argv { "clang++", "-c", source, "-o", "m.o" };
-        auto const cmd = ParseCommand(argv);
+        auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
         INFO("source: " << source);
         CHECK(cmd.source == source); // recognised, not ignored
         CHECK(cmd.sideArtefact);
-        CHECK_FALSE(cmd.parsedOk);
+        CHECK_FALSE(cmd.ParsedOk());
     }
 }
 
@@ -1787,7 +1788,7 @@ TEST_CASE("A `++` driver compiles .c as C++, and the worker is told so")
     // tell a worker to compile as C what this machine compiles as C++ -- a wrong
     // object rather than a failed one, stored under the key for everybody.
     std::vector<std::string> const argv { "g++", "-c", "a.c", "-o", "a.o" };
-    auto const cmd = ParseCommand(argv);
+    auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
     auto const parsed = RemoteCompileArgs(cmd, argv, /*targetTriple=*/ {});
     REQUIRE(parsed.has_value());
     CHECK(Unwrap(parsed).back() == "c++-cpp-output");
@@ -1795,7 +1796,7 @@ TEST_CASE("A `++` driver compiles .c as C++, and the worker is told so")
     // The same source through the C driver is C, which is the whole point of the
     // column: `gcc` and `g++` are one Flavor and disagree about this.
     std::vector<std::string> const c { "gcc", "-c", "a.c", "-o", "a.o" };
-    auto const cCmd = ParseCommand(c);
+    auto const cCmd = ParseCommand(c, SlashArguments::OptionsOnly);
     auto const cParsed = RemoteCompileArgs(cCmd, c, /*targetTriple=*/ {});
     REQUIRE(cParsed.has_value());
     CHECK(Unwrap(cParsed).back() == "cpp-output");
@@ -1805,7 +1806,7 @@ TEST_CASE("A `++` driver compiles .c as C++, and the worker is told so")
     for (auto const& spelling: { std::string { "g++-14" }, std::string { "clang++" }, std::string { "c++" } })
     {
         std::vector<std::string> const each { spelling, "-c", "a.c", "-o", "a.o" };
-        auto const eachCmd = ParseCommand(each);
+        auto const eachCmd = ParseCommand(each, SlashArguments::OptionsOnly);
         auto const eachParsed = RemoteCompileArgs(eachCmd, each, /*targetTriple=*/ {});
         INFO("driver: " << spelling);
         REQUIRE(eachParsed.has_value());
@@ -1841,7 +1842,7 @@ TEST_CASE("A language the build named is restated to the worker, not refused")
            Case { .argv = { "g++", "-c", "-x", "c", "a.cpp", "-o", "a.o" }, .spelling = "-x", .value = "cpp-output" },
            Case { .argv = { "clang", "-c", "-xc++", "a.c", "-o", "a.o" }, .spelling = "-x", .value = "c++-cpp-output" } })
     {
-        auto const cmd = ParseCommand(argv);
+        auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
         auto const parsed = RemoteCompileArgs(cmd, argv, /*targetTriple=*/ {});
         INFO("driver: " << argv.front() << " selector: " << spelling);
         REQUIRE(parsed.has_value());
@@ -1876,7 +1877,7 @@ TEST_CASE("A language selector this launcher cannot restate is still refused")
     for (auto const& argv: { std::vector<std::string> { "g++", "-c", "-x", "assembler", "a.cpp", "-o", "a.o" },
                              std::vector<std::string> { "clang", "-c", "-xc-header", "a.c", "-o", "a.o" } })
     {
-        auto const cmd = ParseCommand(argv);
+        auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
         auto const parsed = RemoteCompileArgs(cmd, argv, /*targetTriple=*/ {});
         INFO("argv: " << argv.at(2));
         REQUIRE_FALSE(parsed.has_value());
@@ -1887,7 +1888,7 @@ TEST_CASE("A language selector this launcher cannot restate is still refused")
     // separator -- so the path filter would have let them past to a worker that
     // has no such file.
     std::vector<std::string> const named { "cl", "/c", "/Tcother.c", "/Foa.obj", "a.c" };
-    auto const namedCmd = ParseCommand(named);
+    auto const namedCmd = ParseCommand(named, SlashArguments::OptionsOnly);
     CHECK_FALSE(RemoteCompileArgs(namedCmd, named, /*targetTriple=*/ {}).has_value());
 }
 
@@ -1914,7 +1915,7 @@ TEST_CASE("A CMake-shaped MSVC command line is dispatchable")
                                           "/c",
                                           "a.cpp" };
 
-    auto const cmd = ParseCommand(argv);
+    auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
     auto const parsed = RemoteCompileArgs(cmd, argv, /*targetTriple=*/ {});
     REQUIRE(parsed.has_value());
     auto const& out = Unwrap(parsed);
@@ -1949,7 +1950,7 @@ TEST_CASE("A language selector that names its language owns no following argumen
     for (auto const* selector: { "/TP", "-TP", "/TC", "-TC" })
     {
         std::vector<std::string> const argv { "cl", "/nologo", selector, "/W4", "/WX", "/EHsc", "/c", "a.cpp", "/Foa.obj" };
-        auto const cmd = ParseCommand(argv);
+        auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
         auto const parsed = RemoteCompileArgs(cmd, argv, /*targetTriple=*/ {});
         INFO("selector: " << selector);
         REQUIRE(parsed.has_value());
@@ -1962,7 +1963,7 @@ TEST_CASE("A language selector that names its language owns no following argumen
     // The control: the separated `-x` form DOES own its value, which must not reach a worker
     // as a bare word it would open as a file -- and the flag after the value still travels.
     std::vector<std::string> const gnu { "g++", "-x", "c++", "-Wall", "-c", "a.c", "-o", "a.o" };
-    auto const gnuCmd = ParseCommand(gnu);
+    auto const gnuCmd = ParseCommand(gnu, SlashArguments::OptionsOnly);
     auto const gnuOut = RemoteCompileArgs(gnuCmd, gnu, /*targetTriple=*/ {});
     REQUIRE(gnuOut.has_value());
     CHECK_FALSE(std::ranges::contains(Unwrap(gnuOut), "c++"));
@@ -1979,7 +1980,7 @@ TEST_CASE("A compile writing a shared PDB is not dispatched")
     for (auto const& flag: { "/Zi", "/ZI", "-Zi" })
     {
         std::vector<std::string> const argv { "cl", "/nologo", "/TP", flag, "/FdX.pdb", "/c", "a.cpp" };
-        auto const cmd = ParseCommand(argv);
+        auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
         auto const parsed = RemoteCompileArgs(cmd, argv, /*targetTriple=*/ {});
         INFO("flag: " << flag);
         REQUIRE_FALSE(parsed.has_value());
@@ -1996,7 +1997,7 @@ TEST_CASE("clang-cl's /Zi is dispatched as /Z7, and cl's never is", "[dispatch][
     {
         INFO("flag: " << flag);
         std::vector<std::string> const argv { "clang-cl", "/nologo", flag, "/FdX.pdb", "/c", "a.cpp" };
-        auto const remote = RemoteCompileArgs(ParseCommand(argv), argv, /*targetTriple=*/ {});
+        auto const remote = RemoteCompileArgs(ParseCommand(argv, SlashArguments::OptionsOnly), argv, /*targetTriple=*/ {});
         INFO("refused: " << remote.error_or(""));
         REQUIRE(remote.has_value());
         CHECK(std::ranges::contains(*remote, "/Z7"));
@@ -2009,9 +2010,10 @@ TEST_CASE("clang-cl's /Zi is dispatched as /Z7, and cl's never is", "[dispatch][
     // The controls: `/ZI` stays refused under clang-cl, which does not document it, and every
     // spelling stays refused under `cl`, where it writes a shared PDB.
     std::vector<std::string> const editAndContinue { "clang-cl", "/ZI", "/c", "a.cpp" };
-    CHECK_FALSE(RemoteCompileArgs(ParseCommand(editAndContinue), editAndContinue, {}).has_value());
+    CHECK_FALSE(
+        RemoteCompileArgs(ParseCommand(editAndContinue, SlashArguments::OptionsOnly), editAndContinue, {}).has_value());
     std::vector<std::string> const cl { "cl", "/Zi", "/c", "a.cpp" };
-    CHECK_FALSE(RemoteCompileArgs(ParseCommand(cl), cl, {}).has_value());
+    CHECK_FALSE(RemoteCompileArgs(ParseCommand(cl, SlashArguments::OptionsOnly), cl, {}).has_value());
 }
 
 TEST_CASE("A module interface unit is never dispatched, whatever the driver")
@@ -2022,7 +2024,7 @@ TEST_CASE("A module interface unit is never dispatched, whatever the driver")
     for (auto const& source: { std::string { "m.ixx" }, std::string { "m.cppm" } })
     {
         std::vector<std::string> const argv { "clang++", "-c", source, "-o", "m.o" };
-        auto const cmd = ParseCommand(argv);
+        auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
         auto const parsed = RemoteCompileArgs(cmd, argv, /*targetTriple=*/ {});
         REQUIRE_FALSE(parsed.has_value());
         CHECK(parsed.error().contains("BMI"));
@@ -2426,14 +2428,14 @@ TEST_CASE("A module output spelled through clang-cl's pass-through is not cached
         CHECK(ProducesSideArtefact(wrapped, clangCl));
         auto const cmd = Parse({ "clang-cl.exe", "/c", wrapped, "/Foa.obj", "a.cpp" });
         CHECK(cmd.sideArtefact);
-        CHECK_FALSE(cmd.parsedOk);
+        CHECK_FALSE(cmd.ParsedOk());
     }
 
     // The control: a pass-through that writes nothing else stays cacheable, so the refusal above
     // is the inner argument's and not the prefix's.
     CHECK_FALSE(ProducesSideArtefact("-clang:-std=c++23", clangCl));
     auto const plain = Parse({ "clang-cl.exe", "/c", "-clang:-std=c++23", "/Foa.obj", "a.cpp" });
-    CHECK(plain.parsedOk);
+    CHECK(plain.ParsedOk());
     CHECK_FALSE(plain.sideArtefact);
 
     // And a GNU driver has no such prefix: there `-clang:` is not unwrapped at all.
@@ -2448,8 +2450,8 @@ TEST_CASE("A macro switch spelled through clang-cl's pass-through leaves only th
     // client's source had `#undef`ed -- measured as a silent miscompile (see `MatchMacroFlag`).
     std::vector<std::string> const argv { "clang-cl.exe",      "/c",  "-clang:-DFOO=2", "/clang:-UBAR",
                                           "-clang:-std=c++23", "/O2", "/Foa.obj",       "a.cpp" };
-    auto const cmd = ParseCommand(argv);
-    REQUIRE(cmd.parsedOk);
+    auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
+    REQUIRE(cmd.ParsedOk());
 
     auto const parsed = RemoteCompileArgs(cmd, argv, /*targetTriple=*/ {});
     REQUIRE(parsed.has_value());
@@ -2484,9 +2486,9 @@ TEST_CASE("A pass-through macro switch with a separated value is not dispatched,
     // next `-clang:` argument ANYWHERE on the line -- measured, this line defines FOO=3. Dropping
     // "the next argument" would have taken `/O2` off the worker's line and left `-clang:FOO=3` on it.
     std::vector<std::string> const argv { "clang-cl.exe", "/c", "-clang:-D", "/O2", "a.cpp", "-clang:FOO=3", "/Foa.obj" };
-    auto const cmd = ParseCommand(argv);
+    auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
     // Cacheable: the key and a local compile read the whole line, as the driver does.
-    REQUIRE(cmd.parsedOk);
+    REQUIRE(cmd.ParsedOk());
     CHECK_FALSE(cmd.separatedPassThrough);
 
     auto const remote = RemoteCompileArgs(cmd, argv, /*targetTriple=*/ {});
@@ -2495,7 +2497,7 @@ TEST_CASE("A pass-through macro switch with a separated value is not dispatched,
 
     // The fused form beside it is dispatched, which is the control that the refusal is the shape's.
     std::vector<std::string> const fused { "clang-cl.exe", "/c", "-clang:-DFOO=3", "/O2", "a.cpp", "/Foa.obj" };
-    CHECK(RemoteCompileArgs(ParseCommand(fused), fused, /*targetTriple=*/ {}).has_value());
+    CHECK(RemoteCompileArgs(ParseCommand(fused, SlashArguments::OptionsOnly), fused, /*targetTriple=*/ {}).has_value());
 }
 
 TEST_CASE("A real clang-cl worker re-expands no definition the client's source had undefined (#1680)",
@@ -2527,8 +2529,8 @@ TEST_CASE("A real clang-cl worker re-expands no definition the client's source h
     // which an MSVC-family driver line reads as an option: the parse would find no source.
     auto const sourceArg = std::filesystem::proximate(source).string();
     std::vector<std::string> const argv { clangCl, "/c", "/O2", "-clang:-Dx=y", "/Fotu.obj", sourceArg };
-    auto const cmd = ParseCommand(argv);
-    REQUIRE(cmd.parsedOk);
+    auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
+    REQUIRE(cmd.ParsedOk());
 
     auto const clientText = runner->RunCaptureSplit(DispatchPreprocessCommand(cmd, argv));
     REQUIRE(clientText.exitCode == 0);
@@ -2607,8 +2609,8 @@ TEST_CASE("A real clang-cl worker compiles under /WX what the client compiles, m
                                           "/DVALUE=7",
                                           "/Fo" + rel(scratch.Path() / "client.obj"),
                                           rel(scratch.Path() / "tu.cpp") };
-    auto const cmd = ParseCommand(argv);
-    REQUIRE(cmd.parsedOk);
+    auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
+    REQUIRE(cmd.ParsedOk());
     REQUIRE(runner->RunCaptureSplit(argv).exitCode == 0); // the client's own compile
 
     auto const remote = RemoteCompileArgs(cmd, argv, /*targetTriple=*/ {});
@@ -2658,10 +2660,10 @@ TEST_CASE("A compile writing a GNU side file is not cached", "[cmdline][1691]")
         INFO("flag: " << flag);
         auto const cmd = Parse({ "g++", "-c", flag, "a.cpp", "-o", "a.o" });
         CHECK(cmd.sideArtefact);
-        CHECK_FALSE(cmd.parsedOk);
+        CHECK_FALSE(cmd.ParsedOk());
     }
     // The control: debug info IN the object is still cached.
-    CHECK(Parse({ "g++", "-c", "-g", "a.cpp", "-o", "a.o" }).parsedOk);
+    CHECK(Parse({ "g++", "-c", "-g", "a.cpp", "-o", "a.o" }).ParsedOk());
 }
 
 TEST_CASE("A compile depending on what the key cannot see is not cached, and says why", "[cmdline][1688][1692]")
@@ -2682,25 +2684,25 @@ TEST_CASE("A compile depending on what the key cannot see is not cached, and say
     {
         INFO("flag: " << flag);
         auto const cmd = Parse({ "g++", "-c", flag, "a.cpp", "-o", "a.o" });
-        CHECK_FALSE(cmd.parsedOk);
+        CHECK_FALSE(cmd.ParsedOk());
         CHECK_FALSE(cmd.uncacheable.empty());
         CHECK_FALSE(cmd.sideArtefact);
     }
     // The controls: a NAMED architecture is what the key already hashes, and the clang-cl
     // pass-through of a refused flag is refused too.
-    CHECK(Parse({ "g++", "-c", "-march=x86-64-v3", "a.cpp", "-o", "a.o" }).parsedOk);
-    CHECK_FALSE(Parse({ "clang-cl", "/c", "/clang:-march=native", "a.cpp", "/Foa.obj" }).parsedOk);
+    CHECK(Parse({ "g++", "-c", "-march=x86-64-v3", "a.cpp", "-o", "a.o" }).ParsedOk());
+    CHECK_FALSE(Parse({ "clang-cl", "/c", "/clang:-march=native", "a.cpp", "/Foa.obj" }).ParsedOk());
 }
 
 TEST_CASE("A -MD without -MF names a depfile the launcher cannot reproduce", "[cmdline][1689]")
 {
     auto const unnamed = Parse({ "gcc", "-MMD", "-MP", "-c", "a.c", "-o", "a.o" });
-    CHECK_FALSE(unnamed.parsedOk);
+    CHECK_FALSE(unnamed.ParsedOk());
     CHECK(unnamed.uncacheable.contains("-MF"));
-    CHECK_FALSE(Parse({ "gcc", "-Wp,-MMD,a.d", "-c", "a.c", "-o", "a.o" }).parsedOk);
+    CHECK_FALSE(Parse({ "gcc", "-Wp,-MMD,a.d", "-c", "a.c", "-o", "a.o" }).ParsedOk());
     // The control: CMake's spelling names the file, and is cached.
     auto const named = Parse({ "gcc", "-MD", "-MT", "a.o", "-MF", "a.o.d", "-c", "a.c", "-o", "a.o" });
-    CHECK(named.parsedOk);
+    CHECK(named.ParsedOk());
     CHECK(named.uncacheable.empty());
 }
 
@@ -2708,14 +2710,16 @@ TEST_CASE("A -x after the source does not decide the dispatched language", "[dis
 {
     // gcc ignores a `-x` after the last input: `gcc -c x.c -x c++` compiles C.
     std::vector<std::string> const trailing { "gcc", "-c", "x.c", "-x", "c++", "-o", "x.o" };
-    auto const remote = RemoteCompileArgs(ParseCommand(trailing), trailing, /*targetTriple=*/ {});
+    auto const remote =
+        RemoteCompileArgs(ParseCommand(trailing, SlashArguments::OptionsOnly), trailing, /*targetTriple=*/ {});
     REQUIRE(remote.has_value());
     CHECK(std::ranges::contains(*remote, "cpp-output"));
     CHECK_FALSE(std::ranges::contains(*remote, "c++-cpp-output"));
 
     // The control: one BEFORE the source decides it.
     std::vector<std::string> const leading { "gcc", "-c", "-x", "c++", "x.c", "-o", "x.o" };
-    auto const remoteLeading = RemoteCompileArgs(ParseCommand(leading), leading, /*targetTriple=*/ {});
+    auto const remoteLeading =
+        RemoteCompileArgs(ParseCommand(leading, SlashArguments::OptionsOnly), leading, /*targetTriple=*/ {});
     REQUIRE(remoteLeading.has_value());
     CHECK(std::ranges::contains(*remoteLeading, "c++-cpp-output"));
 }
@@ -2724,13 +2728,13 @@ TEST_CASE("A depfile's rule is read off -MT, -MQ and -MP", "[dispatch][1696]")
 {
     std::vector<std::string> const argv { "g++", "-MD", "-MT", "obj/a.o", "-MQ", "lib$ a.o", "-MP",
                                           "-MF", "a.d", "-c",  "a.cpp",   "-o",  "a.o" };
-    auto const rules = DepFileRulesOf(ParseCommand(argv), argv);
+    auto const rules = DepFileRulesOf(ParseCommand(argv, SlashArguments::OptionsOnly), argv);
     CHECK(rules.targets == std::vector<std::string> { "obj/a.o", R"(lib$$\ a.o)" });
     CHECK(rules.phonyPerDependency);
 
     // No -MT/-MQ: the object, quoted for make. No -MP: no phony rules.
     std::vector<std::string> const plain { "g++", "-MD", "-MF", "a.d", "-c", "a.cpp", "-o", "my obj.o" };
-    auto const defaults = DepFileRulesOf(ParseCommand(plain), plain);
+    auto const defaults = DepFileRulesOf(ParseCommand(plain, SlashArguments::OptionsOnly), plain);
     CHECK(defaults.targets == std::vector<std::string> { R"(my\ obj.o)" });
     CHECK_FALSE(defaults.phonyPerDependency);
 }
@@ -2742,4 +2746,195 @@ TEST_CASE("Every -include and every dependency names a .gch candidate, for GNU d
     CHECK(ImplicitPrecompiledHeaderCandidates(argv, DriverFamily::Gnu, deps)
           == std::vector<std::string> { "pch.h.gch", "other.h.gch", "inc/a.hpp.gch" });
     CHECK(ImplicitPrecompiledHeaderCandidates(argv, DriverFamily::Msvc, deps).empty());
+}
+
+namespace
+{
+
+/// @param argv A command line. @param slashes What a leading `/` may mean.
+/// @return It parsed under that convention.
+ParsedCommand ParseUnder(std::vector<std::string> const& argv, SlashArguments slashes)
+{
+    return ParseCommand(std::span<std::string const> { argv }, slashes);
+}
+
+} // namespace
+
+TEST_CASE("An absolute POSIX source on an MSVC-family line is the source where paths open with a slash",
+          "[launcher][msvc][1785]")
+{
+    // #1785: msvc-wine's cl and clang-cl on Linux, given the absolute source CMake always
+    // writes. Read as an option, the line had no source and was passed through uncached
+    // in silence. Each row runs under BOTH conventions: the host decides, and each
+    // direction must hold on every host this builds on.
+    struct Row
+    {
+        std::string_view what;
+        std::vector<std::string> argv;
+        std::string_view source;             ///< Under `MayNameAPath`; empty when not cacheable.
+        std::optional<NotCacheable> refusal; ///< Under `MayNameAPath`.
+    };
+    auto const rows = std::to_array<Row>({
+        { .what = "cl, absolute source",
+          .argv = { "cl", "/nologo", "/c", "/home/u/src/hello.cpp", "/Fohello.obj" },
+          .source = "/home/u/src/hello.cpp",
+          .refusal = std::nullopt },
+        { .what = "clang-cl, absolute source and joined absolute /Fo",
+          .argv = { "clang-cl", "/nologo", "/c", "/tmp/pace/src/hello.cpp", "/Fo/tmp/pace/build/hello.obj" },
+          .source = "/tmp/pace/src/hello.cpp",
+          .refusal = std::nullopt },
+        // A path clang-cl itself reads as `/U sers/x.cpp`: not the source, here as there.
+        { .what = "a path a macro switch claims",
+          .argv = { "clang-cl", "/c", "/Users/me/x.cpp", "/Fox.obj" },
+          .source = {},
+          .refusal = NotCacheable::NoSource },
+        // ...and named after `--`, where clang-cl reads it as the file (CMake's rule).
+        { .what = "the same path after --",
+          .argv = { "clang-cl", "/c", "/Fox.obj", "--", "/Users/me/x.cpp" },
+          .source = "/Users/me/x.cpp",
+          .refusal = std::nullopt },
+        // `/opt/...` is clang-cl's `/o` with a joined value: an output, not an input.
+        { .what = "a path the joined /o claims",
+          .argv = { "clang-cl", "/c", "/opt/proj/a.cpp", "/Foa.obj" },
+          .source = {},
+          .refusal = NotCacheable::NoSource },
+        { .what = "the same /opt path after --",
+          .argv = { "clang-cl", "/c", "/Foa.obj", "--", "/opt/proj/a.cpp" },
+          .source = "/opt/proj/a.cpp",
+          .refusal = std::nullopt },
+        { .what = "a joined /Tp beside an absolute source",
+          .argv = { "cl", "/c", "/abs/a.cpp", "/Tpb.cpp", "/Foa.obj" },
+          .source = "/abs/a.cpp",
+          .refusal = NotCacheable::SourceThroughSelector },
+        { .what = "two absolute sources",
+          .argv = { "cl", "/c", "/abs/a.cpp", "/abs/b.cpp", "/Foa.obj" },
+          .source = {},
+          .refusal = NotCacheable::AmbiguousSource },
+        { .what = "an option, not a file",
+          .argv = { "cl", "/c", "/std:c++20", "a.cpp", "/Foa.obj" },
+          .source = "a.cpp",
+          .refusal = std::nullopt },
+    });
+    for (auto const& row: rows)
+    {
+        INFO(row.what);
+        auto const here = ParseUnder(row.argv, SlashArguments::MayNameAPath);
+        CHECK(here.source == row.source);
+        CHECK(here.notCacheable == row.refusal);
+        CHECK(here.ParsedOk() == !row.refusal.has_value());
+
+        // Under a Windows host, a leading `/` is an option, and the only source is one
+        // spelled otherwise or named after `--`: a line cacheable here only through a
+        // slash-led source has none there.
+        auto const windows = ParseUnder(row.argv, SlashArguments::OptionsOnly);
+        auto const slashLedSource =
+            !row.refusal.has_value() && row.source.starts_with('/') && !std::ranges::contains(row.argv, "--");
+        if (slashLedSource)
+        {
+            CHECK_FALSE(windows.ParsedOk());
+            CHECK(windows.notCacheable == NotCacheable::NoSource);
+        }
+    }
+}
+
+TEST_CASE("A third source does not make an ambiguous line cacheable again", "[launcher][1785]")
+{
+    // The second source cleared the first; a third used to be taken as THE source.
+    auto const cmd = ParseUnder({ "g++", "-c", "a.cpp", "b.cpp", "c.cpp", "-o", "a.o" }, SlashArguments::OptionsOnly);
+    CHECK_FALSE(cmd.ParsedOk());
+    CHECK(cmd.source.empty());
+    CHECK(cmd.notCacheable == NotCacheable::AmbiguousSource);
+}
+
+TEST_CASE("Every line that is not cached says why", "[launcher][1785]")
+{
+    // #1785's second half: the fall-back was silent. One reason per row, and its sentence.
+    struct Row
+    {
+        std::vector<std::string> argv;
+        NotCacheable reason;
+        std::string_view says;
+    };
+    auto const rows = std::to_array<Row>({
+        { .argv = { "cl", "/c", "a.cpp", "/Foa.obj", "/Yustdafx.h" },
+          .reason = NotCacheable::SideArtefact,
+          .says = "second artefact" },
+        { .argv = { "cl", "/EP", "a.cpp" }, .reason = NotCacheable::PreprocessOnly, .says = "preprocesses" },
+        { .argv = { "cl", "a.cpp", "/Fea.exe" }, .reason = NotCacheable::NotCompileOnly, .says = "links" },
+        { .argv = { "cl", "/c", "/Foa.obj" }, .reason = NotCacheable::NoSource, .says = "names the source" },
+        { .argv = { "g++", "-c", "a.cpp" }, .reason = NotCacheable::NoObjectPath, .says = "object file" },
+        { .argv = { "not-a-compiler", "-c", "a.cpp" }, .reason = NotCacheable::UnknownCompiler, .says = "not one" },
+    });
+    for (auto const& row: rows)
+    {
+        INFO(row.argv.front() << " ... " << row.says);
+        auto const cmd = ParseUnder(row.argv, SlashArguments::OptionsOnly);
+        CHECK_FALSE(cmd.ParsedOk());
+        CHECK(cmd.notCacheable == row.reason);
+        CHECK(DescribeNotCacheable(cmd).contains(row.says));
+    }
+    auto const cacheable = ParseUnder({ "cl", "/c", "a.cpp", "/Foa.obj" }, SlashArguments::OptionsOnly);
+    CHECK(cacheable.ParsedOk());
+    CHECK_FALSE(cacheable.notCacheable.has_value());
+    CHECK(DescribeNotCacheable(cacheable).empty());
+}
+
+TEST_CASE("A source after -- never reaches a worker as a macro switch", "[dispatch][msvc][1785]")
+{
+    // `/Users/me/x.cpp` is `/U sers/...` to a matcher that does not know it is the source.
+    std::vector<std::string> const argv { "clang-cl", "/DA", "/c", "/Fox.obj", "--", "/Users/me/x.cpp" };
+    auto const prologue = DispatchedMacroPrologue(ParseUnder(argv, SlashArguments::MayNameAPath), argv);
+    REQUIRE(prologue.has_value());
+    CHECK(*prologue == "#define A 1\n");
+}
+
+TEST_CASE("Where the options end is decided once, by the parse", "[launcher][1785]")
+{
+    std::vector<std::string> const marked { "clang-cl", "/c", "/Fox.obj", "--", "x.cpp" };
+    auto const cmd = ParseUnder(marked, SlashArguments::OptionsOnly);
+    REQUIRE(cmd.endOfOptions.has_value());
+    CHECK(OptionsEnd(cmd, marked) == 3);
+
+    std::vector<std::string> const unmarked { "cl", "/c", "x.cpp", "/Fox.obj" };
+    CHECK(OptionsEnd(ParseUnder(unmarked, SlashArguments::OptionsOnly), unmarked) == unmarked.size());
+    // A command nobody parsed, and arguments shorter than the parse saw, never index past the end.
+    CHECK(OptionsEnd(ParsedCommand {}, unmarked) == unmarked.size());
+    CHECK(OptionsEnd(cmd, std::span<std::string const> { marked }.first(2)) == 2);
+}
+
+TEST_CASE("A source after -- is never read as a language selector", "[dispatch][msvc][1785]")
+{
+    // `/Tcache/x.c` is clang-cl's `/Tc` -- unless it follows `--`, where it is the file. The
+    // dispatched language walk went past `--` and refused the job over it.
+    std::vector<std::string> const argv { "clang-cl", "/c", "/Fox.obj", "--", "/Tcache/x.c" };
+    auto const cmd = ParseUnder(argv, SlashArguments::MayNameAPath);
+    REQUIRE(cmd.ParsedOk());
+    REQUIRE(cmd.source == "/Tcache/x.c");
+    auto const remote = RemoteCompileArgs(cmd, argv, {});
+    INFO((remote.has_value() ? std::string { "dispatched" } : remote.error()));
+    REQUIRE(remote.has_value());
+    CHECK_FALSE(std::ranges::contains(*remote, "/Tcache/x.c"));
+    CHECK_FALSE(std::ranges::contains(*remote, "--"));
+}
+
+TEST_CASE("A source after -- reaches both preprocess lines verbatim", "[launcher][dispatch][msvc][1785]")
+{
+    // `/Foobar/unit.cpp` is clang-cl's joined `/Fo` -- unless it follows `--`, where it is
+    // the file. Both preprocess builders walked past `--` and dropped it as an output
+    // switch, leaving a line with no input at all.
+    std::vector<std::string> const argv { "clang-cl", "/c", "/Foa.obj", "--", "/Foobar/unit.cpp" };
+    auto const cmd = ParseUnder(argv, SlashArguments::MayNameAPath);
+    REQUIRE(cmd.ParsedOk());
+    REQUIRE(cmd.source == "/Foobar/unit.cpp");
+    auto const tail = std::vector<std::string> { "--", "/Foobar/unit.cpp" };
+    auto const endsWithInput = [&tail](std::vector<std::string> const& line) {
+        return line.size() >= tail.size() && std::ranges::equal(std::span { line }.last(tail.size()), tail);
+    };
+    auto const keyed = PreprocessCommand(cmd, argv, {});
+    auto const dispatched = DispatchPreprocessCommand(cmd, argv);
+    CHECK(endsWithInput(keyed));
+    CHECK(endsWithInput(dispatched));
+    // The output switch BEFORE `--` is still dropped from both: only the inputs are verbatim.
+    CHECK_FALSE(std::ranges::contains(keyed, "/Foa.obj"));
+    CHECK_FALSE(std::ranges::contains(dispatched, "/Foa.obj"));
 }

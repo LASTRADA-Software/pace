@@ -3,6 +3,7 @@
 #include "CmdLine.hpp"
 
 #include <Pace/CompileCache/PathCanon.hpp>
+#include <Pace/Core/EnumTable.hpp>
 #include <Pace/Platform/Environment.hpp>
 #include <Pace/Platform/NarrowText.hpp>
 
@@ -1074,12 +1075,6 @@ namespace
         return false;
     }
 
-    /// True if `a` is an option (starts with one of the driver's introducers).
-    [[nodiscard]] bool IsOption(std::string_view a, DriverSpec const& driver)
-    {
-        return !a.empty() && IntroducersOf(driver.family).contains(a.front());
-    }
-
     /// True if `flag`, given bare, consumes the following argument as its value.
     ///
     /// TWO tables, because there are two kinds. Every path-valued flag takes a value and
@@ -1284,6 +1279,77 @@ namespace
                 return &row;
         return nullptr;
     }
+
+    /// `/`-led option spellings an MSVC-family driver reads ahead of a path, beyond the
+    /// macro and language rows `NamesAPathHere` already asks. clang-cl takes `/o` with its
+    /// value joined, so `/opt/proj/a.cpp` is `/o pt/proj/a.cpp` to it: an output, and no
+    /// input at all. A new spelling is a row.
+    constexpr std::array<std::string_view, 1> SlashOptionPrefixes { "/o" };
+
+    /// Whether an MSVC-family argument opening with `/` names a FILE here rather than an
+    /// option (#1785).
+    ///
+    /// Only where the host's own paths open with `/`, and only for an argument no `/`
+    /// spelling the launcher knows would claim: clang-cl matches its options first, so
+    /// `/Users/x.cpp` is `/U sers/x.cpp` to it, `/Tcache/x.c` is `/Tc` and `/opt/a.cpp` is
+    /// `/o`. Narrow on purpose -- a model more permissive than the driver produces wrong
+    /// agreement, while one narrower costs only the cache hit; after `--` every such path is
+    /// the source, which is how CMake's clang-cl rule writes it. The path-valued and
+    /// side-artefact spellings were consumed before this is asked.
+    /// @param arg The argument.
+    /// @param driver The driver's row.
+    /// @param slashes What a leading `/` may mean on this host.
+    /// @return True when @p arg is to be read as a path.
+    [[nodiscard]] bool NamesAPathHere(std::string_view arg, DriverSpec const& driver, SlashArguments slashes)
+    {
+        return slashes == SlashArguments::MayNameAPath && driver.family == DriverFamily::Msvc && arg.starts_with('/')
+               && MatchMacroRow(arg, IntroducersOf(driver.family), driver.family) == nullptr
+               && MatchLanguageSelector(arg, driver.family) == nullptr
+               && std::ranges::none_of(SlashOptionPrefixes,
+                                       [arg](std::string_view prefix) { return arg.starts_with(prefix); });
+    }
+
+    /// True if `a` is an option ON THIS HOST: it starts with one of the driver's
+    /// introducers, and is not a `/`-led path where the host's paths start with `/`.
+    /// @param a The argument.
+    /// @param driver The driver's row.
+    /// @param slashes What a leading `/` may mean on this host.
+    [[nodiscard]] bool IsOption(std::string_view a, DriverSpec const& driver, SlashArguments slashes)
+    {
+        return !a.empty() && IntroducersOf(driver.family).contains(a.front()) && !NamesAPathHere(a, driver, slashes);
+    }
+
+    /// What each `NotCacheable` reason says under `PACE_VERBOSE`.
+    struct NotCacheableRow
+    {
+        NotCacheable reason;
+        std::string_view text;
+    };
+
+    /// Every reason, in enumerator order. `UncacheableFlag`'s words are the argument's own
+    /// (`ParsedCommand::uncacheable`), so its row is only the fallback.
+    constexpr EnumTable<NotCacheable, NotCacheableRow> NotCacheableTable { {
+        { .reason = NotCacheable::UnknownCompiler, .text = "the compiler is not one the launcher knows; not cached" },
+        { .reason = NotCacheable::UncacheableFlag, .text = "an argument makes the compile uncacheable; not cached" },
+        { .reason = NotCacheable::SideArtefact,
+          .text = "the compile writes a second artefact (a BMI, a precompiled header or cl's shared /Zi PDB) or uses a "
+                  "precompiled header with cl (/Yu), whose object is tied to the one pch.obj it was compiled against; a "
+                  "cache hit cannot reproduce either, so not cached" },
+        { .reason = NotCacheable::SeparatedPassThrough,
+          .text = "a clang-cl pass-through dependency flag (-clang:-MF) carries its value in a separate argument, which "
+                  "the launcher cannot read; spell it fused (-clang:-MF<path>) to cache this compile" },
+        { .reason = NotCacheable::PreprocessOnly, .text = "the line only preprocesses; not cached" },
+        { .reason = NotCacheable::NotCompileOnly,
+          .text = "the line has no /c or -c, so it links or compiles-and-links; not cached" },
+        { .reason = NotCacheable::SourceThroughSelector,
+          .text = "the line names a source through /Tp or /Tc, whose language the launcher does not carry; not cached" },
+        { .reason = NotCacheable::AmbiguousSource, .text = "the line names more than one source file; not cached" },
+        { .reason = NotCacheable::NoSource,
+          .text = "no argument names the source file (one with a source suffix, after `--`, or not spelled like an "
+                  "option); not cached" },
+        { .reason = NotCacheable::NoObjectPath, .text = "the line names no object file (/Fo or -o); not cached" },
+    } };
+    static_assert(RowsInEnumeratorOrder(NotCacheableTable, &NotCacheableRow::reason));
 
     /// The language a matched selector names, given the rest of the command line.
     ///
@@ -1674,8 +1740,9 @@ std::optional<std::span<std::string_view const>> PreprocessedInputFlagsFor(Drive
     return std::nullopt;
 }
 
-ParsedCommand ParseCommand(std::span<std::string const> argv)
+ParsedCommand ParseCommand(std::span<std::string const> argv, SlashArguments slashes)
 {
+    // A command that is never given a verdict below stays `UnknownCompiler`, the default.
     ParsedCommand out;
     if (argv.empty())
         return out;
@@ -1690,13 +1757,37 @@ ParsedCommand ParseCommand(std::span<std::string const> argv)
     bool sawCompileOnly = false;
     bool preprocessOnly = false;
     bool requestsGnuDepFile = false;
+    bool sourceThroughSelector = false;
+    std::size_t sources = 0;
     std::size_t skipUntil = 0; // index the next iteration must not re-process
+
+    // One translation unit per cacheable line: the first source is it, and a second --
+    // or a third -- makes the line ambiguous, so it names none.
+    auto const sawSource = [&out, &sources](std::string_view source) {
+        ++sources;
+        out.source = sources == 1 ? std::string { source } : std::string {};
+    };
 
     for (auto const i: std::views::iota(std::size_t { 0 }, args.size()))
     {
         if (i < skipUntil)
             continue;
         std::string_view const a = args[i];
+
+        // After `--` every argument is an input, which is the driver's own rule and
+        // what CMake's clang-cl rule writes before its source (`-c -- $in`) -- so a
+        // source there is one whatever it starts with, `/Users/...` included (#1785).
+        if (out.endOfOptions.has_value())
+        {
+            if (IsSourceSuffix(PathCanon::AsciiLower(a)))
+                sawSource(a);
+            continue;
+        }
+        if (a == EndOfOptions)
+        {
+            out.endOfOptions = i + 1; // an index into `argv`, where `args` starts at 1
+            continue;
+        }
 
         // Inline dependency reporting (MSVC drivers only).
         if (a == "/showIncludes" || a == "-showIncludes")
@@ -1771,16 +1862,21 @@ ParsedCommand ParseCommand(std::span<std::string const> argv)
             continue;
         }
 
-        // A bare argument ending in a source suffix is the translation unit.
-        if (!IsOption(a, driver) && IsSourceSuffix(PathCanon::AsciiLower(a)))
+        // `/Tp<file>` and `/Tc<file>` name a source too, and its language is the flag's,
+        // which the launcher does not carry -- so such a line is refused rather than
+        // keyed on whichever OTHER source it names (`/abs/a.cpp /Tpb.cpp`).
+        if (auto const* selector = MatchLanguageSelector(a, driver.family);
+            selector != nullptr && selector->namesAFile && a.size() > selector->spelling.size())
         {
-            // First source wins; a second source means a multi-TU line we do
-            // not cache (leave parsedOk false).
-            if (out.source.empty())
-                out.source = std::string { a };
-            else
-                out.source.clear(); // ambiguous — force fallback
+            sourceThroughSelector = true;
+            continue;
         }
+
+        // A bare argument ending in a source suffix is the translation unit -- and on a
+        // host whose paths start with `/`, so is one that starts with `/` and is no
+        // option this driver spells (#1785).
+        if (!IsOption(a, driver, slashes) && IsSourceSuffix(PathCanon::AsciiLower(a)))
+            sawSource(a);
     }
 
     // A cacheable line compiles exactly one TU to an object. A preprocess-only
@@ -1806,9 +1902,44 @@ ParsedCommand ParseCommand(std::span<std::string const> argv)
     if (requestsGnuDepFile && out.depPath.empty() && out.uncacheable.empty())
         out.uncacheable = UnnamedDepFile;
 
-    out.parsedOk = !out.source.empty() && !out.objPath.empty() && sawCompileOnly && !preprocessOnly && !out.sideArtefact
-                   && !out.separatedPassThrough && out.uncacheable.empty();
+    // Every reason in the order it is reported, the first that holds winning; a line
+    // none of them refuses is a cacheable compile. One list, so the reason the
+    // launcher names and the decision it makes cannot drift apart.
+    struct Refusal
+    {
+        NotCacheable reason;
+        bool holds;
+    };
+    auto const refusals = std::to_array<Refusal>({
+        { .reason = NotCacheable::UncacheableFlag, .holds = !out.uncacheable.empty() },
+        { .reason = NotCacheable::SideArtefact, .holds = out.sideArtefact },
+        { .reason = NotCacheable::SeparatedPassThrough, .holds = out.separatedPassThrough },
+        { .reason = NotCacheable::PreprocessOnly, .holds = preprocessOnly },
+        { .reason = NotCacheable::NotCompileOnly, .holds = !sawCompileOnly },
+        { .reason = NotCacheable::SourceThroughSelector, .holds = sourceThroughSelector },
+        { .reason = NotCacheable::AmbiguousSource, .holds = sources > 1 },
+        { .reason = NotCacheable::NoSource, .holds = sources == 0 },
+        { .reason = NotCacheable::NoObjectPath, .holds = out.objPath.empty() },
+    });
+    auto const* refused = core::findIfOrNull(refusals, [](Refusal const& refusal) { return refusal.holds; });
+    out.notCacheable = refused == nullptr ? std::nullopt : std::optional { refused->reason };
     return out;
+}
+
+std::size_t OptionsEnd(ParsedCommand const& cmd, std::span<std::string const> argv) noexcept
+{
+    return std::min(cmd.endOfOptions.value_or(argv.size()), argv.size());
+}
+
+std::string DescribeNotCacheable(ParsedCommand const& cmd)
+{
+    if (!cmd.notCacheable.has_value())
+        return {};
+    // The one reason whose words an ARGUMENT chose: the row names which flag, and why. Its
+    // table row speaks only for a refusal that arrived without them.
+    if (*cmd.notCacheable == NotCacheable::UncacheableFlag && !cmd.uncacheable.empty())
+        return std::format("{}; not cached", cmd.uncacheable);
+    return std::string { NotCacheableTable[static_cast<std::size_t>(*cmd.notCacheable)].text };
 }
 
 /// Whether `arg` could still make a compiler reach a file, after the path-valued
@@ -1899,7 +2030,10 @@ namespace
         // A selector that cannot be reduced to a language -- one naming a FILE, or an
         // `-x` value with no exact `SourceLanguage` -- is still refused. Refusing costs
         // one local compile; guessing hands back an object nobody asked for.
-        for (auto const i: std::views::iota(std::size_t { 1 }, argv.size()))
+        //
+        // Never past `--`: what follows it is an input, so a source spelled `/Tcache/x.c`
+        // there is the file, not clang-cl's `/Tc`.
+        for (auto const i: std::views::iota(std::size_t { 1 }, OptionsEnd(cmd, argv)))
         {
             // A GNU driver applies `-x` to the inputs AFTER it, and one after the last input
             // has no effect -- `gcc -c x.c -x c++` compiles C (#1697). Reading it anyway handed
@@ -1995,7 +2129,13 @@ std::expected<std::vector<std::string>, std::string> RemoteCompileArgs(ParsedCom
         out.emplace_back(std::format("{}{}", prefix, targetTriple));
 
     std::size_t skipUntil = 1; // argv[0] is the compiler; the worker picks its own
-    for (auto const i: std::views::iota(std::size_t { 1 }, argv.size()))
+    // Up to the end-of-options marker and not past it: CMake's clang-cl rule writes one
+    // before every source (`-c -- $in`), and the marker and the inputs after it belong to
+    // the SOURCE, which never travels. Forwarded, the marker did harm twice over: the
+    // worker's allowlist has no row for it, so every CMake + clang-cl unit came back
+    // refused; and a worker that took it would read the language flags appended below as
+    // input files.
+    for (auto const i: std::views::iota(std::size_t { 1 }, OptionsEnd(cmd, argv)))
     {
         if (i < skipUntil)
             continue;
@@ -2005,14 +2145,6 @@ std::expected<std::vector<std::string>, std::string> RemoteCompileArgs(ParsedCom
         // from a file of its own. Matched by value against the parsed source rather
         // than by position, because a build system is free to put it anywhere.
         if (a == cmd.source)
-            continue;
-
-        // The end-of-options marker, which CMake's clang-cl rule writes before every
-        // source (`-c -- $in`). It belongs to the SOURCE, which never travels, and
-        // forwarded it did harm twice over: the worker's allowlist has no row for it, so
-        // every CMake + clang-cl unit came back refused; and a worker that took it would
-        // read the language flags appended below as input files.
-        if (a == EndOfOptions)
             continue;
 
         // clang-cl's `/Zi` IS `/Z7`, and the worker is told so in the spelling it admits.
@@ -2263,7 +2395,8 @@ std::vector<std::string> DispatchPreprocessCommand(ParsedCommand const& cmd, std
     // No dependency probe: the key's run already reported them, and asking again
     // would make this run write a depfile the caller has no use for.
     std::size_t skipUntil = 1;
-    for (auto const i: std::views::iota(std::size_t { 1 }, argv.size()))
+    auto const end = OptionsEnd(cmd, argv);
+    for (auto const i: std::views::iota(std::size_t { 1 }, end))
     {
         if (i < skipUntil)
             continue;
@@ -2276,6 +2409,8 @@ std::vector<std::string> DispatchPreprocessCommand(ParsedCommand const& cmd, std
         }
         out.emplace_back(a);
     }
+    // After `--` everything is an input and travels verbatim, as in PreprocessCommand.
+    std::ranges::copy(argv.subspan(end), std::back_inserter(out));
     return out;
 }
 
@@ -2303,8 +2438,13 @@ std::expected<std::string, std::string> DispatchedMacroPrologue(ParsedCommand co
     };
 
     auto const introducers = IntroducersOf(driver.family);
+    // Nothing after `--` is a switch: on a POSIX host `/Users/x.cpp` there would otherwise
+    // read as `/U sers/x.cpp` and reach a worker as an `#undef` (#1785). Before `--` the
+    // source is never macro-shaped -- `ParseCommand` takes no `/`-led argument a macro row
+    // claims -- so no second guard is needed here.
+    auto const end = OptionsEnd(cmd, argv);
     std::size_t at = 1;
-    while (at < argv.size())
+    while (at < end)
     {
         std::string_view const arg = argv[at];
         MacroFlag const* row = nullptr;
@@ -2325,7 +2465,7 @@ std::expected<std::string, std::string> DispatchedMacroPrologue(ParsedCommand co
             if (row != nullptr)
             {
                 value = arg.substr(row->spelling.size());
-                if (value.empty() && at + 1 < argv.size())
+                if (value.empty() && at + 1 < end)
                 {
                     ++at; // the separated spelling: the definition is the next argument
                     value = argv[at];
@@ -2362,8 +2502,9 @@ DepFileRules DepFileRulesOf(ParsedCommand const& cmd, std::span<std::string cons
     };
 
     DepFileRules rules;
+    auto const end = OptionsEnd(cmd, argv); // an input after `--` names no target
     std::size_t at = 1;
-    while (at < argv.size())
+    while (at < end)
     {
         std::string_view const arg = argv[at];
         if (arg == "-MP")
@@ -2373,7 +2514,7 @@ DepFileRules DepFileRulesOf(ParsedCommand const& cmd, std::span<std::string cons
             if (!arg.starts_with(spelling))
                 continue;
             std::string_view value = arg.substr(spelling.size());
-            if (value.empty() && at + 1 < argv.size())
+            if (value.empty() && at + 1 < end)
             {
                 ++at; // the separated spelling: the target is the next argument
                 value = argv[at];
@@ -2441,7 +2582,10 @@ std::vector<std::string> PreprocessCommand(ParsedCommand const& cmd,
     }
 
     std::size_t skipUntil = 1; // argv[0] is the compiler, already emitted
-    for (auto const i: std::views::iota(std::size_t { 1 }, argv.size()))
+    // Options up to the end-of-options marker, the marker included; nothing after it is a
+    // switch, so `/Foobar/unit.cpp` there is the source and not a joined `/Fo` to drop (#1785).
+    auto const end = OptionsEnd(cmd, argv);
+    for (auto const i: std::views::iota(std::size_t { 1 }, end))
     {
         if (i < skipUntil)
             continue;
@@ -2465,6 +2609,7 @@ std::vector<std::string> PreprocessCommand(ParsedCommand const& cmd,
             continue;
         out.emplace_back(a);
     }
+    std::ranges::copy(argv.subspan(end), std::back_inserter(out));
     return out;
 }
 

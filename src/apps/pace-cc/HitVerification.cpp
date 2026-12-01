@@ -60,7 +60,11 @@ namespace
             case ObjectComparison::Identical:
             case ObjectComparison::EquivalentApartFromVolatile:
                 return HitVerdict::Matched;
+            // A path-record difference is a mismatch until `JudgePathRecordDifference`
+            // has asked whose paths they are -- the comparison alone cannot tell a hit
+            // built elsewhere from a stale one built here.
             case ObjectComparison::Different:
+            case ObjectComparison::PathRecordsOnly:
                 return HitVerdict::Mismatched;
             case ObjectComparison::Unsupported:
                 return HitVerdict::Unsupported;
@@ -106,7 +110,27 @@ unsigned ParseVerificationRate(std::string_view text) noexcept
     return static_cast<unsigned>(rate);
 }
 
-HitComparison CompareObjectFiles(std::filesystem::path const& served, std::filesystem::path const& fresh)
+HitComparison JudgePathRecordDifference(std::string detail, bool freshNamesCheckout, bool servedNamesCheckout)
+{
+    auto const mismatched = [&detail](std::string_view why) {
+        return HitComparison { .verdict = HitVerdict::Mismatched,
+                               .comparison = ObjectComparison::PathRecordsOnly,
+                               .detail = std::format("{}; {}", detail, why) };
+    };
+    if (servedNamesCheckout)
+        return mismatched("but the cached object's debug records name this checkout too, so it was built HERE and the "
+                          "entry is stale");
+    if (!freshNamesCheckout)
+        return mismatched("but this compile's debug records name no part of this checkout, so where it was built "
+                          "cannot be what separates the two");
+    return { .verdict = HitVerdict::ForeignBuildPath,
+             .comparison = ObjectComparison::PathRecordsOnly,
+             .detail = std::move(detail) };
+}
+
+HitComparison CompareObjectFiles(std::filesystem::path const& served,
+                                 std::filesystem::path const& fresh,
+                                 CheckoutWitness const& namesCheckout)
 {
     auto const servedBytes = ReadFileBytes(served);
     auto const freshBytes = ReadFileBytes(fresh);
@@ -117,6 +141,16 @@ HitComparison CompareObjectFiles(std::filesystem::path const& served, std::files
         return { .verdict = HitVerdict::Inconclusive, .comparison = std::nullopt, .detail = {} };
 
     auto comparison = CompareObjectImages(*servedBytes, *freshBytes);
+    // No witness: two objects compiled HERE, so where they were built is no question at all
+    // and the difference is reported as found -- `Mismatched`, with no reason appended.
+    if (comparison.outcome == ObjectComparison::PathRecordsOnly && namesCheckout)
+    {
+        // The served side first: when it names this checkout the verdict is decided, and the
+        // fresh object's debug records -- megabytes under `/Z7` -- need not be read at all.
+        auto const servedNames = namesCheckout(*servedBytes);
+        auto const freshNames = !servedNames && namesCheckout(*freshBytes);
+        return JudgePathRecordDifference(std::move(comparison.detail), freshNames, servedNames);
+    }
     return { .verdict = VerdictOf(comparison.outcome),
              .comparison = comparison.outcome,
              .detail = std::move(comparison.detail) };
@@ -169,6 +203,15 @@ std::string DescribeVerdict(HitComparison const& comparison, std::string_view ke
             return withDetail(std::format("pace-cc: VERIFY FAILED for key {} -- the fresh compile of this source "
                                           "failed, so the served object cannot be what this compiler produces from it; "
                                           "the served object was kept for this build, and the entry is suspect",
+                                          key));
+        case HitVerdict::ForeignBuildPath:
+            // Reported, never silent -- the outcome is still a verify mismatch -- and
+            // never called wrong: the place it was built is the whole difference, and the
+            // cache serves that across checkouts on purpose (#1787). Phrased so a script
+            // can tell it from WRONG OBJECT.
+            return withDetail(std::format("pace-cc: CROSS-CHECKOUT hit for key {} -- the cached object was built in "
+                                          "another checkout or on another machine, which the cache shares by design "
+                                          "(#203). Using the freshly compiled one; the cached entry is kept",
                                           key));
         case HitVerdict::Nondeterministic:
             // Not a finding about the cache either (#1758): the compiler disagreed with

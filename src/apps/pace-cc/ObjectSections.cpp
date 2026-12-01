@@ -78,6 +78,14 @@ namespace
     /// A section header is forty bytes in both COFF layouts.
     constexpr std::size_t CoffSectionHeaderSize = 40;
 
+    constexpr std::size_t CoffRelocationSize = 10; ///< One relocation record.
+    constexpr std::size_t CoffLineNumberSize = 6;  ///< One COFF line-number record.
+
+    /// `IMAGE_SCN_LNK_NRELOC_OVFL`: `NumberOfRelocations` is saturated, and the real
+    /// count is the first relocation record's `VirtualAddress`.
+    constexpr std::uint32_t RelocationOverflow = 0x01000000;
+    constexpr std::uint16_t RelocationCountSaturated = 0xFFFF;
+
     /// The ordinary `IMAGE_FILE_HEADER`.
     constexpr CoffLayout StandardCoff {
         .headerSize = 20,
@@ -87,6 +95,9 @@ namespace
         .symbolPointerAt = 8,
         .symbolCountAt = 12,
         .symbolRecordSize = 18,
+        .symbolSectionNumberWidth = 2,
+        .symbolStorageClassAt = 16,
+        .symbolAuxCountAt = 17,
         .optionalHeaderSizeAt = 16,
     };
 
@@ -100,6 +111,9 @@ namespace
         .symbolPointerAt = 48,
         .symbolCountAt = 52,
         .symbolRecordSize = 20,
+        .symbolSectionNumberWidth = 4,
+        .symbolStorageClassAt = 18,
+        .symbolAuxCountAt = 19,
         .optionalHeaderSizeAt = std::nullopt,
     };
 
@@ -190,37 +204,59 @@ namespace
         bool complete { false };
     };
 
-    [[nodiscard]] CoffWalk WalkCoff(CoffLayout const& layout, std::span<std::byte const> image)
+    /// What both COFF walks read before the first section.
+    struct CoffTables
     {
-        // Asked of THIS image rather than inherited from the caller's: `ObjectEquivalence`
-        // also walks the SERVED image, whose header is whatever a cache handed over. A
-        // `/bigobj` `NumberOfSections` is a full 32 bits, so an unchecked one reserves
-        // for four billion sections and takes the process down.
-        if (!IsConsistentCoff(layout, image))
-            return {};
+        std::size_t count {};               ///< `NumberOfSections`.
+        std::size_t tableAt {};             ///< Where the section table starts.
+        std::span<std::byte const> symbols; ///< The symbol records; empty when there are none.
+        std::span<std::byte const> strings; ///< The string table, through to the end of the file.
+    };
 
+    /// The header's account of where everything is, for an image whose header is consistent.
+    ///
+    /// Asked of THIS image rather than inherited from a caller's: `ObjectEquivalence` also
+    /// walks the SERVED image, whose header is whatever a cache handed over. A `/bigobj`
+    /// `NumberOfSections` is a full 32 bits, so an unchecked one reserves for four billion
+    /// sections and takes the process down.
+    /// @param layout The layout to read by. @param image The bytes.
+    /// @return The tables, or nothing when the header does not describe this file.
+    [[nodiscard]] std::optional<CoffTables> ReadCoffTables(CoffLayout const& layout, std::span<std::byte const> image)
+    {
+        if (!IsConsistentCoff(layout, image))
+            return std::nullopt;
         auto const reader = LittleEndian(image);
         auto const count = CoffSectionCount(layout, image);
         auto const tableAt = CoffSectionTableAt(layout, image);
         auto const symbolsAt = reader.At<std::uint32_t>(layout.symbolPointerAt);
-        auto const symbols = reader.At<std::uint32_t>(layout.symbolCountAt);
-        if (!count.has_value() || !tableAt.has_value() || !symbolsAt.has_value() || !symbols.has_value())
+        auto const symbolCount = reader.At<std::uint32_t>(layout.symbolCountAt);
+        if (!count.has_value() || !tableAt.has_value() || !symbolsAt.has_value() || !symbolCount.has_value())
+            return std::nullopt;
+        // `IsConsistentCoff` has said the symbol table fits, and that a pointer of zero
+        // carries no symbols -- and so no string table either. The string table follows the
+        // symbols, so it starts inside the image or exactly at its end.
+        auto const symbolBytes = layout.symbolRecordSize * static_cast<std::size_t>(*symbolCount);
+        auto const none = *symbolsAt == 0;
+        return CoffTables { .count = static_cast<std::size_t>(*count),
+                            .tableAt = *tableAt,
+                            .symbols = none ? std::span<std::byte const> {} : image.subspan(*symbolsAt, symbolBytes),
+                            .strings = none ? std::span<std::byte const> {} : image.subspan(*symbolsAt + symbolBytes) };
+    }
+
+    [[nodiscard]] CoffWalk WalkCoff(CoffLayout const& layout, std::span<std::byte const> image)
+    {
+        auto const tables = ReadCoffTables(layout, image);
+        if (!tables.has_value())
             return {};
 
-        // The string table follows the symbol table; `IsConsistentCoff` has already said
-        // the symbol table fits, so the start is inside the image or exactly at its end.
-        auto const stringsAt =
-            static_cast<std::size_t>(*symbolsAt) + (layout.symbolRecordSize * static_cast<std::size_t>(*symbols));
-        auto const strings =
-            *symbolsAt != 0 && stringsAt <= image.size() ? image.subspan(stringsAt) : std::span<std::byte const> {};
-
+        auto const reader = LittleEndian(image);
         CoffWalk walk { .sections = {}, .complete = true };
-        walk.sections.reserve(static_cast<std::size_t>(*count));
-        for (auto const index: std::views::iota(std::size_t { 0 }, static_cast<std::size_t>(*count)))
+        walk.sections.reserve(tables->count);
+        for (auto const index: std::views::iota(std::size_t { 0 }, tables->count))
         {
-            auto const at = *tableAt + (CoffSectionHeaderSize * index);
-            auto const size = reader.At<std::uint32_t>(at + 16);
-            auto const dataAt = reader.At<std::uint32_t>(at + 20);
+            auto const at = tables->tableAt + (CoffSectionHeaderSize * index);
+            auto const size = reader.At<std::uint32_t>(at + CoffSectionHeader.size.at);
+            auto const dataAt = reader.At<std::uint32_t>(at + CoffSectionHeader.data.at);
             if (!size.has_value() || !dataAt.has_value())
             {
                 walk.complete = false;
@@ -234,7 +270,7 @@ namespace
                 walk.complete = false;
                 continue;
             }
-            walk.sections.push_back({ .name = CoffSectionName(image.subspan(at, 8), strings),
+            walk.sections.push_back({ .name = CoffSectionName(image.subspan(at, 8), tables->strings),
                                       .at = static_cast<std::size_t>(*dataAt),
                                       .size = static_cast<std::size_t>(*size),
                                       .compressed = false });
@@ -587,9 +623,68 @@ CoffLayout const* ChooseCoffLayout(std::span<std::byte const> image) noexcept
     return IsConsistentCoff(StandardCoff, image) ? &StandardCoff : nullptr;
 }
 
-std::vector<ObjectSection> CoffSections(CoffLayout const& layout, std::span<std::byte const> image)
+std::optional<CoffStructure> ReadCoffStructure(CoffLayout const& layout, std::span<std::byte const> image)
 {
-    return WalkCoff(layout, image).sections;
+    auto const tables = ReadCoffTables(layout, image);
+    if (!tables.has_value())
+        return std::nullopt;
+    auto const reader = LittleEndian(image);
+
+    // `n` records of `width` bytes at `at`, or nothing when they do not fit. Zero
+    // records are an empty span wherever the pointer says.
+    auto const records =
+        [&image](std::uint64_t at, std::uint64_t n, std::size_t width) -> std::optional<std::span<std::byte const>> {
+        if (n == 0)
+            return std::span<std::byte const> {};
+        auto const bytes = n * width;
+        if (!Fits(at, bytes, image.size()))
+            return std::nullopt;
+        return image.subspan(static_cast<std::size_t>(at), static_cast<std::size_t>(bytes));
+    };
+
+    constexpr auto const& Fields = CoffSectionHeader;
+    CoffStructure structure {
+        .header = image.first(tables->tableAt), .sections = {}, .symbols = tables->symbols, .strings = tables->strings
+    };
+    structure.sections.reserve(tables->count);
+    for (auto const index: std::views::iota(std::size_t { 0 }, tables->count))
+    {
+        auto const at = tables->tableAt + (CoffSectionHeaderSize * index);
+        auto const size = reader.At<std::uint32_t>(at + Fields.size.at);
+        auto const dataAt = reader.At<std::uint32_t>(at + Fields.data.at);
+        auto const relocationsAt = reader.At<std::uint32_t>(at + Fields.relocations.at);
+        auto const lineNumbersAt = reader.At<std::uint32_t>(at + Fields.lineNumbers.at);
+        auto const relocationCount = reader.At<std::uint16_t>(at + Fields.relocationCount.at);
+        auto const lineNumberCount = reader.At<std::uint16_t>(at + Fields.lineNumberCount.at);
+        auto const characteristics = reader.At<std::uint32_t>(at + Fields.characteristics.at);
+        if (!size.has_value() || !dataAt.has_value() || !relocationsAt.has_value() || !lineNumbersAt.has_value()
+            || !relocationCount.has_value() || !lineNumberCount.has_value() || !characteristics.has_value())
+            return std::nullopt;
+
+        // No data in the file -- `.bss` -- is an empty span; its size is in the header.
+        auto const data = *dataAt == 0 ? std::optional { std::span<std::byte const> {} } : records(*dataAt, *size, 1);
+
+        std::uint64_t relocations = *relocationCount;
+        if ((*characteristics & RelocationOverflow) != 0 && *relocationCount == RelocationCountSaturated)
+        {
+            // The first record's `VirtualAddress` is the real count, and it counts itself.
+            auto const extended = reader.At<std::uint32_t>(*relocationsAt);
+            if (!extended.has_value() || *extended == 0)
+                return std::nullopt;
+            relocations = *extended;
+        }
+        auto const relocationRecords = records(*relocationsAt, relocations, CoffRelocationSize);
+        auto const lineNumberRecords = records(*lineNumbersAt, *lineNumberCount, CoffLineNumberSize);
+        if (!data.has_value() || !relocationRecords.has_value() || !lineNumberRecords.has_value())
+            return std::nullopt;
+
+        structure.sections.push_back({ .name = CoffSectionName(image.subspan(at, 8), tables->strings),
+                                       .header = image.subspan(at, CoffSectionHeaderSize),
+                                       .data = *data,
+                                       .relocations = *relocationRecords,
+                                       .lineNumbers = *lineNumberRecords });
+    }
+    return structure;
 }
 
 std::optional<ObjectSections> ReadObjectSections(std::span<std::byte const> image)
