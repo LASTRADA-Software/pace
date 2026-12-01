@@ -40,11 +40,6 @@ project(pace
     LANGUAGES CXX
 )
 
-# Before anything reads an option: a tree configured before the rename holds FASTCACHED_*
-# entries nothing reads any more, and is refused rather than configured on defaults.
-include(RetiredOptions)
-pace_refuse_retired_cache_entries()
-
 include(GNUInstallDirs)
 
 # Lay the install tree out for a distro package: the payload is rooted at /
