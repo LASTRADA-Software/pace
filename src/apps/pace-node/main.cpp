@@ -78,7 +78,6 @@
 
 #include <Pace/Cache/InMemoryLruStorage.hpp>
 #include <Pace/Cli/Options.hpp>
-#include <Pace/Cli/RetiredEnvironment.hpp>
 #include <Pace/Cli/UsageDoc.hpp>
 #include <Pace/Config/ByteSize.hpp>
 #include <Pace/Config/ConfigReloader.hpp>
@@ -2891,12 +2890,6 @@ int main(int argc, char** argv)
     // the shim's name, which raises its OOM score and `exec`s the compiler (`Cc::RunOomVictimExecIfInvoked`).
     if (Cc::ProcSelfOomScoreWriter oomScore; auto const failed = Cc::RunOomVictimExecIfInvoked(argvSpan, oomScore))
         return *failed;
-
-    // The rename to Pace retired the old environment prefix (Cli/RetiredEnvironment.hpp names
-    // it): nothing reads it, so a node still configured through the old scheduler variable is
-    // told so rather than starting without it in silence (#1713 removes this in 0.8.0).
-    if (auto const notice = RetiredEnvironmentNoticeFor("pace-node", EnvironmentVariableNames()))
-        std::cerr << *notice << '\n';
 
     // Parsed TWICE, into two results, and which one a decision reads is the whole
     // of this arrangement.

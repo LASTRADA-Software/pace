@@ -578,7 +578,8 @@ ticket for learning the prefix properly.
 
 1. **Key.** Direct mode first: re-hash the project and library headers a previous
    compile recorded, check that no same-named header has since appeared earlier
-   on the search path, and look up a manifest — far cheaper than preprocessing (~18 ms
+   on the search path and that every header a `__has_include` asks about is still
+   present or still absent, and look up a manifest — far cheaper than preprocessing (~18 ms
    versus ~1.4 s on a large translation unit). Only the compiler's own install (the
    MSVC toolset, a Windows SDK, a clang or gcc resource directory) is left to the
    compiler identity; a vcpkg tree or any other library is recorded and re-hashed.
@@ -1244,6 +1245,15 @@ Two things this is **not**:
   through a spelling that climbs out of its directory (`#include "../x.h"`): the
   launcher sees the paths the compiler opened, never the `#include` text.
   `PACE_NO_DIRECT=1` closes it at the cost of a preprocess per compile.
+- Direct mode follows `__has_include` and `__has_include_next` by reading their
+  operands out of the recorded sources: a probed header that is created or
+  deleted misses. That works only for an operand written as a header name. A
+  file that probes through a macro (`#define HAS(x) __has_include(x)`,
+  `#define HAS __has_include`, or `__has_include(CONFIG_HEADER)`) is never served
+  through direct mode, and neither is a UTF-16 source; it is cached by its
+  preprocessed text instead, which costs a preprocess per compile, and
+  `PACE_VERBOSE` names the file. A probe inside the compiler's own headers is
+  not followed, and neither is a probed path that goes through a symbolic link.
 - Diagnostics-stream paths outside the include grammar are not yet localized.
 - Toolchain and system dependency paths are in neither the key nor the
   existence check, by design: they are the producing machine's spelling, the

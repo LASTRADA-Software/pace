@@ -73,6 +73,12 @@ struct DirectManifest
     /// (#1754). Root tokens where the candidate has one, else absolute paths.
     std::vector<std::string> shadowCensus;
 
+    /// What the recorded files ask `__has_include` about (`ScanIncludeProbes`), sorted and
+    /// deduplicated: relative header names as written, `/`-separated. Recorded so a hit takes its
+    /// census over the same operands without reading the files again -- they are re-hashed on a
+    /// hit, so the list cannot have gone stale (#1755). The census joins each to every directory.
+    std::vector<std::string> probedIncludes;
+
     [[nodiscard]] friend bool operator==(DirectManifest const&, DirectManifest const&) = default;
 };
 
@@ -327,6 +333,12 @@ enum class PathClass : std::uint8_t
 /// @param absolutePath The file to hash.
 /// @return The hash as hex, or empty on any read failure.
 [[nodiscard]] std::string HashFileContents(std::string_view absolutePath);
+
+/// The hash `HashFileContents` gives a file holding exactly @p bytes. For a caller that has read
+/// a file for another reason and must know it read the content a manifest entry records.
+/// @param bytes A file's contents.
+/// @return The hash as hex.
+[[nodiscard]] std::string HashContents(std::span<std::byte const> bytes);
 
 /// The text `cl` and `clang-cl` prefix every `/showIncludes` note with, and the
 /// marker a note carries inside a STORED value whatever the producer's language.

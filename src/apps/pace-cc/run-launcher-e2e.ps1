@@ -1553,6 +1553,31 @@ try {
         & $writeFile "$r\src\inc0\a.hpp" "#define V shadow`n"
         $null = & $runLeg $r @("/Isrc\inc0", "/Isrc\inc") "shadow" "shadow: header created in an earlier /I"
 
+        # #1755: a header the sources only ASKED about. `__has_include` answered false, so the
+        # compiler opened nothing and reported nothing -- and the control beside it, because a
+        # launcher that recorded no manifest for any file naming `__has_include` passes the leg.
+        $r = Join-Path $caseRoot "has-include"
+        $ccTag = $cc -replace '-','_'
+        & $writeFile "$r\src\inc\.keep" ""
+        & $writeFile "$r\src\a.hpp" "#if __has_include(`"opt.hpp`")`n#include `"opt.hpp`"`n#else`n#define V none_$ccTag`n#endif`n"
+        & $writeFile "$r\src\main.cpp" $mainCpp
+        $null = & $runLeg $r @("/Isrc\inc") "none_$ccTag" "__has_include: first build"
+        $probeControl = & $runLeg $r @("/Isrc\inc") "none_$ccTag" "__has_include: unchanged rebuild"
+        if ($probeControl.stderr -notmatch "direct mode: the manifest validated") { $nameFail.Add("__has_include: an unchanged rebuild did not HIT through the manifest (the control)") }
+        & $writeFile "$r\src\inc\opt.hpp" "#define V present_$ccTag`n"
+        $null = & $runLeg $r @("/Isrc\inc") "present_$ccTag" "__has_include: the probed header was created"
+
+        # #1755: an operand that is not a header name cannot be listed, so no manifest is recorded
+        # and the preprocessed key -- which evaluates the probe -- decides.
+        $r = Join-Path $caseRoot "has-include-wrapper"
+        & $writeFile "$r\src\inc\.keep" ""
+        & $writeFile "$r\src\a.hpp" "#define HAS(x) __has_include(x)`n#if HAS(`"opt.hpp`")`n#include `"opt.hpp`"`n#else`n#define V wnone_$ccTag`n#endif`n"
+        & $writeFile "$r\src\main.cpp" $mainCpp
+        $wrapped = & $runLeg $r @("/Isrc\inc") "wnone_$ccTag" "__has_include wrapper: first build"
+        if ($wrapped.stderr -notmatch "uses __has_include on something other than a literal header name") { $nameFail.Add("__has_include wrapper: the launcher does not say why it recorded no manifest") }
+        & $writeFile "$r\src\inc\opt.hpp" "#define V wpresent_$ccTag`n"
+        $null = & $runLeg $r @("/Isrc\inc") "wpresent_$ccTag" "__has_include wrapper: the probed header was created"
+
         # #1756: INCLUDE moves between two directories holding a same-named header.
         $r = Join-Path $caseRoot "include"
         & $writeFile "$r\sys1\sysprobe.hpp" "#define V sys1_$($cc -replace '-','_')`n"
@@ -1600,7 +1625,7 @@ try {
         $null = & $runLeg $r @("/external:I$depDir", "/external:W0") "v2_$($cc -replace '-','_')" "vcpkg: port upgraded in place"
 
         if ($nameFail.Count -eq 0) {
-            Write-Host "  shadow, INCLUDE, response file, _CL_ and an upgraded vcpkg port each re-compile; an unchanged rebuild still direct-hits: OK ($cc)" -ForegroundColor Green
+            Write-Host "  shadow, a probed header, INCLUDE, response file, _CL_ and an upgraded vcpkg port each re-compile; an unchanged rebuild still direct-hits: OK ($cc)" -ForegroundColor Green
         } else {
             foreach ($f in $nameFail) { Write-Host "  UNNAMED-INPUT FAIL ($cc): $f" -ForegroundColor Red }
             $exit = 1

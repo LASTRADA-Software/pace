@@ -32,7 +32,8 @@ namespace
     /// older launcher rejects a newer manifest instead of misreading it.
     ///
     /// 2 appends the shadow census (#1754): a count, then one field per candidate.
-    constexpr std::uint8_t ManifestVersion = 2;
+    /// 3 appends the probed includes (#1755) in the same shape.
+    constexpr std::uint8_t ManifestVersion = 3;
 
     /// The fewest wire bytes one census entry can occupy: its length prefix, empty.
     constexpr std::size_t MinCensusBytes = WireFields::FieldPrefixSize;
@@ -248,6 +249,9 @@ std::string EncodeManifest(DirectManifest const& manifest)
     out.AppendCount(manifest.shadowCensus.size());
     for (auto const& candidate: manifest.shadowCensus)
         out.AppendField(candidate);
+    out.AppendCount(manifest.probedIncludes.size());
+    for (auto const& probed: manifest.probedIncludes)
+        out.AppendField(probed);
     return text;
 }
 
@@ -298,6 +302,18 @@ std::expected<DirectManifest, DirectError> DecodeManifest(std::string_view bytes
         if (!cursor.ReadField(candidate))
             return std::unexpected(DirectError::Malformed);
         manifest.shadowCensus.push_back(std::move(candidate));
+    }
+
+    std::uint32_t probedCount = 0;
+    if (!cursor.ReadCount(probedCount, MinCensusBytes))
+        return std::unexpected(DirectError::Malformed);
+    manifest.probedIncludes.reserve(std::min<std::size_t>(probedCount, cursor.CapacityFor(sizeof(std::string))));
+    for ([[maybe_unused]] auto const index: std::views::iota(std::uint32_t { 0 }, probedCount))
+    {
+        std::string probed;
+        if (!cursor.ReadField(probed))
+            return std::unexpected(DirectError::Malformed);
+        manifest.probedIncludes.push_back(std::move(probed));
     }
 
     // Trailing bytes mean the encoding is not what this version wrote; refuse it
@@ -392,6 +408,13 @@ std::string HashFileContents(std::string_view absolutePath)
     // could not be read: ValidateManifest compares this value for equality, and
     // an unreadable header must not compare equal to anything, including another
     // unreadable one.
+    return digest.ToHex();
+}
+
+std::string HashContents(std::span<std::byte const> bytes)
+{
+    MurmurHash3 digest;
+    digest.Update(bytes);
     return digest.ToHex();
 }
 
@@ -890,9 +913,11 @@ std::expected<DirectManifest, ManifestFailure> BuildManifest(ManifestInputs cons
     if (!inputs.reportedDependencies.WasObserved())
         return std::unexpected(ManifestFailure { .fault = ManifestFault::DepsNotObserved, .path = inputs.sourcePath });
 
-    DirectManifest manifest {
-        .toolchainStamp = inputs.toolchainStamp, .objectKey = inputs.objectKey, .entries = {}, .shadowCensus = {}
-    };
+    DirectManifest manifest { .toolchainStamp = inputs.toolchainStamp,
+                              .objectKey = inputs.objectKey,
+                              .entries = {},
+                              .shadowCensus = {},
+                              .probedIncludes = {} };
 
     // The TU first, and its absence is fatal rather than merely thin. A manifest
     // that does not name the file being compiled revalidates everything except it,
@@ -1172,7 +1197,11 @@ std::string ComputeManifestKey(std::string_view canonicalSource,
     //
     // v12 is the lock-step half of `objkey-v10` (the line structure): a v11 manifest stores
     // an object key of the generation before it.
-    KeyDigest digest { "manifest-v12" };
+    //
+    // v13 moved alone (#1755): a v12 manifest recorded nothing about a header its sources only
+    // ASKED about, so a `__has_include` that answered false kept validating after the header was
+    // created. Re-keying is what retires one, for v11's reason; `objkey` does not move.
+    KeyDigest digest { "manifest-v13" };
     digest.Field(toolchainStamp);
     digest.Field(canonicalSource);
     for (auto const& arg: relativizedArgs)

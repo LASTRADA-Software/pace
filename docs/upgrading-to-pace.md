@@ -121,13 +121,13 @@ but two kinds of value do not carry over:
 
 Every `FASTCACHE_*` variable is now `PACE_*`: `FASTCACHE_ADDR` is `PACE_ADDR`,
 `FASTCACHE_SCHEDULER` is `PACE_SCHEDULER`, and so on. Nothing reads the old
-spelling any more. So that a build does not stop distributing in silence,
-`pace-cc` and `pace-node` print one line on stderr while any `FASTCACHE_*`
-variable is still set, naming each one.
+spelling any more, and since 0.8.0 nothing warns about it either: a build that
+still exports `FASTCACHE_ADDR` compiles locally in silence. (0.6.0 and 0.7.0
+printed one line on stderr naming each such variable.)
 
 A CMake build tree configured before the rename holds `FASTCACHED_*` cache
-entries. Its next configure fails, naming them: delete the build tree and
-configure again with the `PACE_*` options.
+entries, which are ignored. Delete the build tree and configure again with the
+`PACE_*` options. (0.6.0 and 0.7.0 failed that configure, naming the entries.)
 
 ### 5. Fleet members: re-enroll
 

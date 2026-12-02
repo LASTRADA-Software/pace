@@ -2675,6 +2675,27 @@ zero exit code, and stays that way, because a direct hit never re-records. Batch
   exists -- and a hit whose census differs is refused. It over-approximates on purpose, which
   costs a manifest miss and never a wrong hit; what it cannot see is a spelling that climbs out
   of its search directory (`"../x.h"`), since the launcher never reads `#include` text.
+- **So is a header the sources only ASKED about.** `__has_include("opt.hpp")` answering false
+  opens nothing, so the compiler reports nothing, no recorded header has that tail, and creating
+  `opt.hpp` kept the hit (#1755, `manifest-v13`). This is the one place the launcher reads
+  source text: `ScanIncludeProbes` takes the LITERAL operands out of every recorded file, the
+  manifest stores them (`probedIncludes`, so a hit re-reads no file), and the census joins each
+  to every directory -- appearing AND disappearing both differ. A text scan expands nothing, so
+  an operand that is not a header name (a macro, a wrapper's parameter) is `unresolved` and NO
+  manifest is recorded over that file -- except `#define __has_include(x) 0`, the operator's own
+  fallback DEFINITION, which Apple's `sys/cdefs.h` carries and which refused every macOS unit
+  until it was read as one: **refuse, never guess**, because a wrapper followed
+  wrongly is a stale object and a refusal is a preprocess. Unresolved too: the operator as
+  ANOTHER macro's replacement list (`#define XXH_HAS_INCLUDE __has_include`, in zstd's
+  `xxhash.h`), and any file holding a NUL, which is UTF-16 to `cl`. Splices are removed and a
+  comment before the parenthesis skipped first, as a compiler does. A manifest's probes are
+  its entries' CONTENT's: scanned when the key is taken (T1') and filed by content hash
+  (`HashContents`), since a file saved mid-compile keeps its keyed hash and scanned later would
+  lend it another text's probes; a late dependency is scanned at record time and refused unless
+  the bytes read hash to its entry. It does not reach a probe in a
+  compiler's own headers, which are not recorded. The control that makes its test mean anything
+  is the unchanged rebuild that must still direct-hit: a launcher refusing every file that names
+  `__has_include` passes every other case.
 - **The KEY has the same blind spot for what a FLAG names**, and the answer there is a refusal
   by table rather than a hash (#1688, #1689, #1691, #1692, #1700): `-march/-mcpu/-mtune=native`
   (this machine's CPU), a profile, a plugin, a specs file, `-B`, and a depfile named through
@@ -3043,6 +3064,8 @@ nobody can account for.
 
 <!-- agent-tripwire: none: deferred work, tracked as GitHub issues; AGENT.md tripwires rules, not residuals -->
 
+- **[#1792](https://github.com/LASTRADA-Software/pace/issues/1792)** — the shadow and probe census checks a candidate by NAME in a listing and resolves `..` by
+  spelling, so a dangling link counts as present and a `..` after a link names the wrong file.
 - **[#1699](https://github.com/LASTRADA-Software/pace/issues/1699)** — `PathCanon`'s comparison case-folds on POSIX layouts, and a prefix-map head's trailing separator
   is lost in the key.
 - **[#1707](https://github.com/LASTRADA-Software/pace/issues/1707)** — the verifier compares only the object, not the depfile or the replayed streams, and the servers

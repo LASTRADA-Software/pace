@@ -108,6 +108,7 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -1574,6 +1575,77 @@ constexpr std::size_t ReplayRegionCount = 2;
     return Cc::TextReferencesVolatileMacro(std::string_view { reinterpret_cast<char const*>(bytes->data()), bytes->size() });
 }
 
+/// What the files a manifest records ask `__has_include` about (#1755).
+struct RecordedProbes
+{
+    std::vector<std::string> tails;        ///< Every literal operand, sorted and deduplicated.
+    std::optional<std::string> unresolved; ///< The first file whose probes could not be listed.
+    std::optional<std::string> changed;    ///< The first file that is no longer what its entry records.
+};
+
+/// What each content asks `__has_include` about, by that content's hash (`Cc::HashContents`).
+using ProbesByContent = std::map<std::string, Cc::IncludeProbes, std::less<>>;
+
+/// @param bytes A file's contents.
+/// @return What that text probes.
+[[nodiscard]] Cc::IncludeProbes ProbesOf(std::span<std::byte const> bytes)
+{
+    return Cc::ScanIncludeProbes(std::string_view { reinterpret_cast<char const*>(bytes.data()), bytes.size() });
+}
+
+/// Scans the key's inputs at the moment the key is taken (T1'), filing each scan under the hash
+/// of the bytes it read. A manifest is built from the content the key saw, never from the disk as
+/// it stands after the compile (#1650), and its probes have to be that content's too: a file
+/// saved mid-compile keeps its keyed hash in the manifest, and scanned afterwards it would lend
+/// that hash another text's probes.
+/// @param paths The translation unit and the project dependencies, resolved.
+/// @return The probes of every readable file, by content hash.
+[[nodiscard]] ProbesByContent ProbesOfKeyedFiles(std::span<std::string const> paths)
+{
+    ProbesByContent keyed;
+    for (auto const& path: paths)
+        if (auto const bytes = Cc::ReadFileBytes(std::filesystem::path { path }))
+            keyed.insert_or_assign(Cc::HashContents(*bytes), ProbesOf(*bytes));
+    return keyed;
+}
+
+/// The probes of every file a manifest records, each taken from the CONTENT its entry records:
+/// the scan made when the key was taken where there is one, else the disk now, and that only
+/// while the disk still holds the entry's content (a dependency only the compile reported).
+/// A file that cannot be read is one whose probes are unknown, which is the same answer as an
+/// operand that is not a header name: no manifest over it.
+/// @param paths   The recorded files, localized, one per entry and in the entries' order.
+/// @param entries The manifest's entries.
+/// @param keyed   The scans made when the key was taken.
+/// @return The probes, and the file that stops a manifest being recorded when there is one.
+[[nodiscard]] RecordedProbes ProbesOfRecordedFiles(std::span<std::string const> paths,
+                                                   std::span<Cc::DirectManifest::Entry const> entries,
+                                                   ProbesByContent const& keyed)
+{
+    RecordedProbes all;
+    for (auto const index: std::views::iota(std::size_t { 0 }, std::min(paths.size(), entries.size())))
+    {
+        auto const& path = paths[index];
+        auto probes = Cc::IncludeProbes { .tails = {}, .unresolved = true };
+        if (auto const atKey = keyed.find(entries[index].contentHash); atKey != keyed.end())
+            probes = atKey->second;
+        else if (auto const bytes = Cc::ReadFileBytes(std::filesystem::path { path }))
+        {
+            if (Cc::HashContents(*bytes) == entries[index].contentHash)
+                probes = ProbesOf(*bytes);
+            else if (!all.changed.has_value())
+                all.changed = path;
+        }
+        if (probes.unresolved && !all.unresolved.has_value())
+            all.unresolved = path;
+        std::ranges::move(probes.tails, std::back_inserter(all.tails));
+    }
+    std::ranges::sort(all.tails);
+    auto const duplicates = std::ranges::unique(all.tails);
+    all.tails.erase(duplicates.begin(), duplicates.end());
+    return all;
+}
+
 // --- preprocess + compiler identity ----------------------------------------
 
 /// Remove a file when the enclosing scope ends.
@@ -2283,7 +2355,8 @@ void NoteNoManifest(InvocationRecord const& record, std::string_view reason)
                                               Cc::IManifestContent const& content,
                                               std::span<std::string const> includeSearch,
                                               std::span<std::string const> searchDirectories,
-                                              Cc::IDirectoryListing const& listing)
+                                              Cc::IDirectoryListing const& listing,
+                                              ProbesByContent const& keyedProbes)
 {
     auto const workingDirectoryText = workingDirectory.string();
     auto const resolvedSource = reconciler.Directory(cmd.source);
@@ -2390,13 +2463,37 @@ void NoteNoManifest(InvocationRecord const& record, std::string_view reason)
     // misconfigured root in every way but the one that trips the refusal.
     // Taken over the manifest's OWN entries, localized, so the census a hit takes later is over
     // exactly the same set by exactly the same derivation (#1754).
-    manifest->shadowCensus = Cc::ShadowCensus(Cc::LocalizedEntries(*manifest, layout), searchDirectories, layout, listing);
+    auto const recordedFiles = Cc::LocalizedEntries(*manifest, layout);
+
+    // A header a recorded file only ASKED about -- `__has_include` answering false -- was opened
+    // by nobody, so it is in no entry and no tail: created later, it changed the compile and kept
+    // the hit (#1755). Its operands join the census; a probe whose operand is not a header name
+    // (a macro, a wrapper's parameter) cannot be listed, so nothing is recorded over that file.
+    auto probes = ProbesOfRecordedFiles(recordedFiles, manifest->entries, keyedProbes);
+    if (probes.changed.has_value())
+    {
+        NoteNoManifest(
+            record,
+            std::format("{} is no longer the content its manifest entry records, so its probes cannot be recorded",
+                        *probes.changed));
+        return ManifestRecorded::No;
+    }
+    if (probes.unresolved.has_value())
+    {
+        NoteNoManifest(record,
+                       std::format("{} uses __has_include on something other than a literal header name (a macro "
+                                   "operand, an alias of the operator, or an encoding this launcher does not read), "
+                                   "so what it probes cannot be recorded",
+                                   *probes.unresolved));
+        return ManifestRecorded::No;
+    }
+    manifest->probedIncludes = std::move(probes.tails);
+    manifest->shadowCensus = Cc::ShadowCensus(recordedFiles, manifest->probedIncludes, searchDirectories, layout, listing);
 
     // A header expanding the clock makes the unit's KEY change every second, but a manifest
     // validates on that header's bytes, which do not: recorded, it served yesterday's date the
     // next day (#1695). Only the main source used to be scanned.
-    if (std::ranges::any_of(Cc::LocalizedEntries(*manifest, layout),
-                            [](std::string const& path) { return SourceReferencesVolatileMacro(path); }))
+    if (std::ranges::any_of(recordedFiles, [](std::string const& path) { return SourceReferencesVolatileMacro(path); }))
     {
         NoteNoManifest(record, "a recorded header uses __TIME__/__DATE__/__TIMESTAMP__");
         return ManifestRecorded::No;
@@ -2404,10 +2501,12 @@ void NoteNoManifest(InvocationRecord const& record, std::string_view reason)
 
     Note(record.verbose,
          std::format(
-             "manifest: {} entries from {} reported dependency path(s) plus the source; {} shadow candidate(s) present",
+             "manifest: {} entries from {} reported dependency path(s) plus the source; {} shadow candidate(s) present, "
+             "{} __has_include operand(s)",
              manifest->entries.size(),
              reported,
-             manifest->shadowCensus.size()));
+             manifest->shadowCensus.size(),
+             manifest->probedIncludes.size()));
 
     auto const manifestKey = Cc::ComputeManifestKey(*canonicalSource, relativizedArgs, toolchainStamp, includeSearch);
 
@@ -2659,13 +2758,16 @@ void NoteNoManifest(InvocationRecord const& record, std::string_view reason)
         return giveUp();
 
     // Every recorded header still holds what it held -- but a header created since, somewhere the
-    // compiler searches before one of them, would now be read instead (#1754). Said, because a
-    // manifest refused for this looks exactly like a cold cache otherwise.
-    if (Cc::ShadowCensus(Cc::LocalizedEntries(*manifest, layout), searchDirectories, layout, listing)
+    // compiler searches before one of them, would now be read instead (#1754), and one a recorded
+    // file asks `__has_include` about answers differently once it appears or goes (#1755). Said,
+    // because a manifest refused for this looks exactly like a cold cache otherwise.
+    if (Cc::ShadowCensus(
+            Cc::LocalizedEntries(*manifest, layout), manifest->probedIncludes, searchDirectories, layout, listing)
         != manifest->shadowCensus)
     {
         Note(record.verbose,
-             "direct mode: a header now exists where the compiler would look before one the manifest recorded; "
+             "direct mode: the headers present where the compiler looks differ from the ones the manifest recorded "
+             "(one appeared in front of a recorded header, or one a __has_include asks about came or went); "
              "preprocessing instead");
         return giveUp();
     }
@@ -3396,6 +3498,9 @@ struct CachedCompile
     // one backfilled on a HIT. Both used to parse the compiler's captured console text instead, and both
     // readings had a locale in them -- see `RecordManifest` (issue #692).
     ProbedDependencies probed {};
+    /// What the key's inputs probe with `__has_include`, scanned at T1' and filed by content hash,
+    /// so a manifest's probes are its entries' content's whatever the disk holds later (#1755).
+    ProbesByContent keyedProbes {};
     /// When the cache phase began.
     std::chrono::steady_clock::time_point cacheStarted {};
     // How the fetch ended, for the two questions after it: whether a MISS may be traced, and whether the
@@ -3615,7 +3720,13 @@ FetchStep CachedCompile::ComputeKey()
         record.preprocessMs = MsSince(preprocessStarted);
 
         // T1': what the key was just taken from. These hashes are what a manifest records.
-        witness.Snapshot(Cc::ManifestDependencyPaths(probed.paths, workingDirectoryText, layout), *inputFiles);
+        auto keyedPaths = Cc::ManifestDependencyPaths(probed.paths, workingDirectoryText, layout);
+        witness.Snapshot(keyedPaths, *inputFiles);
+        if (cfg.direct)
+        {
+            keyedPaths.push_back(Cc::ResolveAgainst(reconciler.Directory(cmd.source), workingDirectoryText, layout));
+            keyedProbes = ProbesOfKeyedFiles(keyedPaths);
+        }
     }
 
     return FetchStep {};
@@ -3639,7 +3750,8 @@ ManifestRecorded CachedCompile::RecordManifestNow()
                           keyedContent,
                           includeSearch,
                           searchDirectories,
-                          listing);
+                          listing,
+                          keyedProbes);
 }
 
 void CachedCompile::RememberUnreachedFetch(Cc::CacheOutcome const& outcome) const
@@ -4609,13 +4721,6 @@ int main(int argc, char** argv)
         case Cc::Action::Compile:
             break;
     }
-
-    // The rename to Pace retired the old environment prefix (Cli/RetiredEnvironment.hpp names
-    // it): nothing reads it, so a build still exporting the old daemon address would compile
-    // locally in silence. Said once per invocation, on stderr, and nothing else changes (#1713
-    // removes this in 0.8.0).
-    if (auto const notice = Cc::LauncherRetiredEnvironmentNotice())
-        std::cerr << *notice << '\n';
 
     // Parsed BEFORE the configuration, which is the reverse of how this read until
     // #878, because one setting now depends on the command line: the `/showIncludes`

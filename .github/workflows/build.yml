@@ -747,6 +747,11 @@ jobs:
       # leg builds uncached (measured: a 59-minute clang-release Build). A fresh
       # tree each attempt, so the retry probes again rather than reading the
       # tree's held answer.
+      #
+      # The LAST attempt's tree is kept. It was deleted like the others, so the
+      # fallback this step announces -- "this leg builds uncached" -- handed the
+      # build step no tree at all and it failed with "is not a directory": three
+      # runs of one pull request, on a day the seed store answered slowly.
       - name: "Configure"
         if: ${{ needs.changes.outputs.code != 'false' }}
         env:
@@ -757,11 +762,15 @@ jobs:
         run: |
           set -euo pipefail
           log="$RUNNER_TEMP/configure.log"
-          for attempt in 1 2 3; do
+          attempts=3
+          for attempt in $(seq "$attempts"); do
             ${IN_IMAGE} cmake --preset "$PRESET" -DPACE_ENABLE_TLS=ON \
               -DPACE_BUILD_BENCHMARKS=ON -DPACE_BUILD_TESTCLIENT=ON 2>&1 | tee "$log"
             if [ "$RETRY_UNCACHED" != true ] || ! grep -q "caching disabled" "$log"; then
               exit 0
+            fi
+            if [ "$attempt" -eq "$attempts" ]; then
+              break
             fi
             echo "::warning::configure attempt $attempt came out with caching disabled; retrying"
             rm -rf "out/build/$PRESET"
