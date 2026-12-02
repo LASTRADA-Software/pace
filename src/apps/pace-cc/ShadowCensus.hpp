@@ -138,9 +138,9 @@ struct IncludeProbes
 /// A text scan, deliberately: nothing is expanded and no directive is evaluated. `defined
 /// __has_include`, `defined(__has_include)` and `#ifdef __has_include` carry no operand and are
 /// neither a tail nor unresolved.
-/// @param text The file's contents.
+/// @param contents The file's contents.
 /// @return The operands, and whether any could not be read as a header name.
-[[nodiscard]] IncludeProbes ScanIncludeProbes(std::string_view text);
+[[nodiscard]] IncludeProbes ScanIncludeProbes(std::string_view contents);
 
 /// Every candidate shadow of @p headers that exists, in the form a manifest records it: a root
 /// token where the candidate has one, else its absolute path. Sorted, deduplicated, and never
