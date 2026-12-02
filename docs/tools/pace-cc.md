@@ -1248,11 +1248,12 @@ Two things this is **not**:
 - Direct mode follows `__has_include` and `__has_include_next` by reading their
   operands out of the recorded sources: a probed header that is created or
   deleted misses. That works only for an operand written as a header name. A
-  file that probes through a macro (`#define HAS(x) __has_include(x)`, or
-  `__has_include(CONFIG_HEADER)`) is never served through direct mode; it is
-  cached by its preprocessed text instead, which costs a preprocess per compile,
-  and `PACE_VERBOSE` names the file. A probe inside the compiler's own headers is
-  not followed.
+  file that probes through a macro (`#define HAS(x) __has_include(x)`,
+  `#define HAS __has_include`, or `__has_include(CONFIG_HEADER)`) is never served
+  through direct mode, and neither is a UTF-16 source; it is cached by its
+  preprocessed text instead, which costs a preprocess per compile, and
+  `PACE_VERBOSE` names the file. A probe inside the compiler's own headers is
+  not followed, and neither is a probed path that goes through a symbolic link.
 - Diagnostics-stream paths outside the include grammar are not yet localized.
 - Toolchain and system dependency paths are in neither the key nor the
   existence check, by design: they are the producing machine's spelling, the

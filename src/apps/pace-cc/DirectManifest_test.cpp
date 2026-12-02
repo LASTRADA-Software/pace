@@ -869,6 +869,19 @@ TEST_CASE("HashFileContents returns empty for a missing file")
     CHECK(HashFileContents(R"(D:\definitely\not\here\nope.hpp)").empty());
 }
 
+TEST_CASE("HashContents is the hash HashFileContents gives a file holding those bytes")
+{
+    Pace::Testing::ScratchDirectory const scratch { "pace-hash-contents" };
+    constexpr std::string_view Text = "#if __has_include(\"opt.hpp\")\n#endif\n";
+    scratch.Write("a.hpp", Text);
+    scratch.Write("empty.hpp", "");
+
+    auto const bytes = std::as_bytes(std::span { Text });
+    CHECK(HashContents(bytes) == HashFileContents((scratch.Path() / "a.hpp").string()));
+    CHECK(HashContents({}) == HashFileContents((scratch.Path() / "empty.hpp").string()));
+    CHECK(HashContents(bytes) != HashContents(bytes.first(bytes.size() - 1)));
+}
+
 TEST_CASE("Build then validate a manifest against real files on disk")
 {
     Test::HashedWhenAsked const hashedWhenAsked;

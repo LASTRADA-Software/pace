@@ -108,6 +108,7 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -1579,22 +1580,62 @@ struct RecordedProbes
 {
     std::vector<std::string> tails;        ///< Every literal operand, sorted and deduplicated.
     std::optional<std::string> unresolved; ///< The first file whose probes could not be listed.
+    std::optional<std::string> changed;    ///< The first file that is no longer what its entry records.
 };
 
-/// Scans every recorded file once. A file that cannot be read is one whose probes are unknown,
-/// which is the same answer as an operand that is not a header name: no manifest over it.
-/// @param paths The recorded files, localized.
+/// What each content asks `__has_include` about, by that content's hash (`Cc::HashContents`).
+using ProbesByContent = std::map<std::string, Cc::IncludeProbes, std::less<>>;
+
+/// @param bytes A file's contents.
+/// @return What that text probes.
+[[nodiscard]] Cc::IncludeProbes ProbesOf(std::span<std::byte const> bytes)
+{
+    return Cc::ScanIncludeProbes(std::string_view { reinterpret_cast<char const*>(bytes.data()), bytes.size() });
+}
+
+/// Scans the key's inputs at the moment the key is taken (T1'), filing each scan under the hash
+/// of the bytes it read. A manifest is built from the content the key saw, never from the disk as
+/// it stands after the compile (#1650), and its probes have to be that content's too: a file
+/// saved mid-compile keeps its keyed hash in the manifest, and scanned afterwards it would lend
+/// that hash another text's probes.
+/// @param paths The translation unit and the project dependencies, resolved.
+/// @return The probes of every readable file, by content hash.
+[[nodiscard]] ProbesByContent ProbesOfKeyedFiles(std::span<std::string const> paths)
+{
+    ProbesByContent keyed;
+    for (auto const& path: paths)
+        if (auto const bytes = Cc::ReadFileBytes(std::filesystem::path { path }))
+            keyed.insert_or_assign(Cc::HashContents(*bytes), ProbesOf(*bytes));
+    return keyed;
+}
+
+/// The probes of every file a manifest records, each taken from the CONTENT its entry records:
+/// the scan made when the key was taken where there is one, else the disk now, and that only
+/// while the disk still holds the entry's content (a dependency only the compile reported).
+/// A file that cannot be read is one whose probes are unknown, which is the same answer as an
+/// operand that is not a header name: no manifest over it.
+/// @param paths   The recorded files, localized, one per entry and in the entries' order.
+/// @param entries The manifest's entries.
+/// @param keyed   The scans made when the key was taken.
 /// @return The probes, and the file that stops a manifest being recorded when there is one.
-[[nodiscard]] RecordedProbes ProbesOfRecordedFiles(std::span<std::string const> paths)
+[[nodiscard]] RecordedProbes ProbesOfRecordedFiles(std::span<std::string const> paths,
+                                                   std::span<Cc::DirectManifest::Entry const> entries,
+                                                   ProbesByContent const& keyed)
 {
     RecordedProbes all;
-    for (auto const& path: paths)
+    for (auto const index: std::views::iota(std::size_t { 0 }, std::min(paths.size(), entries.size())))
     {
-        auto const bytes = Cc::ReadFileBytes(std::filesystem::path { path });
-        auto probes =
-            bytes.has_value()
-                ? Cc::ScanIncludeProbes(std::string_view { reinterpret_cast<char const*>(bytes->data()), bytes->size() })
-                : Cc::IncludeProbes { .tails = {}, .unresolved = true };
+        auto const& path = paths[index];
+        auto probes = Cc::IncludeProbes { .tails = {}, .unresolved = true };
+        if (auto const atKey = keyed.find(entries[index].contentHash); atKey != keyed.end())
+            probes = atKey->second;
+        else if (auto const bytes = Cc::ReadFileBytes(std::filesystem::path { path }))
+        {
+            if (Cc::HashContents(*bytes) == entries[index].contentHash)
+                probes = ProbesOf(*bytes);
+            else if (!all.changed.has_value())
+                all.changed = path;
+        }
         if (probes.unresolved && !all.unresolved.has_value())
             all.unresolved = path;
         std::ranges::move(probes.tails, std::back_inserter(all.tails));
@@ -2314,7 +2355,8 @@ void NoteNoManifest(InvocationRecord const& record, std::string_view reason)
                                               Cc::IManifestContent const& content,
                                               std::span<std::string const> includeSearch,
                                               std::span<std::string const> searchDirectories,
-                                              Cc::IDirectoryListing const& listing)
+                                              Cc::IDirectoryListing const& listing,
+                                              ProbesByContent const& keyedProbes)
 {
     auto const workingDirectoryText = workingDirectory.string();
     auto const resolvedSource = reconciler.Directory(cmd.source);
@@ -2427,12 +2469,21 @@ void NoteNoManifest(InvocationRecord const& record, std::string_view reason)
     // by nobody, so it is in no entry and no tail: created later, it changed the compile and kept
     // the hit (#1755). Its operands join the census; a probe whose operand is not a header name
     // (a macro, a wrapper's parameter) cannot be listed, so nothing is recorded over that file.
-    auto probes = ProbesOfRecordedFiles(recordedFiles);
+    auto probes = ProbesOfRecordedFiles(recordedFiles, manifest->entries, keyedProbes);
+    if (probes.changed.has_value())
+    {
+        NoteNoManifest(
+            record,
+            std::format("{} is no longer the content its manifest entry records, so its probes cannot be recorded",
+                        *probes.changed));
+        return ManifestRecorded::No;
+    }
     if (probes.unresolved.has_value())
     {
         NoteNoManifest(record,
-                       std::format("{} uses __has_include on something other than a literal header name, so what it "
-                                   "probes cannot be recorded",
+                       std::format("{} uses __has_include on something other than a literal header name (a macro "
+                                   "operand, an alias of the operator, or an encoding this launcher does not read), "
+                                   "so what it probes cannot be recorded",
                                    *probes.unresolved));
         return ManifestRecorded::No;
     }
@@ -3447,6 +3498,9 @@ struct CachedCompile
     // one backfilled on a HIT. Both used to parse the compiler's captured console text instead, and both
     // readings had a locale in them -- see `RecordManifest` (issue #692).
     ProbedDependencies probed {};
+    /// What the key's inputs probe with `__has_include`, scanned at T1' and filed by content hash,
+    /// so a manifest's probes are its entries' content's whatever the disk holds later (#1755).
+    ProbesByContent keyedProbes {};
     /// When the cache phase began.
     std::chrono::steady_clock::time_point cacheStarted {};
     // How the fetch ended, for the two questions after it: whether a MISS may be traced, and whether the
@@ -3666,7 +3720,13 @@ FetchStep CachedCompile::ComputeKey()
         record.preprocessMs = MsSince(preprocessStarted);
 
         // T1': what the key was just taken from. These hashes are what a manifest records.
-        witness.Snapshot(Cc::ManifestDependencyPaths(probed.paths, workingDirectoryText, layout), *inputFiles);
+        auto keyedPaths = Cc::ManifestDependencyPaths(probed.paths, workingDirectoryText, layout);
+        witness.Snapshot(keyedPaths, *inputFiles);
+        if (cfg.direct)
+        {
+            keyedPaths.push_back(Cc::ResolveAgainst(reconciler.Directory(cmd.source), workingDirectoryText, layout));
+            keyedProbes = ProbesOfKeyedFiles(keyedPaths);
+        }
     }
 
     return FetchStep {};
@@ -3690,7 +3750,8 @@ ManifestRecorded CachedCompile::RecordManifestNow()
                           keyedContent,
                           includeSearch,
                           searchDirectories,
-                          listing);
+                          listing,
+                          keyedProbes);
 }
 
 void CachedCompile::RememberUnreachedFetch(Cc::CacheOutcome const& outcome) const

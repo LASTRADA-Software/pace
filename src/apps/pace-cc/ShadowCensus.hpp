@@ -68,7 +68,16 @@ namespace Pace::Cc
 /// in a comment or a dead branch costs a candidate) and no direction at all for any other: an
 /// operand that is a macro, or a wrapper's parameter (`#define HAS(x) __has_include(x)`), names a
 /// header only after expansion. Such a file is reported `unresolved` and no manifest is recorded
-/// over it; the preprocessed key, which evaluates the probe, decides instead.
+/// over it; the preprocessed key, which evaluates the probe, decides instead. So is a file that
+/// hands the operator to another name (`#define HAS __has_include`), whose later `HAS("x.h")`
+/// this scan would not recognise, and a file holding a NUL, which is how UTF-16 spells every
+/// name and which `cl` reads where this scan cannot.
+///
+/// What a compiler removes before it reads a directive is removed here too: a backslash-newline,
+/// wherever it falls, and a comment between the operator and its parenthesis.
+///
+/// A candidate is checked by NAME in a directory listing and its `..` is resolved by spelling,
+/// so a path that goes through a symbolic link is not followed (#1792).
 ///
 /// It does not reach a probe written in a compiler's own headers, which are not recorded and so
 /// not scanned -- nor a wrapper DEFINED there and used in a recorded file.
@@ -117,8 +126,10 @@ struct IncludeProbes
     std::vector<std::string> tails;
 
     /// Whether some `__has_include(` here has an operand the text does not spell as a header
-    /// name: a macro, a wrapper's parameter, an absolute path or an unterminated one. What it
-    /// probes cannot be listed, so a manifest over this file would validate across the probe.
+    /// name: a macro, a wrapper's parameter, an absolute path or an unterminated one. Also set
+    /// when the operator is another macro's replacement list, and when the text holds a NUL.
+    /// What it probes cannot be listed, so a manifest over this file would validate across the
+    /// probe.
     bool unresolved = false;
 };
 

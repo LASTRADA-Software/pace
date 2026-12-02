@@ -411,6 +411,13 @@ std::string HashFileContents(std::string_view absolutePath)
     return digest.ToHex();
 }
 
+std::string HashContents(std::span<std::byte const> bytes)
+{
+    MurmurHash3 digest;
+    digest.Update(bytes);
+    return digest.ToHex();
+}
+
 std::string NormalizePath(std::string_view rawPath)
 {
     // Total, and that is a contract rather than defensiveness. `std::filesystem::

@@ -334,6 +334,12 @@ enum class PathClass : std::uint8_t
 /// @return The hash as hex, or empty on any read failure.
 [[nodiscard]] std::string HashFileContents(std::string_view absolutePath);
 
+/// The hash `HashFileContents` gives a file holding exactly @p bytes. For a caller that has read
+/// a file for another reason and must know it read the content a manifest entry records.
+/// @param bytes A file's contents.
+/// @return The hash as hex.
+[[nodiscard]] std::string HashContents(std::span<std::byte const> bytes);
+
 /// The text `cl` and `clang-cl` prefix every `/showIncludes` note with, and the
 /// marker a note carries inside a STORED value whatever the producer's language.
 ///

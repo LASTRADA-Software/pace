@@ -38,7 +38,7 @@ class FakeDisk final: public IDirectoryListing
     {
         ++_listings;
         std::set<std::string> names;
-        auto const prefix = directory + '/';
+        auto const prefix = directory.ends_with('/') ? directory : directory + '/';
         for (auto const& file: _files)
         {
             if (!file.starts_with(prefix))
@@ -280,6 +280,92 @@ TEST_CASE("A probe spliced across lines is read as one", "[shadow-census][1755]"
     auto const probes = ScanIncludeProbes("#if __has_include \\\n ( \\\r\n \"opt.hpp\")\n");
     CHECK(probes.tails == Paths { "opt.hpp" });
     CHECK_FALSE(probes.unresolved);
+}
+
+TEST_CASE("A comment between __has_include and its parenthesis hides no probe", "[shadow-census][1755]")
+{
+    auto const probes = ScanIncludeProbes("#if __has_include/**/(\"a.hpp\")\n"
+                                          "#if __has_include /* one */ /* two\n lines */ (<b.hpp>)\n");
+    CHECK(probes.tails == Paths { "a.hpp", "b.hpp" });
+    CHECK_FALSE(probes.unresolved);
+
+    // A comment where the operand should start leaves an operand this scan does not read.
+    CHECK(ScanIncludeProbes("#if __has_include( /* which */ \"a.hpp\")\n").unresolved);
+
+    // The control: a comment after a name that asks about no header changes nothing.
+    auto const asked = ScanIncludeProbes("#ifdef __has_include /* C++17 */\n#endif\n");
+    CHECK(asked.tails.empty());
+    CHECK_FALSE(asked.unresolved);
+}
+
+TEST_CASE("A splice inside the name __has_include hides no probe", "[shadow-census][1755]")
+{
+    auto const probes = ScanIncludeProbes("#if __has_\\\ninclude(\"a.hpp\")\n"
+                                          "#if __has_include_\\\r\nnext(<b.hpp>)\n");
+    CHECK(probes.tails == Paths { "a.hpp", "b.hpp" });
+    CHECK_FALSE(probes.unresolved);
+
+    // The control: a backslash that splices nothing stays, and is the path separator it was.
+    CHECK(ScanIncludeProbes("#if __has_include(\"sub\\opt.hpp\")\n").tails == Paths { "sub/opt.hpp" });
+}
+
+TEST_CASE("__has_include handed to another macro leaves the probes unresolved", "[shadow-census][1755]")
+{
+    // zstd's `xxhash.h` carries this line; every later `XXH_HAS_INCLUDE(<x.h>)` is a probe the
+    // scan cannot recognise by name.
+    CHECK(ScanIncludeProbes("#  define XXH_HAS_INCLUDE __has_include\n").unresolved);
+    CHECK(ScanIncludeProbes("#define HAS \\\n  __has_include_next\n").unresolved);
+
+    // The controls: the operator's own definition, and a name outside any `#define`.
+    auto const asked = ScanIncludeProbes("#define __has_include(x) 0\n"
+                                         "#if defined(__has_include) && defined __has_include\n"
+                                         "// HAS is __has_include\n");
+    CHECK(asked.tails.empty());
+    CHECK_FALSE(asked.unresolved);
+}
+
+TEST_CASE("A file holding a NUL leaves the probes unresolved", "[shadow-census][1755]")
+{
+    // UTF-16, which `cl` reads: `__has_include` with a NUL after every letter matches no scan.
+    using namespace std::string_view_literals;
+    CHECK(ScanIncludeProbes("\xFF\xFE#\0i\0f\0 \0_\0_\0h\0a\0s\0"sv).unresolved);
+    CHECK_FALSE(ScanIncludeProbes("#if 1\n#endif\n"sv).unresolved);
+}
+
+TEST_CASE("A probe that climbs past a POSIX root stays at the root", "[shadow-census][1755]")
+{
+    PathCanon::Layout const posix { .sourceRoot = "/work/src", .buildTree = "/work/build" };
+    Paths const recordedFiles { "/work/src/main.cpp" };
+    Paths const search { "/work/src" };
+    Paths const probed { "../../../opt.hpp" };
+    FakeDisk disk { { "/work/src/main.cpp" } };
+    auto const recorded = ShadowCensus(recordedFiles, probed, search, posix, disk);
+
+    // The control: `/work/opt.hpp` is where a join that keeps one component would look.
+    disk.Add("/work/opt.hpp");
+    CHECK(ShadowCensus(recordedFiles, probed, search, posix, disk) == recorded);
+
+    disk.Add("/opt.hpp");
+    auto const now = ShadowCensus(recordedFiles, probed, search, posix, disk);
+    CHECK(now != recorded);
+    CHECK(std::ranges::contains(now, std::string { "/opt.hpp" }));
+}
+
+TEST_CASE("A probe that climbs in a UNC directory keeps the server and the share", "[shadow-census][1755]")
+{
+    Paths const search { "//server/share/inc" };
+    Paths const probed { "../../../opt.hpp" };
+    auto disk = ReproDisk();
+    auto const recorded = ShadowCensus(Recorded, probed, search, Windows, disk);
+
+    // The control: `/server/opt.hpp` is where a join that drops the anchor would look.
+    disk.Add("/server/opt.hpp");
+    CHECK(ShadowCensus(Recorded, probed, search, Windows, disk) == recorded);
+
+    disk.Add("//server/share/opt.hpp");
+    auto const now = ShadowCensus(Recorded, probed, search, Windows, disk);
+    CHECK(now != recorded);
+    CHECK(std::ranges::contains(now, std::string { "//server/share/opt.hpp" }));
 }
 
 TEST_CASE("A probed header that appears changes the census", "[shadow-census][1755]")

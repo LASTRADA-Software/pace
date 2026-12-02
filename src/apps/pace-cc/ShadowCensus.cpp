@@ -102,12 +102,32 @@ namespace
         std::map<std::string, std::set<std::string>, std::less<>> _names;
     };
 
-    /// `directory/tail` with its `.` and `..` components resolved by spelling, which is how a
-    /// compiler joins a probe's operand to a search directory. A climb past the root stays there.
+    /// What an absolute directory is anchored to: the text its spelling opens with, and how many
+    /// of its leading components `..` can never climb out of.
+    struct PathAnchor
+    {
+        std::string_view prefix; ///< `//` for a UNC path, `/` for a POSIX one, nothing for a drive.
+        std::size_t fixed;       ///< Components that stay: server and share, or the drive.
+    };
+
+    /// @param directory An absolute, `/`-separated directory.
+    [[nodiscard]] constexpr PathAnchor AnchorOf(std::string_view directory) noexcept
+    {
+        if (directory.starts_with("//"))
+            return { .prefix = "//", .fixed = 2 };
+        if (directory.starts_with('/'))
+            return { .prefix = "/", .fixed = 0 };
+        return { .prefix = {}, .fixed = 1 };
+    }
+
+    /// `directory/tail` with its `.` and `..` components resolved by spelling. A climb past the
+    /// anchor stays there: `/` itself, a drive, or a UNC server and share. This is the answer the
+    /// filesystem gives only while no component is a symbolic link (#1792).
     [[nodiscard]] std::string JoinedLexically(std::string_view directory, std::string_view tail)
     {
+        auto const anchor = AnchorOf(directory);
         std::vector<std::string_view> kept;
-        auto const take = [&kept](std::string_view path) {
+        auto const take = [&kept, &anchor](std::string_view path) {
             for (auto const piece: path | std::views::split('/'))
             {
                 std::string_view const component { piece.begin(), piece.end() };
@@ -115,16 +135,14 @@ namespace
                     continue;
                 if (component != "..")
                     kept.push_back(component);
-                else if (kept.size() > 1)
+                else if (kept.size() > anchor.fixed)
                     kept.pop_back();
             }
         };
         take(directory);
         take(tail);
 
-        std::string joined;
-        if (directory.starts_with('/'))
-            joined += '/';
+        std::string joined { anchor.prefix };
         for (auto const component: kept)
         {
             if (!joined.empty() && !joined.ends_with('/'))
@@ -143,21 +161,53 @@ namespace
                || (character >= 'A' && character <= 'Z');
     }
 
-    /// @p text with leading blanks and backslash-newline splices removed: what may stand between
-    /// `__has_include`, its parenthesis and its operand inside one directive.
-    [[nodiscard]] std::string_view WithoutLeadingBlanks(std::string_view text) noexcept
+    /// The two spellings of a line splice, which a compiler removes before it reads anything.
+    constexpr std::array<std::string_view, 2> Splices { "\\\n", "\\\r\n" };
+
+    /// @p text with every backslash-newline removed, as translation phase 2 leaves it: a splice
+    /// may fall inside `__has_include` itself, and after this no directive spans two lines.
+    [[nodiscard]] std::string WithoutSplices(std::string_view text)
     {
-        constexpr std::array<std::string_view, 4> Blanks { " ", "\t", "\\\n", "\\\r\n" };
-        bool trimmed = true;
-        while (trimmed)
+        std::string joined;
+        joined.reserve(text.size());
+        while (!text.empty())
         {
-            trimmed = false;
-            for (auto const blank: Blanks)
-                if (text.starts_with(blank))
-                {
-                    text.remove_prefix(blank.size());
-                    trimmed = true;
-                }
+            auto const backslash = text.find('\\');
+            joined += text.substr(0, backslash);
+            if (backslash == std::string_view::npos)
+                break;
+            text.remove_prefix(backslash);
+            std::size_t spliceLength = 0;
+            for (auto const spelling: Splices)
+                if (text.starts_with(spelling))
+                    spliceLength = spelling.size();
+            if (spliceLength == 0)
+                joined += '\\';
+            text.remove_prefix(std::max<std::size_t>(spliceLength, 1));
+        }
+        return joined;
+    }
+
+    /// @p text without the spaces and tabs it opens with.
+    [[nodiscard]] constexpr std::string_view WithoutLeadingBlanks(std::string_view text) noexcept
+    {
+        auto const first = text.find_first_not_of(" \t");
+        return first == std::string_view::npos ? std::string_view {} : text.substr(first);
+    }
+
+    /// @p text without the blanks and `/* ... */` comments it opens with: what a compiler lets
+    /// stand between `__has_include` and its parenthesis. An unterminated comment leaves nothing.
+    [[nodiscard]] constexpr std::string_view WithoutLeadingBlanksAndComments(std::string_view text) noexcept
+    {
+        constexpr std::string_view Opens = "/*";
+        constexpr std::string_view Closes = "*/";
+        text = WithoutLeadingBlanks(text);
+        while (text.starts_with(Opens))
+        {
+            auto const closed = text.find(Closes, Opens.size());
+            if (closed == std::string_view::npos)
+                return {};
+            text = WithoutLeadingBlanks(text.substr(closed + Closes.size()));
         }
         return text;
     }
@@ -189,6 +239,22 @@ namespace
             return false;
         before = WithoutTrailingBlanks(spaced.substr(0, spaced.size() - Directive.size()));
         return before.ends_with('#') && WithoutTrailingBlanks(before.substr(0, before.size() - 1)).empty();
+    }
+
+    /// Whether the name at @p at stands in the replacement list of some OTHER macro, as in
+    /// `#define HAS __has_include`: every later `HAS("x.h")` is then a probe this scan cannot see.
+    /// @param text The file's contents, splices removed.
+    /// @param at   Where the name starts.
+    [[nodiscard]] bool IsInAnotherMacrosDefinition(std::string_view text, std::size_t at) noexcept
+    {
+        constexpr std::string_view Directive = "define";
+
+        auto const lineStart = text.rfind('\n', at);
+        auto line = WithoutLeadingBlanks(text.substr(0, at).substr(lineStart == std::string_view::npos ? 0 : lineStart + 1));
+        if (!line.starts_with('#'))
+            return false;
+        line = WithoutLeadingBlanks(line.substr(1));
+        return line.starts_with(Directive) && !IsTheNameADefineDefines(text, at);
     }
 
     /// The header name a probe's operand spells, or nothing when it spells none.
@@ -279,9 +345,25 @@ std::vector<std::string> HeaderSearchDirectories(std::span<std::string const> ar
     return resolved;
 }
 
-IncludeProbes ScanIncludeProbes(std::string_view text)
+IncludeProbes ScanIncludeProbes(std::string_view contents)
 {
     IncludeProbes probes;
+    // A NUL is what UTF-16 puts between the letters of every name, `__has_include` among them.
+    // `cl` reads such a source and this scan cannot, so its probes are unknown rather than absent.
+    if (contents.contains('\0'))
+    {
+        probes.unresolved = true;
+        return probes;
+    }
+
+    std::string spliced;
+    if (std::ranges::any_of(Splices, [contents](std::string_view splice) { return contents.contains(splice); }))
+    {
+        spliced = WithoutSplices(contents);
+        contents = spliced;
+    }
+    std::string_view const text = contents;
+
     std::size_t at = text.find(ProbeName);
     while (at != std::string_view::npos)
     {
@@ -289,15 +371,21 @@ IncludeProbes ScanIncludeProbes(std::string_view text)
         bool const startsAName = at == 0 || !IsIdentifierCharacter(text[at - 1]);
         if (rest.starts_with(ProbeNextSuffix))
             rest.remove_prefix(ProbeNextSuffix.size());
-        // `__has_include_nextish` or `my__has_include` is another identifier, and a name with no
-        // parenthesis after it (`defined __has_include`, `#ifdef`) asks about no header.
-        bool const endsAName = rest.empty() || !IsIdentifierCharacter(rest.front());
-        rest = WithoutLeadingBlanks(rest);
-        if (startsAName && endsAName && rest.starts_with('(') && !IsTheNameADefineDefines(text, at))
+        // `__has_include_nextish` or `my__has_include` is another identifier.
+        bool const isTheName = startsAName && (rest.empty() || !IsIdentifierCharacter(rest.front()));
+        rest = WithoutLeadingBlanksAndComments(rest);
+        if (isTheName && !IsTheNameADefineDefines(text, at))
         {
-            if (auto name = LiteralOperand(WithoutLeadingBlanks(rest.substr(1))))
-                probes.tails.push_back(*std::move(name));
-            else
+            if (rest.starts_with('('))
+            {
+                if (auto name = LiteralOperand(WithoutLeadingBlanks(rest.substr(1))))
+                    probes.tails.push_back(*std::move(name));
+                else
+                    probes.unresolved = true;
+            }
+            // A name with no parenthesis after it (`defined __has_include`, `#ifdef`) asks about
+            // no header -- unless it is what another macro expands to, which asks under that name.
+            else if (IsInAnotherMacrosDefinition(text, at))
                 probes.unresolved = true;
         }
         at = text.find(ProbeName, at + ProbeName.size());
@@ -359,8 +447,11 @@ std::vector<std::string> ShadowCensus(std::span<std::string const> headers,
         {
             auto candidate = JoinedLexically(directory, Folded(tail, foldCase));
             auto const leaf = candidate.rfind('/');
-            if (leaf == std::string::npos || folded.contains(candidate)
-                || !cache.Exists(candidate.substr(0, leaf), std::string_view { candidate }.substr(leaf + 1)))
+            if (leaf == std::string::npos || folded.contains(candidate))
+                continue;
+            // A candidate directly under `/` is listed from `/`, which no prefix of it spells.
+            auto const parent = leaf == 0 ? std::string { "/" } : candidate.substr(0, leaf);
+            if (!cache.Exists(parent, std::string_view { candidate }.substr(leaf + 1)))
                 continue;
             auto token = PathCanon::CanonicalToken(candidate, layout);
             census.push_back(token.has_value() ? *std::move(token) : std::move(candidate));
