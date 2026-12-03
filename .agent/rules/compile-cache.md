@@ -142,6 +142,36 @@ cold cache, so `scripts/compile-cache-e2e.sh` (POSIX) and
 `run-launcher-e2e.ps1` (Windows) assert them end-to-end in CI on both
 platforms.
 
+
+## A compiler that reopens the SOURCE by path is neither cached nor dispatched
+
+<!-- agent-tripwire: One whose compiler REOPENS THE SOURCE by path (GCC contracts, ON by default under `-std=c++26`) is neither cached nor dispatched -->
+
+- **GCC records a contract condition's text by reading the ORIGINAL source file** at the path
+  and line a `#line` marker names, not from the text it is compiling. Measured with gcc 16.2.1 on
+  `int f(int x) pre(POS(x))`: from the source, `((x) > 0)`; from its preprocessed text beside the
+  source, the wrong columns (`POS(x)) {`); from the preprocessed text where no source exists -- a
+  worker's scratch directory -- a pretty-printed `(((int)((const int)x)) > 0)`. A dispatched
+  object therefore differed from a local one, and the client STORED it: every later hit served it.
+- **Neither half may have such a compile.** A worker holds the preprocessed text alone; the key
+  hashes that same text, so a comment or a macro inside a condition changes the object and not the
+  key. A cache tier cannot refuse it itself -- a STORE carries a key and a value, never the
+  arguments -- so the refusal lives where the arguments are: `ParseCommand` makes the line
+  uncacheable (no FETCH, no STORE, so no dispatch), `RemoteCompileArgs` refuses it, and the worker
+  refuses the JOB in `CompileJobRunner::Run`, which no `--allow-compile-arg` reaches.
+- **It is a WHOLE-LINE fold, not a per-argument row** (`ExternalInputDependence` over the table
+  `ExternalInputArguments`, header-only so both ends read one table). GCC 16 turns contracts ON by
+  default under `-std=c++26`/`c++2c`/`gnu++26`/`gnu++2c` with no `-fcontracts` at all, the last
+  `-fcontracts`/`-fno-contracts` decides, and a later standard switch replaces an earlier one. So a
+  row states an EFFECT -- `StandardDefault`, `Enables`, `Disables` -- and the tuning options
+  (`-fcontract-*`, `-fcontracts-*`) count as `Enables` even where measured inert: a model more
+  permissive than the driver produces wrong agreement. `-fno-contracts` is allowlisted, as the one
+  way a `-std=c++26` line stays dispatchable.
+- **Candidates measured and NOT added:** `-g3` (GCC's `-E` keeps the macro definitions under
+  `-g3`, so a preprocessed compile records the same `.debug_macro`). Diagnostics' caret lines also
+  reopen the source, but reach stderr only and are not flag-driven. The next feature found reading
+  a file by path at code generation is a new `ExternalInputFeature` and its rows.
+
 ## The compiler identity is the driver AND the target it generates for
 
 <!-- agent-tripwire: The compiler identity is the driver AND the target it generates for. The **key** folds the target, the **fingerprint** must not -->

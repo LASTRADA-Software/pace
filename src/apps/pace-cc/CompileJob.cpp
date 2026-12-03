@@ -3,6 +3,7 @@
 #include "CmdLine.hpp"
 #include "CompileCorrelation.hpp"
 #include "CompileJob.hpp"
+#include "ExternalInputArguments.hpp"
 #include "FileBytes.hpp"
 
 #include <Pace/CompileCache/PathCanon.hpp>
@@ -182,7 +183,7 @@ namespace
     /// exceeds Clang's 256-deep expression nesting limit and fails to compile. A
     /// stated extent only diagnoses rows being ADDED, so the `static_assert` below
     /// the table closes the other direction.
-    constexpr std::array<AllowedArg, 354> AllowedArgs {
+    constexpr std::array<AllowedArg, 356> AllowedArgs {
         // -- optimization ------------------------------------------------------
         AllowedArg { .spelling = "O", .families = DriverFamily::Any },
         AllowedArg { .spelling = "O0", .families = DriverFamily::Any },
@@ -410,6 +411,18 @@ namespace
         AllowedArg { .spelling = "fconcepts", .families = DriverFamily::Any },
         AllowedArg { .spelling = "fcoroutines", .families = DriverFamily::Any },
         AllowedArg { .spelling = "fno-coroutines", .families = DriverFamily::Any },
+        // C++26 static reflection (P2996), as GCC 16 spells it. A pure language-mode switch: it
+        // runs no external code, reads no extra file and writes no extra output. Scoped `Gnu`:
+        // neither `cl` nor `clang-cl` has it. Clang 22 rejects it as well, but `Gnu` cannot tell
+        // it from GCC, and since the fingerprint binds a job to the client's compiler, a clang
+        // worker fails it exactly as the client would.
+        //
+        // Contracts (P2900) are NOT here: GCC reads a condition's text from the original source
+        // file, which a worker does not have (`ExternalInputArguments`). `-fno-contracts` is, as
+        // the one way a `-std=c++26` line -- where GCC turns contracts on by default -- stays
+        // dispatchable.
+        AllowedArg { .spelling = "freflection", .families = DriverFamily::Gnu },
+        AllowedArg { .spelling = "fno-contracts", .families = DriverFamily::Gnu },
         AllowedArg { .spelling = "fopenmp", .families = DriverFamily::Any },
         AllowedArg { .spelling = "fno-openmp", .families = DriverFamily::Any },
         AllowedArg { .spelling = "fopenmp-simd", .families = DriverFamily::Any },
@@ -1430,6 +1443,12 @@ std::expected<CompileOutcome, JobError> CompileJobRunner::Run(CompileJob const& 
     for (auto const& arg: job.args)
         if (!IsAcceptableJobArgument(arg, driver, extraAllowed) && seen.insert(arg).second)
             refused.push_back(arg);
+    // And the whole LINE, which no argument decides alone: a compiler that reopens the original
+    // source by path (GCC's contracts, on by default under `-std=c++26`) finds none here, and the
+    // object it writes is not the client's. No `--allow-compile-arg` reaches this.
+    if (auto const* const row = ExternalInputDependence(job.args, driver);
+        row != nullptr && seen.insert(row->spelling).second)
+        refused.emplace_back(row->spelling);
     if (!refused.empty())
         return std::unexpected(JobError::RejectedArgumentsNaming(refused, driver.flavor));
 

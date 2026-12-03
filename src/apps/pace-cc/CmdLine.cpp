@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ArgumentDenials.hpp"
 #include "CmdLine.hpp"
+#include "ExternalInputArguments.hpp"
 
 #include <Pace/CompileCache/PathCanon.hpp>
 #include <Pace/Core/EnumTable.hpp>
@@ -1902,6 +1903,12 @@ ParsedCommand ParseCommand(std::span<std::string const> argv, SlashArguments sla
     if (requestsGnuDepFile && out.depPath.empty() && out.uncacheable.empty())
         out.uncacheable = UnnamedDepFile;
 
+    // A line whose compiler reads a file outside the preprocessed input -- GCC's contracts
+    // reopen the source -- is one the key cannot describe and a worker cannot reproduce.
+    if (out.uncacheable.empty())
+        if (auto const* const row = ExternalInputDependence(args, driver); row != nullptr)
+            out.uncacheable = row->reason;
+
     // Every reason in the order it is reported, the first that holds winning; a line
     // none of them refuses is a cacheable compile. One list, so the reason the
     // launcher names and the decision it makes cannot drift apart.
@@ -2101,6 +2108,12 @@ std::expected<std::vector<std::string>, std::string> RemoteCompileArgs(ParsedCom
     // key folding the CLIENT's (#1688), so such a line compiles here.
     if (auto const refusal = HostCpuRefusal(argv))
         return std::unexpected(*refusal);
+
+    // A compiler that reopens the original source by path (`ExternalInputArguments`) would find
+    // none on a worker; `ParseCommand` already made such a line uncacheable, and this is the
+    // dispatch half's own answer for a caller that never asked it.
+    if (auto const* const row = ExternalInputDependence(argv, driver); row != nullptr)
+        return std::unexpected(std::format("{} keeps this compile here: {}", row->spelling, row->reason));
 
     // Asked FIRST, before a single argument is examined: whether the job can be dispatched at
     // all, and in which language (`DispatchedLanguage`).
