@@ -3,6 +3,7 @@
 #include "CacheKey.hpp"
 #include "CmdLine.hpp"
 #include "CompileJob.hpp"
+#include "ExternalInputArguments.hpp"
 #include "IProcessRunner.hpp"
 
 #include <Pace/Platform/EnvironmentTestUtils.hpp>
@@ -412,6 +413,79 @@ TEST_CASE("A compile reading a file the key cannot see is not cached", "[launche
         INFO(flag);
         std::vector<std::string> const argv { "g++", std::string { flag }, "-O2", "-c", "a.cpp", "-o", "a.o" };
         CHECK(Parse(argv).ParsedOk());
+    }
+}
+
+TEST_CASE("A compile reading the original source by path is neither cached nor dispatched", "[launcher]")
+{
+    // GCC records a contract condition's text by reopening the source file at the `#line`
+    // marker's path: a worker has no such file, and the key -- the preprocessed text -- cannot
+    // see the text it reads. GCC 16 turns contracts on by default under `-std=c++26`.
+    for (std::vector<std::string> const& flags: {
+             std::vector<std::string> { "-std=c++23", "-fcontracts" },
+             std::vector<std::string> { "-std=c++26", "-fcontracts", "-fcontract-evaluation-semantic=enforce" },
+             std::vector<std::string> { "-fcontract-evaluation-semantic=observe" },
+             std::vector<std::string> { "-fcontracts-client-check=all" },
+             std::vector<std::string> { "-std=c++26" },
+             std::vector<std::string> { "-std=c++2c", "-freflection" },
+             std::vector<std::string> { "-std=gnu++26" },
+             std::vector<std::string> { "--std=gnu++2c" },
+             std::vector<std::string> { "-std=c++23", "-std=c++26" },
+             std::vector<std::string> { "-std=c++26", "-fno-contracts", "-fcontracts" },
+         })
+    {
+        CAPTURE(flags);
+        std::vector<std::string> argv { "g++", "-O2" };
+        argv.insert(argv.end(), flags.begin(), flags.end());
+        argv.insert(argv.end(), { "-c", "a.cpp", "-o", "a.o" });
+        auto const cmd = Parse(argv);
+        CHECK_FALSE(cmd.ParsedOk());
+        CHECK(cmd.notCacheable == NotCacheable::UncacheableFlag);
+        CHECK(cmd.uncacheable.contains("original source file"));
+        auto const remote = RemoteCompileArgs(cmd, argv, {});
+        REQUIRE_FALSE(remote.has_value());
+        CHECK(remote.error().contains("original source file"));
+    }
+
+    // Controls: reflection alone, contracts turned off, a standard replaced by an earlier one, and clang,
+    // which turns nothing on under `-std=c++26`, all stay cacheable and dispatchable.
+    for (std::vector<std::string> const& line: {
+             std::vector<std::string> { "g++", "-std=c++23", "-freflection" },
+             std::vector<std::string> { "g++", "-std=c++26", "-freflection", "-fno-contracts" },
+             std::vector<std::string> { "g++", "-fcontracts", "-fno-contracts" },
+             std::vector<std::string> { "g++", "-std=c++26", "-std=c++23" },
+             std::vector<std::string> { "clang++", "-std=c++26" },
+         })
+    {
+        CAPTURE(line);
+        std::vector<std::string> argv = line;
+        argv.insert(argv.end(), { "-c", "a.cpp", "-o", "a.o" });
+        auto const cmd = Parse(argv);
+        CHECK(cmd.ParsedOk());
+        auto const remote = RemoteCompileArgs(cmd, argv, {});
+        INFO("refused: " << remote.error_or(""));
+        CHECK(remote.has_value());
+    }
+}
+
+TEST_CASE("ExternalInputDependence names the switch that decided", "[launcher]")
+{
+    auto const decided = [](std::vector<std::string> const& args, Flavor flavor) -> std::string_view {
+        auto const* const row = ExternalInputDependence(args, DriverOf(flavor));
+        return row == nullptr ? std::string_view {} : row->spelling;
+    };
+    CHECK(decided({ "-std=c++26" }, Flavor::Gcc) == "-std=c++26");
+    CHECK(decided({ "-std=c++26", "-fcontracts" }, Flavor::Gcc) == "-fcontracts");
+    CHECK(decided({ "-fcontracts", "-fcontract-checks-outlined" }, Flavor::Gcc) == "-fcontract-");
+    CHECK(decided({ "-std=c++26", "-fno-contracts" }, Flavor::Gcc).empty());
+    CHECK(decided({ "-std=c++26", "-std=c++20" }, Flavor::Gcc).empty());
+    // The standard row is GCC's alone; the switches are the GNU family's.
+    CHECK(decided({ "-std=c++26" }, Flavor::Clang).empty());
+    CHECK(decided({ "-fcontracts" }, Flavor::Clang) == "-fcontracts");
+    for (auto const flavor: { Flavor::Cl, Flavor::ClangCl, Flavor::Unknown })
+    {
+        CAPTURE(flavor);
+        CHECK(decided({ "-std=c++26", "-fcontracts" }, flavor).empty());
     }
 }
 
