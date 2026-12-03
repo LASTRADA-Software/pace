@@ -851,6 +851,69 @@ TEST_CASE("IsAcceptableJobArgument admits the code-generation flags a compile ca
     CHECK(IsAcceptableJobArgument("", DriverOf(Flavor::Gcc)));
 }
 
+TEST_CASE("A GNU worker admits GCC's C++26 reflection switch and not its contracts switches", "[compile-job]")
+{
+    // GCC 16 spells C++26 static reflection (P2996) as `-freflection`, a pure language-mode
+    // switch. Contracts (P2900) are refused: GCC reads a condition's text from the original
+    // source file, which a worker does not have (`ExternalInputArguments`).
+    for (auto const flavor: { Flavor::Gcc, Flavor::Clang })
+    {
+        CAPTURE(flavor);
+        CHECK(IsAcceptableJobArgument("-freflection", DriverOf(flavor)));
+        CHECK(IsAcceptableJobArgument("-fno-contracts", DriverOf(flavor)));
+        CHECK_FALSE(IsAcceptableJobArgument("-fcontracts", DriverOf(flavor)));
+        CHECK_FALSE(IsAcceptableJobArgument("-fcontract-evaluation-semantic=enforce", DriverOf(flavor)));
+        CHECK_FALSE(IsAcceptableJobArgument("-fcontracts-client-check=all", DriverOf(flavor)));
+    }
+    // The bare switch names exactly one option; the space around it stays enumerated.
+    CHECK_FALSE(IsAcceptableJobArgument("-freflection=on", DriverOf(Flavor::Gcc)));
+    // GNU-only: neither `cl` nor `clang-cl` has these switches.
+    for (auto const flavor: { Flavor::Cl, Flavor::ClangCl })
+    {
+        CAPTURE(flavor);
+        CHECK_FALSE(IsAcceptableJobArgument("-freflection", DriverOf(flavor)));
+        CHECK_FALSE(IsAcceptableJobArgument("-fno-contracts", DriverOf(flavor)));
+    }
+}
+
+TEST_CASE("A worker refuses a job whose compiler would reopen the original source", "[compile-job]")
+{
+    // The worker's own answer, over the whole line: GCC's contracts read a condition's text from
+    // the source file the `#line` markers name, so the object a worker writes is not the client's.
+    ScriptedRunner runner;
+    ScratchDirectory scratch { "pace-jobtest" };
+    CompileJobRunner jobs { runner, scratch.Path(), { { "gcc-13", "/opt/real/g++" } }, ToolchainSurvey::Completed() };
+
+    struct Line
+    {
+        std::vector<std::string> args;
+        std::string_view named;
+    };
+    for (auto const& [args, named]: std::array {
+             Line { .args = { "-std=c++26", "-fcontracts" }, .named = "-fcontracts" },
+             Line { .args = { "-std=c++26" }, .named = "-std=c++26" },
+             Line { .args = { "-std=gnu++2c", "-freflection" }, .named = "-std=gnu++2c" },
+             Line { .args = { "-std=c++26", "-fno-contracts", "-fcontracts" }, .named = "-fcontracts" },
+         })
+    {
+        CAPTURE(args);
+        auto const refused = jobs.Run(Job(args));
+        REQUIRE_FALSE(refused.has_value());
+        CHECK(refused.error().detail.contains(named));
+    }
+    CHECK(runner.Argv().empty());
+
+    // No operator entry reaches the line rule: admitting the switch admits nothing.
+    jobs.ReplaceExtraAllowedArgs({ "-fcontracts" });
+    CHECK_FALSE(jobs.Run(Job({ "-std=c++26", "-fcontracts" })).has_value());
+    CHECK(runner.Argv().empty());
+
+    // Controls: reflection alone, contracts turned off, and an earlier standard all compile.
+    REQUIRE(jobs.Run(Job({ "-std=c++26", "-freflection", "-fno-contracts" })).has_value());
+    CHECK(std::ranges::contains(runner.Argv(), "-freflection"));
+    REQUIRE(jobs.Run(Job({ "-std=c++26", "-std=c++23" })).has_value());
+}
+
 TEST_CASE("A worker applies the client's macro prefix map, and refuses one that is no rule", "[compile-job]")
 {
     // The rule's two halves ARE paths, so the separator test every other `-f` value must pass
