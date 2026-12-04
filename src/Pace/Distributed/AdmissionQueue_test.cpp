@@ -921,10 +921,12 @@ TEST_CASE("AdmissionQueue.calm-lowered-budget-oversize-request-idle-machine-admi
     }
 }
 
-TEST_CASE("AdmissionQueue.shedding-machine-admits-nothing-beside-a-running-compile", "[distributed][admission]")
+TEST_CASE("AdmissionQueue.shedding-machine-at-its-one-slot-floor-admits-nothing-beside-a-running-compile",
+          "[distributed][admission]")
 {
-    // A compile running there is known three ways -- charged by this queue, or only REPORTED, as slots or as bytes
-    // (after a failover, or one the report is ahead of) -- and each keeps the machine from being idle.
+    // A severe stall scales a node's slots down to one (`AdmittedSlots`). A compile running there is known three ways
+    // -- charged by this queue, or only REPORTED, as slots or as bytes (after a failover, or one the report is ahead
+    // of) -- and each fills that one slot or the room beside it.
     SECTION("charged by the queue")
     {
         Fixture f;
@@ -932,7 +934,7 @@ TEST_CASE("AdmissionQueue.shedding-machine-admits-nothing-beside-a-running-compi
         auto const running = f.Local(1 * GiB);
         REQUIRE(Tickets(f.queue.Pump()) == std::vector<Ticket> { running });
 
-        f.queue.ReportMachine("m", Pressed(8 * GiB, 4, PressureLevel::Shed));
+        f.queue.ReportMachine("m", Pressed(8 * GiB, 1, PressureLevel::Shed));
         auto const small = f.Local(1 * GiB);
         CHECK(f.queue.Pump().empty());
         CHECK(f.queue.Depth() == 1);
@@ -944,7 +946,7 @@ TEST_CASE("AdmissionQueue.shedding-machine-admits-nothing-beside-a-running-compi
     SECTION("reported held slots alone")
     {
         Fixture f;
-        auto shedding = Report(8 * GiB, 4, 1, 0);
+        auto shedding = Report(8 * GiB, 1, 1, 0);
         shedding.pressure = PressureLevel::Shed;
         f.queue.ReportMachine("m", shedding);
         f.Local(1 * GiB);
@@ -954,7 +956,7 @@ TEST_CASE("AdmissionQueue.shedding-machine-admits-nothing-beside-a-running-compi
     SECTION("reported held bytes alone")
     {
         Fixture f;
-        auto shedding = Report(8 * GiB, 4, 0, 1 * GiB);
+        auto shedding = Report(2 * GiB, 1, 0, 3 * GiB / 2);
         shedding.pressure = PressureLevel::Shed;
         f.queue.ReportMachine("m", shedding);
         f.Local(1 * GiB);
@@ -969,17 +971,18 @@ TEST_CASE("AdmissionQueue.pressed-idle-machine-still-runs-its-own-compiles-one-a
     // reported `shed` because the HOST's PSI was high -- another cgroup thrashing at its own `memory.max` -- and the
     // queue held its launcher's compile for as long as that lasted, which nothing this fleet does can end. A machine
     // running none of the fleet's compiles gains nothing from waiting, so its OWN compile that fits the budget it
-    // reports runs, one at a time; anything beside it waits for calm, and no other machine's work is placed there.
+    // reports runs; under a severe stall, which scales its slots to one, anything beside it waits.
     for (auto const level: { PressureLevel::Yield, PressureLevel::Shed })
     {
         CAPTURE(static_cast<int>(level));
         Fixture f;
-        // What a node reports under pressure: its allowance, floored at one default estimate, held below its budget.
-        auto pressed = Pressed(2 * GiB, 4, level);
+        // What a node reports under a severe stall: its allowance, floored at one default estimate, held below its
+        // budget, and its slots scaled to the one-compile floor.
+        auto pressed = Pressed(2 * GiB, 1, level);
         pressed.standing = BudgetStanding::HeldByAllowance;
         f.queue.ReportMachine("m", pressed);
 
-        // Both fit beside each other in the room, so only the machine not being idle holds the second back.
+        // Both fit beside each other in the bytes, so only the one slot holds the second back.
         auto const first = f.Add(AdmitKind::LocalOnly, "m", 1 * GiB);
         auto const second = f.Add(AdmitKind::LocalOnly, "m", 1 * GiB);
         auto const granted = f.queue.Pump();
@@ -995,19 +998,52 @@ TEST_CASE("AdmissionQueue.pressed-idle-machine-still-runs-its-own-compiles-one-a
     }
 }
 
+TEST_CASE("AdmissionQueue.a-pressed-machine-runs-its-own-compiles-in-the-slots-it-still-admits", "[distributed][admission]")
+{
+    // Under a modest 5% `full` stall a node held its own build to ONE compile while 32 waited and the CPU idled. The
+    // node now reports the share of its slots its stall still admits, and the queue fills them -- within the
+    // allowance -- while still placing no other machine's work there.
+    for (auto const level: { PressureLevel::Yield, PressureLevel::Shed })
+    {
+        CAPTURE(static_cast<int>(level));
+        Fixture f;
+        auto pressed = Pressed(4 * GiB, 2, level); // half of four slots, as the node scales them at 5% `full`
+        pressed.standing = BudgetStanding::HeldByAllowance;
+        f.queue.ReportMachine("m", pressed);
+
+        auto const first = f.Add(AdmitKind::LocalOnly, "m", 1 * GiB);
+        auto const second = f.Add(AdmitKind::LocalOnly, "m", 1 * GiB);
+        auto const third = f.Add(AdmitKind::LocalOnly, "m", 1 * GiB);
+        CHECK(Tickets(f.queue.Pump()) == std::vector<Ticket> { first, second });
+        CHECK(f.queue.Depth() == 1);
+
+        f.queue.Settle(first, Done);
+        CHECK(Tickets(f.queue.Pump()) == std::vector<Ticket> { third });
+    }
+    SECTION("the allowance still bounds them")
+    {
+        Fixture f;
+        f.queue.ReportMachine("m", Pressed(2 * GiB, 4, PressureLevel::Shed));
+        auto const first = f.Local(3 * GiB / 2);
+        f.Local(3 * GiB / 2);
+        CHECK(Tickets(f.queue.Pump()) == std::vector<Ticket> { first });
+        CHECK(f.queue.Depth() == 1);
+    }
+}
+
 TEST_CASE("AdmissionQueue.a-settle-gives-back-what-a-later-report-counted", "[distributed][admission]")
 {
     // A report that arrives while a granted compile runs counts it as held; once it settles, the ledger's max(charged,
-    // held) would still read it as running until the next report, 20 s on. Under pressure that held the floor to one
-    // compile per report period. The settle gives back what that report counted for it.
+    // held) would still read it as running until the next report, 20 s on. Under a severe stall that held the floor to
+    // one compile per report period. The settle gives back what that report counted for it.
     Fixture f;
-    auto shedding = Pressed(2 * GiB, 4, PressureLevel::Shed);
+    auto shedding = Pressed(2 * GiB, 1, PressureLevel::Shed);
     f.queue.ReportMachine("m", shedding);
     auto const first = f.Add(AdmitKind::LocalOnly, "m", 1 * GiB);
     REQUIRE(Tickets(f.queue.Pump()) == std::vector<Ticket> { first });
 
     // The machine reports while the first runs: one held, as its node counts it.
-    auto running = Report(2 * GiB, 4, 1, 1 * GiB);
+    auto running = Report(2 * GiB, 1, 1, 1 * GiB);
     running.pressure = PressureLevel::Shed;
     f.queue.ReportMachine("m", running);
     auto const second = f.Add(AdmitKind::LocalOnly, "m", 1 * GiB);
@@ -1117,23 +1153,18 @@ TEST_CASE("AdmissionQueue.shedding-machine-takes-no-dispatched-work-and-it-runs-
     CHECK(granted[0].kind == Pace::CompileCacheWire::GrantKind::Local); // on its caller, never on the shedding worker
 }
 
-TEST_CASE("AdmissionQueue.yield-holds-local-compiles-too", "[distributed][admission]")
+TEST_CASE("AdmissionQueue.yield-runs-local-compiles-only-within-their-share", "[distributed][admission]")
 {
-    // The owner's decision: a local build can freeze the desktop as surely as a remote one, so a
-    // request from the yielding machine itself, for itself, waits -- even one its reported room
-    // holds, since a yielding machine's room is what its compiles gave back as they finished.
-    SECTION("yielding: a request that fits the room and a free slot waits, and runs once calm")
+    // A local build can freeze the desktop as surely as a remote one, but a yielding machine's
+    // reported slots are already scaled down to the share the pressure admits (`MachineBudgetOf`):
+    // its own request that fits that share and the room runs, and one past the room waits.
+    SECTION("yielding: a request that fits the admitted slots and the room runs at once")
     {
         Fixture f;
         auto yielding = Report(8 * GiB, 4, 2, 4 * GiB); // 4 GiB and two slots free
         yielding.pressure = PressureLevel::Yield;
         f.queue.ReportMachine("m", yielding);
         auto const local = f.Add(AdmitKind::LocalOnly, "m", 1 * GiB);
-        CHECK(f.queue.Pump().empty());
-        CHECK(f.queue.Depth() == 1);
-
-        // Calm again: the waiting ticket runs, on receipt of the report.
-        f.queue.ReportMachine("m", Report(8 * GiB, 4, 2, 4 * GiB));
         CHECK(Tickets(f.queue.Pump()) == std::vector<Ticket> { local });
     }
     SECTION("calm: the same request runs at once (control)")

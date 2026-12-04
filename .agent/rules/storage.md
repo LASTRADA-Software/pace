@@ -553,6 +553,23 @@ the mirror node, which a cold entry has none of, so whether it was ever read is 
 something the process knows — and an unknown recorded as a "no" is a claim the data does
 not support. It undercounts, which is the honest direction.
 
+
+## A node PINS glibc's mmap threshold, or evicted values stay resident
+
+<!-- agent-tripwire: A node PINS glibc's mmap threshold at startup (`PinLargeAllocationThreshold`) -->
+
+- **The memory tier's budget bounds what it HOLDS, not what the process keeps.** glibc serves a block at or
+  above `M_MMAP_THRESHOLD` from its own mapping, but by default RAISES the threshold to every such block freed
+  (up to 32 MiB). After the first evicted cache value, every later value of a few hundred KiB to a few MiB comes
+  from an arena, and an arena gives memory back only from its top: an evicted value between two live ones is a
+  hole that stays resident. Measured: 16 threads churning a 1 GiB LRU of such values held 2.2 GiB resident by
+  default and 1.04 GiB with the threshold pinned; a node with the default 8 GiB tier read 12.3 GiB after a day
+  (8.6 GiB of it the tier), and a node whose memory tier held nothing still kept 2 GiB.
+- **So `pace-node`'s `main` pins it** at `LargeAllocationThresholdBytes` (256 KiB) before any thread starts,
+  through `Platform/AllocatorPolicy`. Setting the threshold explicitly is what turns off the dynamic adjustment
+  of both it and the trim threshold. A failure is said at Info and is never fatal. Under a sanitizer, which
+  replaces the allocator, the setting is refused and the test skips.
+
 ## Open work
 
 <!-- agent-tripwire: none: deferred work, tracked as GitHub issues; AGENT.md tripwires rules, not residuals -->

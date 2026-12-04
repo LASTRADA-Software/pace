@@ -83,9 +83,10 @@ struct MachineReport
     std::uint32_t slots {};
     std::uint32_t heldSlots {}; ///< Every compile running on the machine (local leases + worker jobs).
     std::uint64_t heldBytes {}; ///< Their charged bytes. The ledger uses max(charged, held), never the sum.
-    /// How hard its memory is pressed. Anything but `Calm` admits nothing new on it while a compile runs or is
-    /// reserved there -- local compiles included, the run-alone exception included -- and reaches requests already
-    /// waiting, at the next `Pump()`. Idle, it runs its OWN compiles that fit the budget, one at a time.
+    /// How hard its memory is pressed. Anything but `Calm` admits no other machine's work there, nor the run-alone
+    /// exception, and reaches requests already waiting at the next `Pump()`. Its OWN compiles are admitted into the
+    /// room it reports -- `slots` already scaled down by the node to the share its stall still admits -- and, idle,
+    /// its next one that fits the budget whatever the slots say.
     PressureLevel pressure { PressureLevel::Calm };
     /// Whether the budget is the configured one or the pressure allowance holds it below that. Held, nothing
     /// larger than the budget runs here, even alone on an idle machine at `Calm`.
@@ -372,6 +373,18 @@ class AdmissionQueue
     /// @param chargedBytes What the request is charged.
     /// @return True when the machine is pressed and the request could not run there even were it idle.
     [[nodiscard]] bool BarredWhilePressed(MachineId const& machine, bool placed, std::uint64_t chargedBytes) const;
+
+    /// Whether a pressed, reported @p machine takes a request now: it offers a slot, the request is no
+    /// `BarredWhilePressed` one, and the machine is idle or the request fits the room it reports.
+    /// @param machine A pressed target that has reported.
+    /// @param placed Whether the target is a worker placement (another machine's work) rather than the caller.
+    /// @param chargedBytes What the request is charged.
+    /// @param idleOrFits Whether the machine is idle, or the request fits its room.
+    /// @return True when the request is admitted there.
+    [[nodiscard]] bool AdmitsWhilePressed(MachineId const& machine,
+                                          bool placed,
+                                          std::uint64_t chargedBytes,
+                                          bool idleOrFits) const;
 
     /// Frees a granted ticket's charge.
     /// @return What it held, or nothing when the ticket holds no charge.

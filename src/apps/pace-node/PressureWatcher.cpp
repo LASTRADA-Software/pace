@@ -100,7 +100,8 @@ PressureSettings LivePressureSettings::Current() const
     auto const cfg = _inForce.Current();
     return PressureSettings { .thresholds = MemoryPressureThresholdsOf(cfg),
                               .configuredBytes = CompileCeilingOf(cfg, _capacity.Current()),
-                              .floorBytes = CompileEstimateDefaultOf(cfg) };
+                              .floorBytes = CompileEstimateDefaultOf(cfg),
+                              .machineSlots = MachineSlotsOf(cfg, _capacity.Current()) };
 }
 
 PressureWatcher::PressureWatcher(PressureWatcherParts parts):
@@ -118,7 +119,7 @@ PressureWatcher::PressureWatcher(PressureWatcherParts parts):
     _poll { parts.poll },
     _platformHasPsi { parts.platformHasPsi },
     _applied { _settings.Current() },
-    _governor { _applied.thresholds, _applied.configuredBytes, _applied.floorBytes, _clock },
+    _governor { _applied.thresholds, _applied.configuredBytes, _applied.floorBytes, _applied.machineSlots, _clock },
     _counted { _clock.now() }
 {
 }
@@ -192,8 +193,9 @@ void PressureWatcher::StepOnce()
     {
         if (settings.thresholds != _applied.thresholds)
             _governor.Retune(settings.thresholds);
-        if (settings.configuredBytes != _applied.configuredBytes || settings.floorBytes != _applied.floorBytes)
-            _governor.Reconfigure(settings.configuredBytes, settings.floorBytes);
+        if (settings.configuredBytes != _applied.configuredBytes || settings.floorBytes != _applied.floorBytes
+            || settings.machineSlots != _applied.machineSlots)
+            _governor.Reconfigure(settings.configuredBytes, settings.floorBytes, settings.machineSlots);
         if (settings.configuredBytes != _applied.configuredBytes)
         {
             // A raise an allowance that pressure lowered does not follow at once: say so, since the ceiling and the
@@ -247,7 +249,8 @@ void PressureWatcher::StepOnce()
     if (decision.killYoungest && _killer != nullptr)
         static_cast<void>(_killer->KillYoungest());
     // Published BEFORE the presence loop is woken, so the round it runs reads the new level.
-    _published.Publish(MachinePressure { .level = decision.level, .allowanceBytes = lowered });
+    _published.Publish(MachinePressure {
+        .level = decision.level, .allowanceBytes = lowered, .admissionPercent = decision.admissionPercent });
     if (decision.levelChanged)
         OnLevelChanged(decision, *sample);
     _level = decision.level;
@@ -349,23 +352,28 @@ void PressureWatcher::OnLevelChanged(GovernorDecision const& decision, Platform:
             case PressureLevel::Calm:
                 return "compiles are admitted again, and their allowance grows back toward the configured ceiling";
             case PressureLevel::Yield:
-                return "no new compile is admitted on this machine beside a running one, its own local ones included";
+                return "no other machine's compile is admitted here, and this machine's own are scaled down with the "
+                       "stall";
             case PressureLevel::Shed:
-                return _killer != nullptr ? "nothing is admitted beside a running compile, and the youngest compile is "
-                                            "killed once per dwell, but never a sole one within the allowance"
-                                          : "nothing is admitted beside a running compile; no compile can be killed "
-                                            "without a cgroup of the node's own";
+                return _killer != nullptr ? "no other machine's compile is admitted here, this machine's own are scaled "
+                                            "down with the stall, and the youngest past that share is killed once per "
+                                            "dwell"
+                                          : "no other machine's compile is admitted here, and this machine's own are "
+                                            "scaled down with the stall; no compile can be killed without a cgroup of "
+                                            "the node's own";
             case PressureLevel::Last:
                 break;
         }
         return {};
     }();
     _logger.Logf(decision.level == PressureLevel::Shed ? LogLevel::Warn : LogLevel::Info,
-                 "memory pressure: {} (system some {:.1f}%, full {:.1f}%); compiles may hold {} bytes; {}",
+                 "memory pressure: {} (system some {:.1f}%, full {:.1f}%); compiles may hold {} bytes on {}% of "
+                 "the slots; {}",
                  NameOf(decision.level),
                  sample.system.some.avg10,
                  full,
                  decision.allowanceBytes,
+                 decision.admissionPercent,
                  consequence);
     AnswerCondition(decision);
 }

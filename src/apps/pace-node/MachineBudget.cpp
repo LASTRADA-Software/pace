@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "MachineBudget.hpp"
 #include "NodeAnnounce.hpp"
+#include "PressureGovernor.hpp"
 
 #include <algorithm>
 #include <format>
@@ -111,6 +112,13 @@ std::uint64_t CompileCeilingOf(NodeConfig const& cfg, Distributed::NodeCapacity 
     return cfg.compileMemoryLimitBytes.value_or(BudgetOf(cfg, capacity));
 }
 
+std::uint32_t MachineSlotsOf(NodeConfig const& cfg, Distributed::NodeCapacity const& capacity) noexcept
+{
+    // Zero cores is "did not say", and one is the answer `OfferableSlots` gives for it: a machine
+    // that reports no slot is one the queue could never run a compile on.
+    return std::max<std::uint32_t>(cfg.machineSlots.value_or(capacity.logicalCores), 1);
+}
+
 Distributed::MachineReport MachineBudgetOf(NodeConfig const& cfg,
                                            Distributed::NodeCapacity const& capacity,
                                            HeldCharges const& held,
@@ -121,9 +129,8 @@ Distributed::MachineReport MachineBudgetOf(NodeConfig const& cfg,
     auto const reported = std::min(budget, pressure.allowanceBytes.value_or(budget));
     return Distributed::MachineReport {
         .memoryBudgetBytes = reported,
-        // Zero cores is "did not say", and one is the answer `OfferableSlots` gives for it: a machine
-        // that reports no slot is one the queue could never run a compile on.
-        .slots = cfg.machineSlots.value_or(std::max<std::uint32_t>(capacity.logicalCores, 1)),
+        // Scaled to what the pressure still admits; a calm machine's percentage is all of them.
+        .slots = AdmittedSlots(MachineSlotsOf(cfg, capacity), pressure.admissionPercent),
         .heldSlots = held.slots,
         .heldBytes = held.bytes,
         .pressure = pressure.level,
