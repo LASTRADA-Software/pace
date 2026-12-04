@@ -423,9 +423,10 @@ inline constexpr EnumTable<NodeCondition, NodeConditionRow> NodeConditionTable {
       .severity = CompileCacheWire::ConditionSeverity::Notice,
       .scope = ConditionScope::Process,
       .remedy =
-          "Nothing, usually: this machine stalls on memory, so it takes no compile beside a running one, the fleet's or "
-          "its own, and when the machine freezes kills its youngest (never a sole one within the allowance), which "
-          "its client compiles locally. It ends once the stall eases. Raised while nothing else runs, the compiles "
+          "Nothing, usually: this machine stalls on memory, so it takes no other machine's compile and scales its own "
+          "down with the stall (one at a time only when it is severe), and when the machine freezes kills its youngest "
+          "past that share, which its client compiles locally. It ends once the stall eases. Raised while nothing else "
+          "runs, the compiles "
           "outgrow the machine: lower --compile-memory-limit. --memory-pressure-yield and --memory-pressure-shed "
           "move where it acts (0 turns each off)." },
 } };

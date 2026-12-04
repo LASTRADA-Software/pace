@@ -3540,8 +3540,21 @@ oscillate:
 | Level | Entered when | What the node does |
 | --- | --- | --- |
 | `calm` | — | nothing; compiles are admitted up to their allowance |
-| `yielding` | PSI `some` `avg10` above `--memory-pressure-yield`, and the stall is **not the compiles' own** | admits no new compile on this machine while any compile runs there — fleet ones **and its own local ones** — and holds the running ones at what they hold now (the allowance below): one that grows past it is killed by the ceiling and its client asks the queue for it once more |
-| `shedding` | PSI `full` `avg10` at or above `--memory-pressure-shed` (the desktop freezing, whoever causes it), or a foreign stall that has held `yielding` for twenty seconds | admits nothing while any compile runs there, and kills the **youngest** running compile, one per ten seconds, until the level drops — but never the **sole** compile while it holds no more than the allowance |
+| `yielding` | PSI `some` `avg10` above `--memory-pressure-yield`, and the stall is **not the compiles' own** | admits no other machine's compile, and scales this machine's own down with the stall (the tiers below), and holds the running ones at what they hold now (the allowance below): one that grows past it is killed by the ceiling and its client asks the queue for it once more |
+| `shedding` | PSI `full` `avg10` at or above `--memory-pressure-shed` (the desktop freezing, whoever causes it), or a foreign stall that has held `yielding` for twenty seconds | the same scaled admission, and kills the **youngest** running compile, one per ten seconds, until the level drops — but never while no more compiles run than the stall still admits and they hold no more than the allowance |
+
+**Admissions scale with the stall, never all-or-nothing.** A pressed machine reports only a share of
+its slots to the fleet's queue, from the most severe tier its PSI `avg10` reaches (`some` OR `full`):
+
+| Tier | `some` at or above | `full` at or above | Slots still admitted |
+| --- | --- | --- | --- |
+| severe | 60% | 20% | one at a time |
+| heavy | 40% | 10% | 25% |
+| moderate | 20% | 5% | 50% |
+| light | any pressed level | | 75% |
+
+The byte allowance still bounds what they hold together, and an idle machine always runs its own next
+compile that fits it.
 
 - **A stall that is the compiles' own is not a yield.** When the `compiles/` cgroup carries at least
   80% of the machine's `some` stall **and has stood at its own ceiling within the last twenty seconds**
@@ -3976,7 +3989,7 @@ Every row says two things before anything else:
 | `formation-move-refused` | live | alert | a move of this node's formation -- to the mode the detail names -- was not taken, because the startup rules refuse the shape it would give this node: a restart into it would be refused, so the node keeps the mode it is in. Every move is judged this way before its record is written, whether or not it rebuilds the node; the detail names the rule | fix the rule the detail names and restart this node; until then it keeps the mode it is in rather than serve a shape its next restart would refuse |
 | `compile-memory-unmeasured` | latched | notice | the worker cannot measure the peak memory of a compile, so it reports none and the fleet's admission estimates stay at their default instead of learning; the detail names what this machine lacked (no delegated cgroup — a hand-started node or an older unit —, no `memory.peak`, a seccomp filter refusing `clone3`, or a glibc older than 2.39). Not evaluated on a node that runs no worker, nor on a platform other than Linux, macOS and Windows, where nothing could measure and no remedy applies | give the node a cgroup of its own: [memory: measurement, ceiling and pressure](#memory-measurement-ceiling-and-pressure-linux) |
 | `compile-memory-uncapped` | live | warning | the worker cannot hold the compiles it runs under one memory ceiling (`--compile-memory-limit`, by default the machine budget), so one that grows can take memory from everything else on the machine; the detail names what this machine lacked, as `compile-memory-unmeasured`'s does, or the ceiling the kernel refused. Raised again by a reload whose ceiling cannot be written, and cleared by the next write that lands. Not evaluated on a node that runs no worker, nor on a platform other than Linux, which has no cgroups | give the node a cgroup of its own: [memory: measurement, ceiling and pressure](#memory-measurement-ceiling-and-pressure-linux) |
-| `memory-pressure-shedding` | live | notice | the machine stalls waiting for memory and the stall is not the compiles' own, so the node's pressure governor yields — admits nothing on this machine beside a running compile, local ones included, and idle only its own, one at a time — or, while the whole machine freezes, sheds — also kills its youngest compile once per ten seconds, sparing a sole one within the allowance; the detail names the level and what compiles may hold. Clears by itself once the stall eases. Not evaluated where PSI cannot be read | usually nothing: something else needed the memory, and compiles return gradually once it is free. Raised with nothing else running means the compiles alone outgrow the machine: lower `--compile-memory-limit`. `--memory-pressure-yield` and `--memory-pressure-shed` move where it acts: [layer C](#layer-c-the-pressure-governor) |
+| `memory-pressure-shedding` | live | notice | the machine stalls waiting for memory and the stall is not the compiles' own, so the node's pressure governor yields — admits no other machine's compile, and scales this machine's own down with the stall — or, while the whole machine freezes, sheds — also kills its youngest compile past that share once per ten seconds; the detail names the level and what compiles may hold. Clears by itself once the stall eases. Not evaluated where PSI cannot be read | usually nothing: something else needed the memory, and compiles return gradually once it is free. Raised with nothing else running means the compiles alone outgrow the machine: lower `--compile-memory-limit`. `--memory-pressure-yield` and `--memory-pressure-shed` move where it acts: [layer C](#layer-c-the-pressure-governor) |
 
 The remedy each row carries is longer than this column, and it is the node's text: an older
 client or leader prints a newer node's row exactly as that node wrote it, rather than looking
@@ -4101,7 +4114,7 @@ exposition cannot drift apart again without a red build.
 | `pace_worker_compiles_killed_shed_total` | Compiles this node's pressure governor killed to give memory back to the machine. Each was refused and compiled locally by its client. |
 | `pace_worker_compiles_killed_signal_total` | Compiles ended by SIGKILL that neither the compile memory ceiling nor the pressure governor accounts for: a global OOM kill, systemd-oomd, or a person. Each was refused and compiled locally by its client. |
 | `pace_node_memory_pressure_yield_seconds_total` | Seconds this node held the yield level: the machine stalled on memory for something other than its compiles, so nothing was admitted on it beside a running compile, local ones included -- idle, only its own, one at a time. Its rate over a window is the share of the window spent yielding; calm is the rest. |
-| `pace_node_memory_pressure_shed_seconds_total` | Seconds this node held the shed level: the machine froze on memory, so it admitted nothing beside a running compile and killed its youngest once per dwell, sparing a sole one within the allowance. |
+| `pace_node_memory_pressure_shed_seconds_total` | Seconds this node held the shed level: the machine froze on memory, so it scaled its own compiles down with the stall and killed its youngest past that share once per dwell. |
 | `pace_node_memory_pressure_yield_entries_total` | Times this node entered the yield level, from calm or stepping down from shed. Many entries with few seconds behind them is a machine stalling in short bursts. |
 | `pace_node_memory_pressure_shed_entries_total` | Times this node entered the shed level, from calm on a freeze or escalating a sustained yield. |
 | `pace_worker_jobs_refused_not_a_member_total` | Connections refused because the caller is neither on this machine nor a cluster member. A rise means something is trying to spend a machine it has no claim on. |
