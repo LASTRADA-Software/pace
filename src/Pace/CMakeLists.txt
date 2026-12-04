@@ -98,6 +98,7 @@ target_sources(Pace
         Metrics/StatsReading.cpp
         Metrics/StatsReadingCodec.cpp
         Platform/CgroupV2.cpp
+        Platform/AllocatorPolicy.cpp
         Platform/CpuAffinity.cpp
         Platform/DaemonControls.cpp
         Platform/Environment.cpp

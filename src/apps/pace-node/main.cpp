@@ -97,6 +97,7 @@
 #include <Pace/Distributed/SchedulerProtocol.hpp>
 #include <Pace/Metrics/IMetricsSink.hpp>
 #include <Pace/Metrics/PrometheusFormatter.hpp>
+#include <Pace/Platform/AllocatorPolicy.hpp>
 #include <Pace/Platform/CpuAffinity.hpp>
 #include <Pace/Platform/DaemonControls.hpp>
 #include <Pace/Platform/Environment.hpp>
@@ -3165,6 +3166,11 @@ int main(int argc, char** argv)
     // break them by TIMEOUT rather than by a failed build, which is the failure
     // mode #654 records about that exact string.
     logger.Logf(LogLevel::Info, "pace-node {} starting", VersionString);
+
+    // Before any thread starts: a node churns cached values of a few MiB across its reactors, and glibc's default
+    // keeps every evicted one resident in an arena (`LargeAllocationThresholdBytes`). Never fatal.
+    if (auto const pinned = PinLargeAllocationThreshold(); !pinned.has_value())
+        logger.Logf(LogLevel::Info, "allocator: {}", DescribeAllocatorPolicyFault(pinned.error()));
 
     // An empty `--scheduler` and "no --toolchain and no discovery" were both refused
     // HERE, as inline `if`s, and both became `StartupPolicyRejection` rows -- the

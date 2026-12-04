@@ -295,7 +295,7 @@ launcher's cache key is made of. Before `apps/pace-cc/`, `CompileCache/`.
 - A port this node LISTENS on is a row of `NodeSurfaceTable()` and an opener takes the
   `NodeSurface`, never a listen spec plus a default host and a name; `--print-surfaces` prints the
   RESOLVED configuration, and `--advertise` is not a surface.
-- `--cache-memory 0` means no tier. Zero is how `InMemoryLruStorage` spells *unbounded*.
+- `--cache-memory 0` means no tier. Zero is how `InMemoryLruStorage` spells *unbounded*. A node PINS glibc's mmap threshold at startup (`PinLargeAllocationThreshold`): the dynamic one kept every evicted value resident.
 - `--slots=0` means no WORKER, and `OfferableSlots` DERIVES from an absent count, so the flag
   reaches it only through `WorkerSlotsOf`; such a node registers nothing (#1440). A worker-only
   setting is `NodeOptions()`'s `component` column and a worker rule its `scope` column, never a
