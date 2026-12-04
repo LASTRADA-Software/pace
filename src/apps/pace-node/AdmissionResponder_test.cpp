@@ -223,10 +223,11 @@ TEST_CASE("AdmissionResponder.machine-budget-report-enables-admission", "[node][
     CHECK(queue.service.AdmissionSnapshotNow().depth == 0);
 }
 
-TEST_CASE("AdmissionResponder.a-shedding-machine-budget-report-holds-a-waiting-ticket", "[node][admission][machine-budget]")
+TEST_CASE("AdmissionResponder.a-shedding-machine-at-its-floor-holds-a-waiting-ticket", "[node][admission][machine-budget]")
 {
     // The level is applied on receipt, through the real wire path, to a ticket already parked: a shedding
-    // report from a machine with a compile running keeps it waiting, and the calm one after it is what lets it run.
+    // report scaled down to the one-compile floor, from a machine with that compile running, keeps it waiting, and
+    // the calm one after it is what lets it run.
     Queue queue;
     auto const port = queue.Serve();
 
@@ -234,7 +235,7 @@ TEST_CASE("AdmissionResponder.a-shedding-machine-budget-report-holds-a-waiting-t
     client.Send(AdmitFrame(Wire::AdmitKind::LocalOnly, "k1"));
     REQUIRE(Unwrap(client.Read()).status == Wire::Status::Progress);
 
-    queue.Report(1024 * MiB, 2, Wire::PressureLevel::Shed, Wire::BudgetStanding::HeldByAllowance, 1);
+    queue.Report(1024 * MiB, 1, Wire::PressureLevel::Shed, Wire::BudgetStanding::HeldByAllowance, 1);
     CHECK(queue.service.AdmissionSnapshotNow().depth == 1);
 
     queue.Report(1024 * MiB, 2, Wire::PressureLevel::Calm);

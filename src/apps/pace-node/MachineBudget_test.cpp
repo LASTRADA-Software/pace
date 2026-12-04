@@ -546,6 +546,36 @@ TEST_CASE("MachineBudget.pressure-allowance-lowers-the-budget-and-carries-the-le
     CHECK(wire.pressure == Wire::PressureLevel::Yield);
 }
 
+TEST_CASE("MachineBudget.pressure-scales-the-reported-slots-to-the-share-still-admitted", "[node][machinebudget][pressure]")
+{
+    // A pressed machine reports the share of its slots its stall still admits, so the queue fills those rather than
+    // holding the machine's own build to one compile. Never below one, and every slot while calm.
+    auto const machine = MachineOf(32, 96 * GiB);
+    auto const slotsAt = [&](Wire::PressureLevel level, std::uint32_t percent) {
+        return MachineBudgetOf(NodeConfig {},
+                               machine,
+                               HeldCharges {},
+                               MachinePressure { .level = level, .allowanceBytes = {}, .admissionPercent = percent })
+            .slots;
+    };
+    CHECK(slotsAt(Wire::PressureLevel::Calm, 100) == 32);
+    CHECK(slotsAt(Wire::PressureLevel::Yield, 75) == 24);
+    CHECK(slotsAt(Wire::PressureLevel::Shed, 50) == 16);
+    CHECK(slotsAt(Wire::PressureLevel::Shed, 25) == 8);
+    CHECK(slotsAt(Wire::PressureLevel::Shed, 0) == 1);
+
+    // `--machine-slots` is what is scaled when typed.
+    auto cfg = NodeConfig {};
+    cfg.machineSlots = 8;
+    auto const typed = MachineBudgetOf(
+        cfg,
+        machine,
+        HeldCharges {},
+        MachinePressure { .level = Wire::PressureLevel::Shed, .allowanceBytes = {}, .admissionPercent = 50 });
+    CHECK(typed.slots == 4);
+    CHECK(MachineSlotsOf(cfg, machine) == 8);
+}
+
 TEST_CASE("MachineBudget.allowance-held-budget-says-so-at-every-level", "[node][machinebudget][pressure]")
 {
     // F2: a Calm machine whose allowance is still ramping back reports a budget below its configured one, and says

@@ -36,6 +36,9 @@ struct MachinePressure
     /// What compiles may hold at once now, engaged only while it is BELOW the configured compile ceiling;
     /// disengaged where no governor runs or the ceiling is at its configured value, which lowers nothing.
     std::optional<std::uint64_t> allowanceBytes {};
+    /// The share of the machine's slots still admitted (`AdmissionPercentFor`): every slot while calm, fewer as the
+    /// stall deepens, and one compile at a time only under a severe one.
+    std::uint32_t admissionPercent { 100 };
 };
 
 /// Where the machine budget, the heartbeat and the scrape read the pressure watcher's latest decision. Thread-safe.
@@ -89,8 +92,10 @@ class PublishedPressure final: public IMachinePressureSource
 ///   Lowered again to the pressure governor's allowance, which is what the compile ceiling holds compiles under
 ///   too: in `Yield` and `Shed` that is what compiles held when pressure began, and it ramps back while calm.
 /// - Held: passed through as given.
-/// - Pressure: the governor's level, which the queue reads as "nothing here beside a running compile, and no other
-///   machine's" whenever it is not `Calm`.
+/// - Slots, again: under pressure scaled to the share the governor still admits (`AdmittedSlots`), never below one --
+///   so a modest stall slows this machine's own compiles down rather than holding them to one at a time.
+/// - Pressure: the governor's level, which the queue reads as "no other machine's work here" whenever it is not
+///   `Calm`; this machine's own compiles are admitted into the scaled slots and the allowance.
 /// - Standing: `HeldByAllowance` whenever there is an allowance at all -- the compile ceiling stands below its
 ///   configured value, even where the reported budget does not (a typed `--compile-memory-limit` above the budget)
 ///   -- and `Configured` only once the ceiling is back at its configured value. The queue's run-alone exception is
@@ -100,6 +105,12 @@ class PublishedPressure final: public IMachinePressureSource
 /// @param held What compiles on this machine hold now.
 /// @param pressure The pressure watcher's latest decision; calm and unlowered by default.
 /// @return The report.
+/// The compile slots this machine is configured for: `--machine-slots`, or its logical cores, at least one.
+/// @param cfg The parsed configuration.
+/// @param capacity What `NodeCapacityOf` made of this machine.
+/// @return The slots, at least one.
+[[nodiscard]] std::uint32_t MachineSlotsOf(NodeConfig const& cfg, Distributed::NodeCapacity const& capacity) noexcept;
+
 [[nodiscard]] Distributed::MachineReport MachineBudgetOf(NodeConfig const& cfg,
                                                          Distributed::NodeCapacity const& capacity,
                                                          HeldCharges const& held,

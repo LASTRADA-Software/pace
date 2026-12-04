@@ -10479,8 +10479,8 @@ struct EstimateKeyFields
 enum class PressureLevel : std::uint8_t
 {
     Calm = 0,  ///< Nothing to yield; the allowance ramps back toward its configured value.
-    Yield = 1, ///< Something other than the compiles needs memory: admit nothing here beside a running compile.
-    Shed = 2,  ///< The machine is freezing: that, and kill the youngest compile but a sole one within the allowance.
+    Yield = 1, ///< Something other than the compiles needs memory: no other machine's work, and fewer of its own.
+    Shed = 2,  ///< The machine is freezing: that, and kill the youngest compile past the share still admitted.
     Last = 3
 };
 

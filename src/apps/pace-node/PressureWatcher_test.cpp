@@ -826,14 +826,15 @@ TEST_CASE("The other cgroups going unreadable is said on its transitions, never 
     CHECK(said() == 2);
 }
 
-TEST_CASE("A shed spares the sole compile within the allowance and says so once", "[node][pressure][shed-kill]")
+TEST_CASE("A shed spares the compiles it still admits within the allowance and says so once", "[node][pressure][shed-kill]")
 {
     Rig rig;
     rig.held.held = HeldCharges { .slots = 1, .bytes = 1 * GiB };
     rig.Started();
     auto const sparing = [&rig] {
-        return static_cast<std::size_t>(std::ranges::count_if(
-            rig.logger.Snapshot(), [](auto const& record) { return record.message.contains("sparing the sole compile"); }));
+        return static_cast<std::size_t>(std::ranges::count_if(rig.logger.Snapshot(), [](auto const& record) {
+            return record.message.contains("sparing the compiles the pressure still admits");
+        }));
     };
     rig.Step(1s, Freeze);
     REQUIRE(rig.Published().level == Wire::PressureLevel::Shed);

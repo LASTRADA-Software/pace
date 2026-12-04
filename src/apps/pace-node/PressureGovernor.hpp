@@ -5,6 +5,7 @@
 #include <Pace/Platform/MemoryPressure.hpp>
 #include <Pace/Protocol/CompileCacheWire.hpp>
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -61,15 +62,56 @@ struct PressureThresholds
     [[nodiscard]] bool operator==(PressureThresholds const&) const = default;
 };
 
+/// One tier of how much of a pressed machine's compile slots stay admitted.
+///
+/// A tier holds when the system's `some` avg10 is at or above `someAtLeast` OR its `full` avg10 is at or above
+/// `fullAtLeast`; the most severe tier that holds decides.
+struct PressureAdmissionTier
+{
+    double someAtLeast;        ///< System `some` avg10, a percentage, at or above which the tier holds.
+    double fullAtLeast;        ///< System `full` avg10, a percentage, at or above which the tier holds.
+    std::uint32_t slotPercent; ///< The share of the machine's slots still admitted; zero keeps the one-compile floor.
+};
+
+/// How far a pressed machine scales its admissions down, most severe tier first.
+///
+/// **Proportional, never all-or-nothing.** A pressed machine used to admit nothing beside a running compile, so a
+/// modest 5% `full` stall -- the shed threshold -- left one compile running while 32 waited and the CPU sat idle.
+/// Admissions now shrink with the stall: three quarters of the slots under any pressure, half once the stall is
+/// moderate, a quarter once it is heavy, and only a SEVERE stall -- a desktop that freezes for a fifth of every ten
+/// seconds -- falls to one compile at a time. The byte allowance still bounds what all of them may hold together.
+/// The last row holds for every pressed sample, so the table always answers.
+inline constexpr std::array PressureAdmissionTiers {
+    PressureAdmissionTier { .someAtLeast = 60.0, .fullAtLeast = 20.0, .slotPercent = 0 },
+    PressureAdmissionTier { .someAtLeast = 40.0, .fullAtLeast = 10.0, .slotPercent = 25 },
+    PressureAdmissionTier { .someAtLeast = 20.0, .fullAtLeast = 5.0, .slotPercent = 50 },
+    PressureAdmissionTier { .someAtLeast = 0.0, .fullAtLeast = 0.0, .slotPercent = 75 },
+};
+
+/// The share of slots a machine admits at @p level under a stall of @p systemSome / @p systemFull.
+/// @param level The governor's level; `Calm` admits every slot.
+/// @param systemSome The system's `some` avg10.
+/// @param systemFull The system's `full` avg10, zero where the kernel reports none.
+/// @return A percentage of the machine's slots, at most 100.
+[[nodiscard]] std::uint32_t AdmissionPercentFor(PressureLevel level, double systemSome, double systemFull) noexcept;
+
+/// How many compiles a machine of @p machineSlots admits at @p percent: never fewer than one, the floor a pressed
+/// machine keeps for its own compiles.
+/// @param machineSlots The machine's configured slots.
+/// @param percent The share `AdmissionPercentFor` answered.
+/// @return The compiles admitted, at least one.
+[[nodiscard]] std::uint32_t AdmittedSlots(std::uint32_t machineSlots, std::uint32_t percent) noexcept;
+
 /// What a shedding governor does about the running compiles this sample, and why. PRIVATE to the node: never
 /// transmitted or persisted, so it carries no explicit values. `Last` is the count.
 enum class ShedKill : std::uint8_t
 {
-    NotShedding,              ///< The level is not `Shed`.
-    NothingRuns,              ///< Compiles hold nothing: there is no victim, and no period is spent.
-    SpareSoleWithinAllowance, ///< One compile runs and holds no more than the allowance, which already bounds it.
-    NotDue,                   ///< A compile was killed less than one dwell ago.
-    KillYoungest,             ///< Kill the youngest running compile now.
+    NotShedding,                  ///< The level is not `Shed`.
+    NothingRuns,                  ///< Compiles hold nothing: there is no victim, and no period is spent.
+    SpareAdmittedWithinAllowance, ///< No more compiles run than the pressure admits, and they hold no more than the
+                                  ///< allowance.
+    NotDue,                       ///< A compile was killed less than one dwell ago.
+    KillYoungest,                 ///< Kill the youngest running compile now.
     Last
 };
 
@@ -85,10 +127,10 @@ struct ShedKillRow
 inline constexpr EnumTable<ShedKill, ShedKillRow> ShedKillTable { {
     { .verdict = ShedKill::NotShedding, .kills = false, .said = "" },
     { .verdict = ShedKill::NothingRuns, .kills = false, .said = "" },
-    { .verdict = ShedKill::SpareSoleWithinAllowance,
+    { .verdict = ShedKill::SpareAdmittedWithinAllowance,
       .kills = false,
-      .said = "shedding: sparing the sole compile, within the allowance -- the ceiling already bounds it, and killing it "
-              "would only run it again" },
+      .said = "shedding: sparing the compiles the pressure still admits, within the allowance -- the ceiling already "
+              "bounds them, and killing one would only run it again" },
     { .verdict = ShedKill::NotDue, .kills = false, .said = "" },
     { .verdict = ShedKill::KillYoungest, .kills = true, .said = "" },
 } };
@@ -109,6 +151,7 @@ struct GovernorDecision
     bool killYoungest {};                        ///< Kill the youngest running compile now (`shedKill`'s row).
     ShedKill shedKill { ShedKill::NotShedding }; ///< What a shed does about the running compiles, and why.
     bool levelChanged {};                        ///< This sample moved the level.
+    std::uint32_t admissionPercent { 100 };      ///< The share of the machine's slots admitted now (`AdmissionPercentFor`).
     /// The cgroup whose stall at its own memory limit was NOT counted this sample, where counting it would have
     /// yielded or shed; disengaged otherwise. The watcher says a change of it, never each sample.
     std::optional<Platform::ConfinedStall> discounted {};
@@ -134,10 +177,13 @@ struct GovernorDecision
 /// - **Shed** on system `full` at or above `shedEnter`, unless confined (above), or from `Yield` once a FOREIGN
 ///   stall (above) has held for twice `dwell` without a break: its clock restarts whenever it drops, so a
 ///   yield that eased and then returns is not shed at once. While shedding, `killYoungest` is true at most
-///   once per `dwell` -- and never when compiles hold nothing, since there is nothing to kill, nor when ONE compile
-///   runs and holds no more than the allowance: the ceiling already bounds it there, and a kill only runs it again,
-///   outside every ceiling after the second (`ShedKill::SpareSoleWithinAllowance`). Two or more, or one past the
-///   allowance, are killed youngest first, as before. An unknown count spares nothing.
+///   once per `dwell` -- and never when compiles hold nothing, since there is nothing to kill, nor when no more compiles
+///   run than the pressure still admits (`AdmittedSlots`) and they hold no more than the allowance: the ceiling already
+///   bounds them there, and a kill only runs one again, outside every ceiling after the second
+///   (`ShedKill::SpareAdmittedWithinAllowance`). More than that, or past the allowance, are killed youngest first. An
+///   unknown count spares nothing.
+/// - **Admissions scale with the stall** (`PressureAdmissionTiers`): every decision says what share of the machine's
+///   slots is still admitted, so a modest stall slows the machine down rather than stopping it.
 /// - **Leaving a level** needs its figure below the exit threshold AND `dwell` since entering it, and an
 ///   own stall counts as below: compiles stalling against the ceiling a yield just set hold the node in
 ///   no level. That holds for `full` too: entering `Shed` on `full` asks nobody whose stall it is, but
@@ -165,10 +211,12 @@ class PressureGovernor
     /// @param configuredBytes The configured compile allowance, the ceiling the allowance never exceeds.
     /// @param floorBytes The least a yield or shed lowers the allowance to (one default compile estimate); taken
     ///                   as the configured bytes where it is above them.
+    /// @param machineSlots The machine's configured compile slots, which a pressed admission scales.
     /// @param clock The time source for dwell and ramp.
     PressureGovernor(PressureThresholds thresholds,
                      std::uint64_t configuredBytes,
                      std::uint64_t floorBytes,
+                     std::uint32_t machineSlots,
                      core::platform::IClock const& clock);
 
     /// Read one sample.
@@ -186,7 +234,8 @@ class PressureGovernor
     /// ramps toward the new value.
     /// @param configuredBytes The new configured allowance.
     /// @param floorBytes The new floor; taken as the configured bytes where it is above them.
-    void Reconfigure(std::uint64_t configuredBytes, std::uint64_t floorBytes);
+    /// @param machineSlots The machine's configured compile slots.
+    void Reconfigure(std::uint64_t configuredBytes, std::uint64_t floorBytes, std::uint32_t machineSlots);
 
     /// Change the thresholds, dwell and ramp from the next sample on. The level held and its clocks stay: a
     /// reload moves where the next change happens, never the state the machine is in.
@@ -229,7 +278,8 @@ class PressureGovernor
 
     PressureThresholds _thresholds;
     std::uint64_t _configuredBytes;
-    std::uint64_t _floorBytes; ///< As configured; `FloorBytes()` caps it at `_configuredBytes`.
+    std::uint64_t _floorBytes;   ///< As configured; `FloorBytes()` caps it at `_configuredBytes`.
+    std::uint32_t _machineSlots; ///< The machine's configured compile slots.
     core::platform::IClock const& _clock;
     PressureLevel _level = PressureLevel::Calm;
     std::uint64_t _allowanceBytes;

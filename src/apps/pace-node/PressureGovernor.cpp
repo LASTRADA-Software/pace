@@ -26,13 +26,32 @@ namespace
     constexpr int EvidenceDwells = 2;
 } // namespace
 
+std::uint32_t AdmissionPercentFor(PressureLevel level, double systemSome, double systemFull) noexcept
+{
+    if (level == PressureLevel::Calm)
+        return static_cast<std::uint32_t>(PercentDenominator);
+    for (auto const& tier: PressureAdmissionTiers)
+        if (systemSome >= tier.someAtLeast || systemFull >= tier.fullAtLeast)
+            return tier.slotPercent;
+    return PressureAdmissionTiers.back().slotPercent;
+}
+
+std::uint32_t AdmittedSlots(std::uint32_t machineSlots, std::uint32_t percent) noexcept
+{
+    auto const scaled =
+        std::uint64_t { machineSlots } * std::min<std::uint64_t>(percent, PercentDenominator) / PercentDenominator;
+    return static_cast<std::uint32_t>(std::max<std::uint64_t>(scaled, 1));
+}
+
 PressureGovernor::PressureGovernor(PressureThresholds thresholds,
                                    std::uint64_t configuredBytes,
                                    std::uint64_t floorBytes,
+                                   std::uint32_t machineSlots,
                                    core::platform::IClock const& clock):
     _thresholds { thresholds },
     _configuredBytes { configuredBytes },
     _floorBytes { floorBytes },
+    _machineSlots { machineSlots },
     _clock { clock },
     _allowanceBytes { configuredBytes },
     _enteredAt { clock.now() },
@@ -121,16 +140,19 @@ GovernorDecision PressureGovernor::Step(Platform::PressureSample const& sample,
     if (_level == PressureLevel::Calm)
         Ramp(now);
 
-    // One kill per dwell, and none while compiles hold nothing: a kill with no victim spends no period. Nor of the sole
-    // compile within the allowance: the ceiling bounds it, and its requeue would be admitted, killed and run again.
+    // One kill per dwell, and none while compiles hold nothing: a kill with no victim spends no period. Nor of the
+    // compiles the pressure still admits, within the allowance: the ceiling bounds them, and a requeue would be
+    // admitted, killed and run again.
+    auto const admissionPercent = AdmissionPercentFor(_level, systemSome, systemFull);
     auto const killDue = !_lastKill || now - *_lastKill >= thresholds.dwell;
     auto const shedKill = [&] {
         if (_level != PressureLevel::Shed)
             return ShedKill::NotShedding;
         if (compilesHoldBytes == 0)
             return ShedKill::NothingRuns;
-        if (runningCompiles == 1U && compilesHoldBytes <= _allowanceBytes)
-            return ShedKill::SpareSoleWithinAllowance;
+        if (runningCompiles.has_value() && *runningCompiles <= AdmittedSlots(_machineSlots, admissionPercent)
+            && compilesHoldBytes <= _allowanceBytes)
+            return ShedKill::SpareAdmittedWithinAllowance;
         return killDue ? ShedKill::KillYoungest : ShedKill::NotDue;
     }();
     auto const killYoungest = RowOf(shedKill).kills;
@@ -157,6 +179,7 @@ GovernorDecision PressureGovernor::Step(Platform::PressureSample const& sample,
              .killYoungest = killYoungest,
              .shedKill = shedKill,
              .levelChanged = _level != previous,
+             .admissionPercent = admissionPercent,
              .discounted = std::move(discounted) };
 }
 
@@ -207,8 +230,9 @@ PressureGovernor::Carriers PressureGovernor::ConfinedCarriers(Platform::Pressure
     return carriers;
 }
 
-void PressureGovernor::Reconfigure(std::uint64_t configuredBytes, std::uint64_t floorBytes)
+void PressureGovernor::Reconfigure(std::uint64_t configuredBytes, std::uint64_t floorBytes, std::uint32_t machineSlots)
 {
+    _machineSlots = machineSlots;
     // An allowance at the configured value was never adapted: it IS the configuration, and follows it either way.
     auto const adapted = _allowanceBytes < _configuredBytes;
     _configuredBytes = configuredBytes;

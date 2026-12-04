@@ -9,6 +9,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -22,6 +23,8 @@
 
 using namespace Pace;
 using namespace std::chrono_literals;
+using Node::AdmissionPercentFor;
+using Node::AdmittedSlots;
 using Node::GovernorDecision;
 using Node::PressureGovernor;
 using Node::PressureLevel;
@@ -38,6 +41,9 @@ constexpr std::uint64_t Configured = 72 * GiB;
 
 /// The least a yield lowers the allowance to: the default compile estimate, as production configures it.
 constexpr std::uint64_t Floor = 2 * GiB;
+
+/// The machine's compile slots the rig's governor scales.
+constexpr std::uint32_t Slots = 4;
 
 /// One ramp step at the default 5%, derived the way the rule states it.
 constexpr std::uint64_t RampStep = Configured * 5 / 100;
@@ -75,7 +81,7 @@ Platform::PressureSample SampleOf(Script const& script)
 struct Rig
 {
     core::platform::ManualClock clock;
-    PressureGovernor governor { PressureThresholds {}, Configured, Floor, clock };
+    PressureGovernor governor { PressureThresholds {}, Configured, Floor, Slots, clock };
 
     /// Advance the clock by @p elapsed, then step one sample. Milliseconds, so a case can step at a real loop's
     /// cadence -- a poll waited AFTER each step lands every sample a little past a whole second.
@@ -237,22 +243,22 @@ TEST_CASE("Reconfigure lowers the cap and clamps the allowance", "[node][pressur
     SECTION("A calm allowance at the old cap drops to the new one")
     {
         Rig rig;
-        rig.governor.Reconfigure(40 * GiB, Floor);
+        rig.governor.Reconfigure(40 * GiB, Floor, Slots);
         CHECK(rig.After(0s, Quiet, 0).allowanceBytes == 40 * GiB);
     }
     SECTION("An allowance under the new cap is kept")
     {
         Rig rig;
         REQUIRE(rig.After(0s, GameStall, 30 * GiB).allowanceBytes == 30 * GiB);
-        rig.governor.Reconfigure(40 * GiB, Floor);
+        rig.governor.Reconfigure(40 * GiB, Floor, Slots);
         CHECK(rig.After(1s, GameStall, 30 * GiB).allowanceBytes == 30 * GiB);
-        rig.governor.Reconfigure(20 * GiB, Floor);
+        rig.governor.Reconfigure(20 * GiB, Floor, Slots);
         CHECK(rig.After(1s, GameStall, 30 * GiB).allowanceBytes == 20 * GiB);
     }
     SECTION("Raising the cap raises an allowance pressure never lowered, at once")
     {
         Rig rig;
-        rig.governor.Reconfigure(100 * GiB, Floor);
+        rig.governor.Reconfigure(100 * GiB, Floor, Slots);
         CHECK(rig.After(0s, Quiet, 0).allowanceBytes == 100 * GiB);
         CHECK(rig.governor.AllowanceBytes() == 100 * GiB);
     }
@@ -261,7 +267,7 @@ TEST_CASE("Reconfigure lowers the cap and clamps the allowance", "[node][pressur
         Rig rig;
         REQUIRE(rig.After(0s, GameStall, 30 * GiB).allowanceBytes == 30 * GiB);
         REQUIRE(rig.After(10s, Quiet, 0).level == PressureLevel::Calm);
-        rig.governor.Reconfigure(100 * GiB, Floor);
+        rig.governor.Reconfigure(100 * GiB, Floor, Slots);
         CHECK(rig.After(0s, Quiet, 0).allowanceBytes == 30 * GiB);
         CHECK(rig.After(30s, Quiet, 0).allowanceBytes == (30 * GiB) + (100 * GiB * 5 / 100));
     }
@@ -441,7 +447,7 @@ TEST_CASE("A level whose threshold is disabled is never entered, escalation incl
         core::platform::ManualClock clock;
         auto thresholds = PressureThresholds {};
         thresholds.yieldEnter = Node::DisabledPressureThreshold;
-        PressureGovernor governor { thresholds, Configured, Floor, clock };
+        PressureGovernor governor { thresholds, Configured, Floor, Slots, clock };
         CHECK(governor.Step(SampleOf(Script { .some = 60.0, .full = 0.0, .compiles = 0.0 }), 8 * GiB).level
               == PressureLevel::Calm);
         CHECK(governor.Step(SampleOf(DeepFreeze), 8 * GiB).level == PressureLevel::Shed);
@@ -451,7 +457,7 @@ TEST_CASE("A level whose threshold is disabled is never entered, escalation incl
         core::platform::ManualClock clock;
         auto thresholds = PressureThresholds {};
         thresholds.shedEnter = Node::DisabledPressureThreshold;
-        PressureGovernor governor { thresholds, Configured, Floor, clock };
+        PressureGovernor governor { thresholds, Configured, Floor, Slots, clock };
         CHECK(governor.Step(SampleOf(DeepFreeze), 8 * GiB).level == PressureLevel::Yield);
         for ([[maybe_unused]] auto const tick: std::views::iota(0, 6))
         {
@@ -480,14 +486,14 @@ TEST_CASE("The allowance floor is never above the configured bytes", "[node][pre
     SECTION("A configuration below the floor holds the allowance to it, not to the floor")
     {
         core::platform::ManualClock clock;
-        PressureGovernor governor { PressureThresholds {}, 1 * GiB, Floor, clock };
+        PressureGovernor governor { PressureThresholds {}, 1 * GiB, Floor, Slots, clock };
         CHECK(governor.Step(SampleOf(GameStall), 0).allowanceBytes == 1 * GiB);
     }
     SECTION("Reconfigured below the floor, a lowered allowance is clamped to the new configured bytes")
     {
         Rig rig;
         REQUIRE(rig.After(0s, GameStall, 0).allowanceBytes == Floor);
-        rig.governor.Reconfigure(1 * GiB, Floor);
+        rig.governor.Reconfigure(1 * GiB, Floor, Slots);
         CHECK(rig.governor.AllowanceBytes() == 1 * GiB);
     }
 }
@@ -833,7 +839,7 @@ TEST_CASE("A shed spares the sole compile within the allowance, and kills one pa
         Rig rig;
         auto const entered = rig.governor.Step(SampleOf(Freezing), 1 * GiB, 1U);
         REQUIRE(entered.level == PressureLevel::Shed);
-        CHECK(entered.shedKill == Node::ShedKill::SpareSoleWithinAllowance);
+        CHECK(entered.shedKill == Node::ShedKill::SpareAdmittedWithinAllowance);
         CHECK_FALSE(entered.killYoungest);
         rig.clock.advance(11s);
         CHECK_FALSE(rig.governor.Step(SampleOf(Freezing), 1 * GiB, 1U).killYoungest);
@@ -859,6 +865,66 @@ TEST_CASE("A shed spares the sole compile within the allowance, and kills one pa
         Rig rig;
         CHECK(rig.governor.Step(SampleOf(Freezing), 1 * GiB).killYoungest);
     }
+}
+
+TEST_CASE("A pressed machine scales its admissions with the stall, and holds one only when it is severe",
+          "[node][pressure][admission]")
+{
+    // Under a modest 5% `full` stall a node admitted ONE compile while 32 waited and the CPU idled. The share falls
+    // tier by tier (`PressureAdmissionTiers`), and only a severe stall reaches the one-compile floor.
+    struct Row
+    {
+        PressureLevel level;
+        double some;
+        double full;
+        std::uint32_t percent;
+    };
+    for (auto const& row: std::array {
+             Row { .level = PressureLevel::Calm, .some = 80.0, .full = 30.0, .percent = 100 },
+             Row { .level = PressureLevel::Yield, .some = 10.5, .full = 0.0, .percent = 75 },
+             Row { .level = PressureLevel::Yield, .some = 20.0, .full = 0.0, .percent = 50 },
+             Row { .level = PressureLevel::Shed, .some = 12.0, .full = 5.0, .percent = 50 },
+             Row { .level = PressureLevel::Shed, .some = 41.0, .full = 6.0, .percent = 25 },
+             Row { .level = PressureLevel::Shed, .some = 30.0, .full = 10.0, .percent = 25 },
+             Row { .level = PressureLevel::Shed, .some = 30.0, .full = 20.0, .percent = 0 },
+             Row { .level = PressureLevel::Yield, .some = 60.0, .full = 0.0, .percent = 0 },
+         })
+    {
+        CAPTURE(row.level, row.some, row.full);
+        CHECK(AdmissionPercentFor(row.level, row.some, row.full) == row.percent);
+    }
+
+    // Slots: never below the one-compile floor, never above the machine's.
+    CHECK(AdmittedSlots(32, 100) == 32);
+    CHECK(AdmittedSlots(32, 75) == 24);
+    CHECK(AdmittedSlots(32, 50) == 16);
+    CHECK(AdmittedSlots(32, 25) == 8);
+    CHECK(AdmittedSlots(32, 0) == 1);
+    CHECK(AdmittedSlots(2, 25) == 1);
+    CHECK(AdmittedSlots(0, 100) == 1);
+    CHECK(AdmittedSlots(32, 250) == 32);
+
+    // And every decision carries it: the modest shed the node met admits half, not one.
+    Rig rig;
+    auto const decision = rig.governor.Step(SampleOf(Script { .some = 12.0, .full = 5.0, .compiles = 1.0 }), 1 * GiB);
+    REQUIRE(decision.level == PressureLevel::Shed);
+    CHECK(decision.admissionPercent == 50);
+    CHECK(rig.After(15s, Quiet, 1 * GiB).admissionPercent == 100);
+}
+
+TEST_CASE("A shed spares as many compiles as the stall still admits", "[node][pressure][shed-kill]")
+{
+    // A shed that kept killing what the queue had just admitted would turn every admission into a kill and a requeue.
+    // At a moderate 5% `full` the rig's four slots admit two: two running are spared, a third is killed.
+    constexpr auto Moderate = Script { .some = 12.0, .full = 5.0, .compiles = 1.0 };
+    Rig rig;
+    auto const two = rig.governor.Step(SampleOf(Moderate), 1 * GiB, 2U);
+    REQUIRE(two.level == PressureLevel::Shed);
+    CHECK(two.shedKill == Node::ShedKill::SpareAdmittedWithinAllowance);
+    rig.clock.advance(11s);
+    auto const three = rig.governor.Step(SampleOf(Moderate), 1 * GiB, 3U);
+    CHECK(three.shedKill == Node::ShedKill::KillYoungest);
+    CHECK(three.killYoungest);
 }
 
 TEST_CASE("A discounted cgroup is named through a stall hovering at the threshold", "[node][pressure][confined]")

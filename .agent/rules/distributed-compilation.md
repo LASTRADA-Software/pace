@@ -4179,15 +4179,17 @@ Each rule below is a shape a plausible simpler design gets wrong, and none of th
   worker it compiles here (`KillStep::WorkerKilledTwice`), inside this machine's ceiling it runs once
   more outside it, and outside every ceiling it ends killed -- nothing loops (`Cc::RunMiss`).
 - **A pressed machine is never STARVED of its own compiles** (`AdmissionQueue::Pump`): under `yield` or
-  `shed` it takes nothing while any compile of the fleet runs or is reserved there and no other
-  machine's work at all (`BarredWhilePressed`), but IDLE it runs its own next compile that fits the
-  budget it reports, one at a time. PSI is the HOST's, so a pressure the fleet did not cause and cannot
+  `shed` it takes no other machine's work at all (`BarredWhilePressed`), and its own into the room it
+  reports, whose `slots` the node SCALES with the stall (`PressureAdmissionTiers`: 75/50/25%, one at a
+  time only when SEVERE) -- all-or-nothing held a 32-slot machine to one compile at 5% `full` while its
+  CPU idled. IDLE it always runs its own next compile that fits the budget it reports. A shed kills
+  only PAST that share (`ShedKill::SpareAdmittedWithinAllowance`), or it kills what it just admitted. PSI is the HOST's, so a pressure the fleet did not cause and cannot
   end held every launcher on that machine for as long as it lasted (dist-compile-e2e case 9). Three
   shapes reopen it, each a test: work that can never run there must not become its HEAD or RESERVE
   there (the hold keeps it from ever being idle); a settle gives back what a report taken AFTER its
   grant counted (`Charge::reportsAtGrant`), or the floor runs one compile per 20 s report; and a shed
-  SPARES the sole compile within the allowance (`ShedKill::SpareSoleWithinAllowance`), or the floor's
-  one compile is killed, requeued and finally run outside every ceiling.
+  SPARES the compiles still admitted within the allowance (`ShedKill::SpareAdmittedWithinAllowance`), or
+  the floor's one compile is killed, requeued and finally run outside every ceiling.
 - **A stall confined to another cgroup's OWN memory limit is not the machine's**
   (`Platform::ConfinedStallScan`): one cgroup carrying `ownShare` of the `some` stall at its own
   `memory.max`/`memory.high` neither yields nor sheds, the compiles' own rule mirrored. **`some` decides
