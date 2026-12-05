@@ -839,6 +839,19 @@ struct PassThroughMatch
 ///         an object tied to an artefact the key cannot see.
 [[nodiscard]] bool ProducesSideArtefact(std::string_view arg, DriverSpec const& driver);
 
+/// Where gcc and clang write the coverage notes of a compile whose object is @p objPath:
+/// the object path with the last extension of its last component replaced by `.gcno`
+/// (`d/x.cpp.o` is `d/x.cpp.gcno`, `x` is `x.gcno`), as both drivers name it when nothing
+/// moves it.
+///
+/// `--coverage` still makes `ProducesSideArtefact` answer true -- the compile does write a
+/// second artefact, and a worker returns only the object, so dispatch refuses it -- but
+/// `ParseCommand` admits it to the CACHE, whose stored value carries this file.
+/// @param objPath The object path, as `-o` named it.
+/// @return The notes file's path, in the same spelling; nothing for an object whose name is
+///         a dotfile (`.x`), which gcc and clang name differently (`.x.gcno` and `.gcno`).
+[[nodiscard]] std::optional<std::string> GcovNotesPathFor(std::string_view objPath);
+
 /// What an MSVC-family argument opening with `/` may mean on the host that runs the
 /// compiler (#1785).
 ///
@@ -893,6 +906,11 @@ struct ParsedCommand
     std::string source;   ///< The translation-unit source path.
     std::string objPath;  ///< The requested object output (/Fo or -o).
     std::string depPath;  ///< The requested depfile (-MF), if any.
+    /// The coverage notes file (`.gcno`) the compile writes beside its object
+    /// (`GcovNotesPathFor` of `objPath`), which a hit restores with it (#1796). Empty when
+    /// the compile writes none. A line asking for notes a hit could not find -- moved by
+    /// `-fprofile-note=`, `-dumpdir` or `-dumpbase` -- is uncacheable instead.
+    std::string gcnoPath;
     /// Why a line that is otherwise a compile is not cacheable, when an argument says so
     /// (`UncacheableFlags`): it reads a file or a machine property the key cannot see, or asks
     /// for a depfile the launcher cannot name. Empty when nothing did. A reason rather than a

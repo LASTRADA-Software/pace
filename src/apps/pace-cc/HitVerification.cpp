@@ -248,4 +248,16 @@ HitComparison RestoreServedObject(std::filesystem::path const& aside,
     return inconclusive({});
 }
 
+HitComparison RestoreServedOutputs(std::span<SetAside const> files, IAtomicWriteFiles& disk)
+{
+    HitComparison restored { .verdict = HitVerdict::Inconclusive, .comparison = std::nullopt, .detail = {} };
+    for (auto const& file: files)
+    {
+        restored = RestoreServedObject(file.aside, file.served, disk);
+        if (!restored.detail.empty())
+            break;
+    }
+    return restored;
+}
+
 } // namespace Pace::Cc

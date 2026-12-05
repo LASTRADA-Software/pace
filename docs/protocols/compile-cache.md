@@ -972,15 +972,40 @@ own checkout can invalidate them.
 
 ## The value format
 
-A stored value is an object blob plus zero or more text regions, each tagged
-with the grammar that identifies path spans inside it:
+A stored value is an object blob, zero or more extra outputs, and zero or more
+text regions, each tagged with the grammar that identifies path spans inside it:
 
 ```
 CompileValue {
-    objectBlob:   bytes          // the .o / .obj, stored untouched
-    textRegions:  [ { grammar, bytes } ]
+    objectBlob:    bytes          // the .o / .obj, stored untouched
+    extraOutputs:  [ { kind, bytes } ]   // files written beside the object (generation 8)
+    textRegions:   [ { grammar, bytes } ]
 }
 ```
+
+On the wire, generation 8, every integer big-endian, as everywhere on this wire:
+
+```
+[u8 generation = 8]
+[u32 objLen][objLen bytes]
+[u32 extraCount] { [u8 kind][u32 len][len bytes] } * extraCount
+[u32 regionCount] { region } * regionCount
+```
+
+An **extra output** is a file the compile writes beside its object that a hit must
+restore WITH it, from the same compile. The only kind is `1`, gcov's notes file
+(`.gcno`, [#1796](https://github.com/LASTRADA-Software/pace/issues/1796)): gcc writes
+one random stamp into the notes and into the object, so notes from any other compile
+make the counters unreadable, and one value rather than a second entry is what keeps
+the pair from being evicted or raced apart. A kind appears at most once. A reader
+refuses a whole value whose kind it does not know, or that repeats one, as
+`malformed-value` -- there is no skipping a kind, because restoring the object
+without a file it was compiled with is the hazard the field exists to close; a new
+kind is therefore a new generation. Like the object blob, an extra output is opaque
+to the server and never rewritten. Like the object, it is scanned by the launcher for
+the checkout it was compiled in, and the entry is root-bound by every part of the
+checkout the object OR any extra output names. A root-bound marker carries neither
+a text region nor an extra output.
 
 The object blob is opaque and never rewritten. Text regions are the compiler's
 captured stdout and stderr, and their grammar tells the server where the paths

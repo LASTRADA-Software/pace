@@ -170,17 +170,17 @@ launcher's cache key is made of. Before `apps/pace-cc/`, `CompileCache/`.
 - Bump `manifest-v*` whenever `objkey-v*` moves. The reverse is not required.
 - The key, the object and the manifest are taken at THREE moments, so a save between them files one
   content under another's key (#1650): `Cc::InputWitness` decides by identity and a fenced T0, never mtime alone.
-- A compile that writes a second artefact (a BMI, a PCH, `cl`'s `/Zi` PDB) or reads a PCH (`/Yu`) is refused. One whose compiler REOPENS THE SOURCE by path (GCC contracts, ON by default under `-std=c++26`) is neither cached nor dispatched: `ExternalInputArguments`, a WHOLE-LINE fold both ends read.
-- The compiler identity is the driver AND the target it generates for. The **key** folds
-  the target, the **fingerprint** must not.
+- A compile that writes a second artefact (a BMI, a PCH, `cl`'s `/Zi` PDB) or reads a PCH (`/Yu`) is refused; gcov's `.gcno` is the exception, carried IN the value. One whose compiler REOPENS THE SOURCE by path (GCC contracts, ON by default under `-std=c++26`) is neither cached nor dispatched: `ExternalInputArguments`, a WHOLE-LINE fold both ends read.
+- The compiler identity is the driver AND the target it generates for. The **key** folds the target, the **fingerprint** must not.
+- A new `ExtraOutputKind` is a `CompileValueVersion` bump; an unknown kind is refused whole, never skipped.
+- The root-binding scan is a UNION over the object AND every extra output (`ScanStoredValue`); a marker carries none.
+- An extra output is placed EXACTLY or the line is uncacheable; a value without exactly the compile's extras is a STALE hit.
+- A coverage compile is never dispatched: a worker returns the object alone (`RemoteCompileArgs`, `DeniedArguments`).
 - The FINGERPRINT folds the driver's argument GRAMMAR (`DriverGrammarName`) — a NAME, never
   the enumerator's value, and in the cache file NAME as well as in the digest.
-- Read the `-cc1` line's `-triple`, never the unversioned `Target:` header; an empty triple
-  means the identity is UNCHANGED.
-- Discovering a target and stating one are different questions: `gcc` is keyed on its target
-  and never handed a `--target=` it does not accept.
-- `cc` and `c++` name a policy, not a product, so the banner corrects the name — and it must
-  never reclassify `clang-cl`, whose banner is plain clang's.
+- Read the `-cc1` line's `-triple`, never the unversioned `Target:` header; an empty triple means the identity is UNCHANGED.
+- Discovering a target and stating one are different questions: `gcc` is keyed on its target and never handed a `--target=` it does not accept.
+- `cc` and `c++` name a policy, not a product, so the banner corrects the name — and it must never reclassify `clang-cl`, whose banner is plain clang's.
 - The banner and the target triple come from ONE `-###` spawn on a `ClangDriverLine` driver,
   and **no fingerprint bump rides with that** — `ctest -R banner-probe-identity` pays for it.
 - A path a COMPILER wrote is not this process's text: `cl` writes `/showIncludes` in the

@@ -1292,23 +1292,86 @@ echo "   ceiling disabled by 0, as documented"
 # A flag that merely starts like a dropped one must not be dropped: -coverage
 # begins with -c, and eating it used to break preprocessing and force a
 # permanent, silent fallback to uncached compiles. It must be recognised AS
-# -coverage, which writes a `.gcno` beside the object and so is not cached: a hit
-# would restore the object alone.
+# -coverage, which writes a `.gcno` beside the object -- and since #1796 the stored
+# value carries that `.gcno`, so the compile is cached and a hit restores BOTH files,
+# byte for byte the pair the first compile wrote.
 echo "== a flag prefixed like a dropped flag must not break caching =="
 export PACE_SOURCE_DIR="$proj" PACE_BINARY_DIR="${proj}/build"
 "$launcher" "$compiler" -std=c++23 -coverage -c "${proj}/a.cpp" -o "${proj}/build/cov.o" \
     2> "${workdir}/coverage.log" || fail "compile with -coverage returned non-zero"
 cat "${workdir}/coverage.log"
 [[ -f "${proj}/build/cov.o" ]] || fail "compile with -coverage produced no object"
+[[ -f "${proj}/build/cov.gcno" ]] || fail "compile with -coverage produced no .gcno beside its object"
 if grep -q "preprocess failed" "${workdir}/coverage.log"; then
     fail "-coverage was mistaken for -c and broke the preprocess probe"
 fi
-if grep -qE "pace-cc: (MISS|HIT)" "${workdir}/coverage.log"; then
-    fail "compile with -coverage was cached, but a hit cannot restore its .gcno"
+grep -q "pace-cc: MISS" "${workdir}/coverage.log" \
+    || fail "compile with -coverage was not cached, though its value carries the .gcno (#1796)"
+cp "${proj}/build/cov.o" "${workdir}/cov-stored.o"
+cp "${proj}/build/cov.gcno" "${workdir}/cov-stored.gcno"
+rm -f "${proj}/build/cov.o" "${proj}/build/cov.gcno"
+"$launcher" "$compiler" -std=c++23 -coverage -c "${proj}/a.cpp" -o "${proj}/build/cov.o" \
+    2> "${workdir}/coverage-2.log" || fail "rebuild with -coverage returned non-zero"
+grep -q "pace-cc: HIT" "${workdir}/coverage-2.log" \
+    || { cat "${workdir}/coverage-2.log"; fail "the rebuild with -coverage was not a hit"; }
+cmp -s "${workdir}/cov-stored.o" "${proj}/build/cov.o" || fail "the -coverage hit restored another object"
+cmp -s "${workdir}/cov-stored.gcno" "${proj}/build/cov.gcno" \
+    || fail "the -coverage hit did not restore the .gcno its object was compiled with"
+echo "   -coverage was read as -coverage, cached, and a hit restored the object and its .gcno"
+
+# A value WITHOUT the notes under a coverage compile's key -- planted, as an older or a
+# foreign producer could leave one -- is a STALE hit: the object is never restored without
+# the notes it was compiled with, and the compile that follows stores a whole pair again.
+# The preprocessed path, because that is where the planted portable key is read.
+if [[ -n "$testclient" && -x "$testclient" ]]; then
+    cov_key="$(sed -n 's/^pace-cc: MISS key=//p' "${workdir}/coverage.log")"
+    cov_key="${cov_key%%[ $'\n']*}"
+    [[ -n "$cov_key" ]] || fail "could not read the -coverage compile's key out of its MISS trace"
+    "$testclient" store \
+        --host 127.0.0.1 --port "$port" \
+        --key "$cov_key" \
+        --prefetch-group "e2e" \
+        --srcroot "$proj" --buildtree "${proj}/build" \
+        --compiler "$compiler" --source "${proj}/a.cpp" \
+        --out "${workdir}/cov-planted.o" > "${workdir}/cov-plant.log" 2>&1 \
+        || { cat "${workdir}/cov-plant.log" >&2; fail "could not plant a value without notes under the -coverage key"; }
+    rm -f "${proj}/build/cov.o" "${proj}/build/cov.gcno"
+    PACE_NO_DIRECT=1 "$launcher" "$compiler" -std=c++23 -coverage -c "${proj}/a.cpp" -o "${proj}/build/cov.o" \
+        2> "${workdir}/coverage-3.log" || fail "the -coverage compile over a notes-less value returned non-zero"
+    grep -q "STALE HIT (the cached value lacks the coverage notes" "${workdir}/coverage-3.log" \
+        || { cat "${workdir}/coverage-3.log"; fail "a value without the notes was not refused as a stale hit"; }
+    if cmp -s "${workdir}/cov-planted.o" "${proj}/build/cov.o"; then
+        fail "the planted object was restored without its notes"
+    fi
+    [[ -f "${proj}/build/cov.gcno" ]] || fail "the compile after a stale coverage hit wrote no .gcno"
+    cp "${proj}/build/cov.o" "${workdir}/cov-restored.o"
+    cp "${proj}/build/cov.gcno" "${workdir}/cov-restored.gcno"
+    rm -f "${proj}/build/cov.o" "${proj}/build/cov.gcno"
+    PACE_NO_DIRECT=1 "$launcher" "$compiler" -std=c++23 -coverage -c "${proj}/a.cpp" -o "${proj}/build/cov.o" \
+        2> "${workdir}/coverage-4.log" || fail "the rebuild after a stale coverage hit returned non-zero"
+    grep -q "pace-cc: HIT" "${workdir}/coverage-4.log" \
+        || { cat "${workdir}/coverage-4.log"; fail "the stale coverage hit was not repaired by its re-store"; }
+    cmp -s "${workdir}/cov-restored.o" "${proj}/build/cov.o" \
+        && cmp -s "${workdir}/cov-restored.gcno" "${proj}/build/cov.gcno" \
+        || fail "the repaired coverage entry did not restore the pair its compile wrote"
+    echo "   a value without the notes was a stale hit, and its re-store a whole pair"
+else
+    echo "   skipped the notes-less value: no --testclient built"
 fi
-grep -q "writes a second artefact" "${workdir}/coverage.log" \
-    || fail "compile with -coverage was not refused as a side-artefact compile"
-echo "   -coverage was read as -coverage, and refused for its .gcno"
+
+# A `.gcno` an earlier build left at the path is never stored as this compile's (#1796).
+# `-ftest-coverage -fno-test-coverage` writes no notes (last wins, gcc and clang alike), so
+# its value must carry none, and a hit must not bring the leftover back.
+printf 'LEFTOVER NOTES' > "${proj}/build/arcs.gcno"
+"$launcher" "$compiler" -std=c++23 -fprofile-arcs -ftest-coverage -fno-test-coverage -c "${proj}/a.cpp" \
+    -o "${proj}/build/arcs.o" 2> "${workdir}/arcs.log" || fail "the -fno-test-coverage compile returned non-zero"
+grep -q "pace-cc: MISS" "${workdir}/arcs.log" || { cat "${workdir}/arcs.log"; fail "the -fno-test-coverage compile was not cached"; }
+rm -f "${proj}/build/arcs.o" "${proj}/build/arcs.gcno"
+"$launcher" "$compiler" -std=c++23 -fprofile-arcs -ftest-coverage -fno-test-coverage -c "${proj}/a.cpp" \
+    -o "${proj}/build/arcs.o" 2> "${workdir}/arcs-2.log" || fail "the -fno-test-coverage rebuild returned non-zero"
+grep -q "pace-cc: HIT" "${workdir}/arcs-2.log" || { cat "${workdir}/arcs-2.log"; fail "the -fno-test-coverage rebuild was not a hit"; }
+[[ ! -e "${proj}/build/arcs.gcno" ]] || fail "a leftover .gcno was stored as the notes of a compile that wrote none"
+echo "   a leftover .gcno beside a compile that writes none was not stored"
 
 # --- 9: a root spelled differently from what the driver emits ----------------
 # Every root test in the launcher is a string prefix comparison, so a root whose
@@ -1741,6 +1804,117 @@ if [[ "$compiler_banner" == *[Cc]lang* ]]; then
 else
     echo "   skipped: ${compiler} is not clang, which alone has source-based coverage"
 fi
+
+# gcov coverage (`--coverage`) is cached WITH its notes file (#1796): the value carries
+# the `.gcno` beside the object, and a hit restores both, byte-identical to the pair the
+# first compile wrote -- gcc stamps the two with one random number, so a `.gcno` from any
+# other compile is one gcov refuses. The notes name the source path and the working
+# directory as plain strings, so the scan reads them too and the entry is bound by what
+# either file names: a second checkout is a BOUND-MISS and compiles its own pair, and is
+# never handed the first one's notes. Then a sampled verification of a coverage hit: the
+# verifier recompiles over both files, and whatever it decides, the build must be left
+# with a pair from ONE compile -- the served one, or the verifier's own. Run with gcc and
+# clang where each is installed; both write gcov notes for the same flag.
+echo "== a gcov coverage compile is cached with its notes, bound to its checkout =="
+gcov_compilers=()
+for candidate in g++ clang++; do
+    command -v "$candidate" > /dev/null 2>&1 && gcov_compilers+=("$candidate")
+done
+[[ ${#gcov_compilers[@]} -gt 0 ]] || fail "gcov coverage: neither g++ nor clang++ is installed"
+gcov_compile() {
+    local cc="$1" root="$2" log="$3"
+    shift 3
+    env "$@" PACE_SOURCE_DIR="$root" PACE_BINARY_DIR="${root}/build" \
+        "$launcher" "$cc" -std=c++20 --coverage -MD -MF "${root}/build/u.d" \
+        -c "${root}/src/u.cpp" -o "${root}/build/u.o" 2> "$log"
+}
+for cc in "${gcov_compilers[@]}"; do
+    dir="${workdir}/gcov/${cc}"
+    a="${dir}/checkout-a"
+    b="${dir}/checkout-b"
+    write_bound_tree "$a" none "gcov-${cc}"
+    write_bound_tree "$b" none "gcov-${cc}"
+    gcov_compile "$cc" "$a" "${dir}/a.log" PACE_E2E_CASE=gcov || fail "gcov ${cc}: checkout a failed"
+    [[ -f "${a}/build/u.gcno" ]] || fail "gcov ${cc}: checkout a wrote no .gcno beside its object"
+    grep -q "carries a coverage notes file that names" "${dir}/a.log" \
+        || { cat "${dir}/a.log"; fail "gcov ${cc}: the stored notes were not scanned for the checkout"; }
+    cp "${a}/build/u.o" "${dir}/a.o"
+    cp "${a}/build/u.gcno" "${dir}/a.gcno"
+    gcov_compile "$cc" "$b" "${dir}/b.log" PACE_E2E_CASE=gcov || fail "gcov ${cc}: checkout b failed"
+    rm -f "${a}/build/u.o" "${a}/build/u.gcno"
+    gcov_compile "$cc" "$a" "${dir}/a2.log" PACE_E2E_CASE=gcov || fail "gcov ${cc}: checkout a failed again"
+    oa="$(bound_outcome "${dir}/a.log")"
+    ob="$(bound_outcome "${dir}/b.log")"
+    oa2="$(bound_outcome "${dir}/a2.log")"
+    if [[ "$oa" != MISS || "$ob" != BOUND-MISS || "$oa2" != BOUND-HIT ]]; then
+        cat "${dir}/a.log" "${dir}/b.log" "${dir}/a2.log"
+        fail "gcov ${cc}: a=${oa} b=${ob} (want BOUND-MISS) a-again=${oa2} (want BOUND-HIT)"
+    fi
+    cmp -s "${dir}/a.o" "${a}/build/u.o" || fail "gcov ${cc}: checkout a's hit is not the object it stored"
+    cmp -s "${dir}/a.gcno" "${a}/build/u.gcno" || fail "gcov ${cc}: checkout a's hit is not the .gcno it stored"
+    # Read from the file rather than through a pipe: under pipefail a `grep -q` that exits
+    # at its first match would make the producer's SIGPIPE the pipeline's status.
+    [[ -f "${b}/build/u.gcno" ]] || fail "gcov ${cc}: checkout b wrote no .gcno"
+    if LC_ALL=C grep -aqF "$a" "${b}/build/u.gcno"; then
+        fail "gcov ${cc}: checkout b was handed notes naming checkout a"
+    fi
+
+    # A sampled verification whose compiles succeed: a consistency check, not a proof of the
+    # put-back, which only a FAILED fresh compile runs (below). Both files are rewritten by
+    # the verifier's compiles, so they must agree on whether they are the served pair: gcc's
+    # random stamp leaves the verifier's own pair, clang's deterministic one the served pair.
+    gcov_compile "$cc" "$a" "${dir}/a3.log" PACE_E2E_CASE=gcov PACE_VERIFY=1 \
+        || { cat "${dir}/a3.log"; fail "gcov ${cc}: a verified coverage hit failed the build"; }
+    object_served=no
+    notes_served=no
+    cmp -s "${dir}/a.o" "${a}/build/u.o" && object_served=yes
+    cmp -s "${dir}/a.gcno" "${a}/build/u.gcno" && notes_served=yes
+    if [[ "$object_served" != "$notes_served" ]]; then
+        cat "${dir}/a3.log"
+        fail "gcov ${cc}: verification left a mixed pair (object served=${object_served}, notes served=${notes_served})"
+    fi
+
+    # The put-back: the verifier's fresh compile CLOBBERS both files and fails, through a
+    # stub under the compiler's own name that does so only for the real compile and only when
+    # asked. The build must be left holding the served pair -- the notes as well as the object.
+    stubdir="${dir}/stub"
+    mkdir -p "$stubdir"
+    real_cc="$(command -v "$cc")"
+    cat > "${stubdir}/${cc}" <<STUB
+#!/usr/bin/env bash
+if [[ -n "\${PACE_E2E_CLOBBER_COMPILE:-}" ]]; then
+    compiles=no probes=no out="" prev=""
+    for arg in "\$@"; do
+        [[ "\$arg" == -c ]] && compiles=yes
+        [[ "\$arg" == -E || "\$arg" == '-###' ]] && probes=yes
+        [[ "\$prev" == -o ]] && out="\$arg"
+        prev="\$arg"
+    done
+    if [[ "\$compiles" == yes && "\$probes" == no && -n "\$out" ]]; then
+        printf 'CLOBBERED' > "\$out"
+        printf 'CLOBBERED' > "\${out%.*}.gcno"
+        exit 1
+    fi
+fi
+exec "${real_cc}" "\$@"
+STUB
+    chmod +x "${stubdir}/${cc}"
+    f="${dir}/checkout-f"
+    write_bound_tree "$f" none "gcov-putback-${cc}"
+    gcov_compile "${stubdir}/${cc}" "$f" "${dir}/f.log" PACE_E2E_CASE=gcov \
+        || { cat "${dir}/f.log"; fail "gcov ${cc}: the put-back checkout failed to compile"; }
+    cp "${f}/build/u.o" "${dir}/f.o"
+    cp "${f}/build/u.gcno" "${dir}/f.gcno"
+    rm -f "${f}/build/u.o" "${f}/build/u.gcno"
+    gcov_compile "${stubdir}/${cc}" "$f" "${dir}/f2.log" PACE_E2E_CASE=gcov PACE_VERIFY=1 PACE_E2E_CLOBBER_COMPILE=1 \
+        || { cat "${dir}/f2.log"; fail "gcov ${cc}: a coverage hit whose verification failed failed the build"; }
+    grep -q "VERIFY FAILED" "${dir}/f2.log" \
+        || { cat "${dir}/f2.log"; fail "gcov ${cc}: the clobbering fresh compile was not what verification met"; }
+    cmp -s "${dir}/f.o" "${f}/build/u.o" || fail "gcov ${cc}: the served object was not put back after a failed verification"
+    cmp -s "${dir}/f.gcno" "${f}/build/u.gcno" \
+        || fail "gcov ${cc}: the served notes were not put back after a failed verification"
+    echo "   gcov ${cc}: a=${oa} b=${ob} a-again=${oa2}, notes restored and bound; verified pair served=${object_served}; put back whole"
+done
 
 # --- 11: a save DURING a compile records nothing unsound (#1650) -------------
 # The launcher used to hash its manifest AFTER the compile, so a save landing during it

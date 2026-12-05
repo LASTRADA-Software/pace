@@ -136,6 +136,7 @@ enum class AtomicWriteStep : std::uint8_t
 enum class OutputRole : std::uint8_t
 {
     DependencyRecord, ///< The depfile the build names.
+    CoverageNotes,    ///< gcov's notes file, written beside the object (#1796).
     Object,           ///< The object file.
     Last
 };
@@ -150,6 +151,13 @@ struct RestoredFile
     std::span<std::byte const> bytes; ///< What it holds.
 };
 
+/// One file a restore writes BEFORE the object, and which output it is.
+struct SideFile
+{
+    OutputRole role { OutputRole::DependencyRecord }; ///< Which output; never `Object`, which `RestoreOutputs` takes apart.
+    RestoredFile file;                                ///< Where it goes and what it holds.
+};
+
 /// Which file a restore failed on, and at which step.
 struct RestoreFailure
 {
@@ -157,25 +165,27 @@ struct RestoreFailure
     AtomicWriteStep step; ///< The step.
 };
 
-/// Restore a compile's outputs, the dependency record FIRST and the object LAST.
+/// Restore a compile's outputs, every side file -- the dependency record, the coverage
+/// notes -- FIRST, in the order given, and the object LAST.
 ///
-/// Each file is atomic by `WriteFileAtomically`; the PAIR is ordered, and the order is
+/// Each file is atomic by `WriteFileAtomically`; the SET is ordered, and the order is
 /// the point. The object's rename is the commit: a failure or a kill before it leaves the
 /// OLD object, whose timestamp still marks it out of date against the edited source, so
-/// the build recompiles -- beside a depfile that is new, which only ever costs a rebuild.
+/// the build recompiles -- beside side files that are new, which only ever costs a rebuild.
 /// Object first was the other way round: a new object with a fresh timestamp beside the
-/// PREVIOUS build's dependency record, which the build system then trusts.
+/// PREVIOUS build's dependency record, which the build system then trusts -- or, for the
+/// coverage notes, beside a `.gcno` whose stamp is another compile's.
 ///
-/// The object is its own parameter rather than one entry of a list, so no caller can put
+/// The object is its own parameter rather than one entry of the list, so no caller can put
 /// it anywhere but last.
 /// @param object The object file.
-/// @param dependencyRecord The depfile, when the build names one.
+/// @param beforeObject The side files, written in this order; empty for none.
 /// @param writerId What distinguishes this writer from a concurrent one -- the process id.
 /// @param files The filesystem.
-/// @return Nothing, or which file failed and at which step; the object is not written
-///         after a failure of the dependency record.
+/// @return Nothing, or which file failed and at which step; nothing after a failed side
+///         file is written, the object included.
 [[nodiscard]] std::expected<void, RestoreFailure> RestoreOutputs(RestoredFile const& object,
-                                                                 std::optional<RestoredFile> const& dependencyRecord,
+                                                                 std::span<SideFile const> beforeObject,
                                                                  std::uint64_t writerId,
                                                                  IAtomicWriteFiles& files);
 

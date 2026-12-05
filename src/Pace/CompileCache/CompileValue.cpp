@@ -5,10 +5,14 @@
 #include <Pace/Core/ByteCursor.hpp>
 #include <Pace/Core/WireFields.hpp>
 
+#include <algorithm>
+#include <array>
 #include <format>
 #include <optional>
 #include <ranges>
 #include <utility>
+
+#include <core/Ranges.hpp>
 
 namespace Pace
 {
@@ -24,6 +28,31 @@ namespace
     /// Spelled with `FieldPrefixSize` rather than a literal 4, which would restate the
     /// framing contract beside the one place it is defined.
     constexpr std::size_t MinRegionBytes = sizeof(std::uint8_t) + WireFields::FieldPrefixSize;
+
+    /// The fewest wire bytes one encoded extra output can occupy: its kind tag and its
+    /// length prefix, with no bytes. The same shape as a region's, pinned the same way.
+    constexpr std::size_t MinExtraOutputBytes = sizeof(std::uint8_t) + WireFields::FieldPrefixSize;
+
+    /// One extra-output kind this build knows, and what a diagnostic calls it.
+    struct ExtraOutputKindRow
+    {
+        ExtraOutputKind kind;  ///< The kind.
+        std::string_view name; ///< What a diagnostic calls it.
+    };
+
+    /// Every kind `DecodeCompileValue` accepts. A row here is a generation bump, for the
+    /// reason `CompileValueVersion`'s generation-8 paragraph gives.
+    constexpr std::array ExtraOutputKinds {
+        ExtraOutputKindRow { .kind = ExtraOutputKind::GcovNotes, .name = "coverage notes" },
+    };
+
+    /// @param tag A kind byte as read off the wire.
+    /// @return Its row, or null for a kind this build does not know.
+    [[nodiscard]] ExtraOutputKindRow const* FindExtraOutputKind(std::uint8_t tag) noexcept
+    {
+        return core::findIfOrNull(
+            ExtraOutputKinds, [tag](ExtraOutputKindRow const& row) { return static_cast<std::uint8_t>(row.kind) == tag; });
+    }
 
     /// The grammar tags that DecodeCompileValue accepts. Kept in sync with
     /// PathCanon::Grammar; an out-of-range tag is a malformed frame.
@@ -83,6 +112,12 @@ bool IsForeignGeneration(ProtocolError const& error) noexcept
     return error.code == ProtocolErrorCode::UnsupportedFeature;
 }
 
+std::string_view ExtraOutputKindName(ExtraOutputKind kind) noexcept
+{
+    auto const* const row = FindExtraOutputKind(static_cast<std::uint8_t>(kind));
+    return row == nullptr ? std::string_view { "unknown extra output" } : row->name;
+}
+
 std::string ForeignGenerationMessage(std::uint8_t generation)
 {
     return std::format("stored value is generation {}; this build implements {}", generation, CompileValueVersion);
@@ -94,6 +129,12 @@ std::vector<std::byte> EncodeCompileValue(CompileValue const& value)
     ByteAppender out { blob };
     out.AppendByte(static_cast<std::byte>(CompileValueVersion));
     out.AppendField(value.objectBlob);
+    out.AppendCount(value.extraOutputs.size());
+    for (auto const& extra: value.extraOutputs)
+    {
+        out.AppendByte(static_cast<std::byte>(extra.kind));
+        out.AppendField(extra.bytes);
+    }
     out.AppendCount(value.textRegions.size());
     for (auto const& region: value.textRegions)
     {
@@ -131,6 +172,34 @@ namespace
             return Malformed("truncated object length");
         if (!cursor.ReadFieldBytes(value.objectBlob))
             return Malformed("truncated object blob");
+
+        // The files written beside the object, bounded as the regions are below. A kind this
+        // build does not know refuses the WHOLE value: serving the object without the file
+        // it was compiled with is the partial hit this section exists to rule out. And one
+        // kind at most, since a restore writes each kind to one path.
+        std::uint32_t extraCount {};
+        if (cursor.CapacityFor(1) < sizeof(std::uint32_t))
+            return Malformed("truncated extra-output count");
+        if (!cursor.ReadCount(extraCount, MinExtraOutputBytes))
+            return Malformed("extra-output count exceeds what the remaining bytes can supply");
+        for ([[maybe_unused]] auto const _: std::views::iota(std::uint32_t { 0 }, extraCount))
+        {
+            std::uint8_t kindTag {};
+            if (!cursor.ReadU8(kindTag))
+                return Malformed("truncated extra-output kind");
+            auto const* const kind = FindExtraOutputKind(kindTag);
+            if (kind == nullptr)
+                return Malformed(std::format("unknown extra-output kind tag {}", kindTag));
+            if (std::ranges::contains(value.extraOutputs, kind->kind, &ExtraOutput::kind))
+                return Malformed(std::format("extra output '{}' carried twice", kind->name));
+
+            ExtraOutput extra { .kind = kind->kind, .bytes = {} };
+            if (cursor.CapacityFor(1) < sizeof(std::uint32_t))
+                return Malformed("truncated extra-output length");
+            if (!cursor.ReadFieldBytes(extra.bytes))
+                return Malformed("truncated extra-output bytes");
+            value.extraOutputs.push_back(std::move(extra));
+        }
 
         // The count is a claim about bytes this frame must already carry, checked before
         // anything is sized from it (issue #267). `ReadCount` is the only way to obtain
@@ -247,7 +316,9 @@ StoredValueCanonicalization CanonicalStoredValue(std::span<std::byte const> valu
     PathCanon::Layout const producer { .sourceRoot = std::string { sourceRoot }, .buildTree = std::string { buildTree } };
 
     // The object blob is never a region and is never rewritten: it is machine code,
-    // and a byte sequence inside it that happens to look like a path is not one.
+    // and a byte sequence inside it that happens to look like a path is not one. The
+    // extra outputs are the same kind of thing and pass through the same way, decoded
+    // and re-encoded byte for byte.
     for (auto& region: decoded->textRegions)
         region.bytes = PathCanon::CanonicalizeRegion(region.bytes, region.grammar, producer);
 

@@ -57,6 +57,7 @@
 #include "DependencyProbe.hpp"
 #include "DirectManifest.hpp"
 #include "Dispatch.hpp"
+#include "ExtraOutputs.hpp"
 #include "FileBytes.hpp"
 #include "HitVerification.hpp"
 #include "IProcessRunner.hpp"
@@ -1301,17 +1302,72 @@ void AddQueued(std::optional<std::uint64_t>& total, std::optional<std::uint64_t>
     if (!served.has_value())
         return { .verdict = Cc::HitVerdict::Inconclusive, .comparison = std::nullopt, .detail = {} };
 
-    // Beside the object rather than in the system temp directory: the build already
+    // Every file the hit wrote, the ones beside the object FIRST and the object LAST, so a
+    // put-back commits in the order a restore does (`RestoreOutputs`). The compiles below
+    // rewrite them all at once, and the build must end with a set from ONE compile: gcov's
+    // notes carry the stamp of the object they were compiled with (#1796), so putting back
+    // the served object alone would leave it beside a fresh compile's `.gcno`. Only the
+    // object is COMPARED -- the notes are what the comparison is not about, and gcc's carry
+    // a stamp drawn at random, so a gcc coverage hit verifies as a compiler that does not
+    // reproduce itself, which is the truth about it.
+    std::vector<std::filesystem::path> outputs;
+    for (auto const& file: Cc::ExtraOutputFilesOf(cmd))
+    {
+        auto path = Pace::PathFromNarrowText(file.path);
+        if (!path.has_value())
+            return { .verdict = Cc::HitVerdict::Inconclusive, .comparison = std::nullopt, .detail = {} };
+        outputs.emplace_back(std::move(*path));
+    }
+    outputs.emplace_back(*served);
+
+    // Beside each file rather than in the system temp directory: the build already
     // writes here, so it is writable and on the same filesystem, and a rename or a
     // copy cannot cross a device. A plain copy rather than `WriteFileAtomically`: the
     // aside is scratch nobody reads while it is written, its error is checked, and a
-    // failure is Inconclusive without touching the build's object, so the one-writer
+    // failure is Inconclusive without touching the build's files, so the one-writer
     // rule does not reach it.
-    auto const aside = std::filesystem::path { *served }.concat(".pace-verify");
+    auto const besideAll = [&outputs](std::string_view suffix) {
+        std::vector<std::filesystem::path> copies;
+        copies.reserve(outputs.size());
+        for (auto const& output: outputs)
+            copies.push_back(std::filesystem::path { output }.concat(suffix));
+        return copies;
+    };
+    auto const removeAll = [](std::span<std::filesystem::path const> copies) {
+        std::error_code ignored;
+        for (auto const& copy: copies)
+            std::filesystem::remove(copy, ignored);
+    };
+    auto const pairedWith = [&outputs](std::span<std::filesystem::path const> copies) {
+        std::vector<Cc::SetAside> pairs;
+        pairs.reserve(outputs.size());
+        for (auto const i: std::views::iota(std::size_t { 0 }, outputs.size()))
+            pairs.push_back(Cc::SetAside { .aside = copies[i], .served = outputs[i] });
+        return pairs;
+    };
+    auto const copyAll = [&outputs, &removeAll](std::span<std::filesystem::path const> copies) {
+        std::error_code ec;
+        for (auto const i: std::views::iota(std::size_t { 0 }, outputs.size()))
+        {
+            std::filesystem::copy_file(outputs[i], copies[i], std::filesystem::copy_options::overwrite_existing, ec);
+            if (ec)
+            {
+                removeAll(copies);
+                return false;
+            }
+        }
+        return true;
+    };
+    // Each put back in order (`RestoreServedOutputs`); the first that fails keeps its own copy
+    // and names it, and nothing after it is put back -- the object last, as ever.
+    auto const putBackAll = [&pairedWith](std::span<std::filesystem::path const> copies) {
+        auto const files = Cc::MakeDiskFiles();
+        return Cc::RestoreServedOutputs(pairedWith(copies), *files);
+    };
 
-    std::error_code ec;
-    std::filesystem::copy_file(*served, aside, std::filesystem::copy_options::overwrite_existing, ec);
-    if (ec)
+    auto const asides = besideAll(".pace-verify");
+    auto const& aside = asides.back();
+    if (!copyAll(asides))
         return { .verdict = Cc::HitVerdict::Inconclusive, .comparison = std::nullopt, .detail = {} };
 
     // The compiler's own streams are DISCARDED. It has already been served a hit, so
@@ -1323,10 +1379,9 @@ void AddQueued(std::optional<std::uint64_t>& total, std::optional<std::uint64_t>
     {
         // The fresh compile failed, which says nothing about the cached object -- and
         // may well have left no output at all. Put back what the hit served, so a
-        // failed verification never costs the build its object; and the aside, the only
-        // good copy, goes only once the put-back is confirmed.
-        auto const files = Cc::MakeDiskFiles();
-        auto restored = Cc::RestoreServedObject(aside, *served, *files);
+        // failed verification never costs the build its object; and each aside, the only
+        // good copy, goes only once its put-back is confirmed.
+        auto restored = putBackAll(asides);
         // Put back cleanly: the compile's failure is the finding, and a source this compiler
         // rejects did not produce the object served (#1707). A put-back that failed keeps its
         // own inconclusive answer, which says where the served object went.
@@ -1338,7 +1393,7 @@ void AddQueued(std::optional<std::uint64_t>& total, std::optional<std::uint64_t>
     }
 
     auto comparison = Cc::CompareObjectFiles(aside, *served, namesCheckout);
-    std::filesystem::remove(aside, ec);
+    removeAll(asides);
 
     // A difference is only evidence against the cache if the compiler reproduces ITSELF
     // (#1758): cl 19.51 does not always, and 30 of ~380 verified hits read WRONG OBJECT for
@@ -1346,9 +1401,9 @@ void AddQueued(std::optional<std::uint64_t>& total, std::optional<std::uint64_t>
     // only on a mismatch, which is the rare and expensive answer anyway.
     if (comparison.verdict == Cc::HitVerdict::Mismatched)
     {
-        auto const firstFresh = std::filesystem::path { *served }.concat(".pace-verify-fresh");
-        std::filesystem::copy_file(*served, firstFresh, std::filesystem::copy_options::overwrite_existing, ec);
-        if (!ec)
+        auto const firstFreshAll = besideAll(".pace-verify-fresh");
+        auto const& firstFresh = firstFreshAll.back();
+        if (copyAll(firstFreshAll))
         {
             // No checkout witness for this comparison: both objects were compiled HERE, so
             // whose paths they carry is not a question, and "the cached object names this
@@ -1358,14 +1413,14 @@ void AddQueued(std::optional<std::uint64_t>& total, std::optional<std::uint64_t>
                                                  Cc::CompareObjectFiles(firstFresh, *served, Cc::CheckoutWitness {}));
             else
             {
-                // The second compile failed and may have left anything at the output path, so
-                // the first fresh object -- the one this build was going to use -- goes back.
-                // The mismatch stands: a second compile that did not complete settles nothing.
-                auto const files = Cc::MakeDiskFiles();
-                if (auto restored = Cc::RestoreServedObject(firstFresh, *served, *files); !restored.detail.empty())
+                // The second compile failed and may have left anything at the output paths, so
+                // the first fresh object -- the one this build was going to use -- goes back,
+                // with the notes it was compiled with. The mismatch stands: a second compile
+                // that did not complete settles nothing.
+                if (auto restored = putBackAll(firstFreshAll); !restored.detail.empty())
                     return restored;
             }
-            std::filesystem::remove(firstFresh, ec);
+            removeAll(firstFreshAll);
         }
     }
     return comparison;
@@ -1443,7 +1498,8 @@ void ReportVerification(InvocationRecord const& record, Cc::HitComparison const&
 }
 
 /// Restore the files a compile the launcher did not run would have written: the depfile,
-/// when the build names one, FIRST and the object LAST (`Cc::RestoreOutputs`).
+/// when the build names one, and every file beside the object (`Cc::PlaceExtraOutputs`)
+/// FIRST, and the object LAST (`Cc::RestoreOutputs`).
 ///
 /// Through `WriteFileAtomically` because no compiler wrote them: a direct write interrupted
 /// by a kill or a full disk left a PREFIX under a fresh timestamp, which the build system
@@ -1451,17 +1507,21 @@ void ReportVerification(InvocationRecord const& record, Cc::HitComparison const&
 /// @param cmd The compile command: where the object and the depfile go.
 /// @param object The object's bytes.
 /// @param depFileText The depfile's text; ignored when the build names no depfile.
+/// @param extras The files beside the object, already placed; empty for none.
 /// @return Nothing, or which file failed.
 [[nodiscard]] std::expected<void, Cc::RestoreFailure> RestoreCompileOutputs(Cc::ParsedCommand const& cmd,
                                                                             std::span<std::byte const> object,
-                                                                            std::string_view depFileText)
+                                                                            std::string_view depFileText,
+                                                                            std::span<Cc::SideFile const> extras)
 {
-    std::optional<Cc::RestoredFile> depfile;
+    std::vector<Cc::SideFile> sides;
     if (!cmd.depPath.empty())
-        depfile = Cc::RestoredFile { .path = std::filesystem::path { cmd.depPath },
-                                     .bytes = std::as_bytes(std::span { depFileText }) };
+        sides.push_back(Cc::SideFile { .role = Cc::OutputRole::DependencyRecord,
+                                       .file = Cc::RestoredFile { .path = std::filesystem::path { cmd.depPath },
+                                                                  .bytes = std::as_bytes(std::span { depFileText }) } });
+    sides.insert(sides.end(), extras.begin(), extras.end());
     return Cc::RestoreOutputs(
-        Cc::RestoredFile { .path = cmd.objPath, .bytes = object }, depfile, Cc::CurrentProcessId(), OutputFiles());
+        Cc::RestoredFile { .path = cmd.objPath, .bytes = object }, sides, Cc::CurrentProcessId(), OutputFiles());
 }
 
 /// The deadlines this invocation runs a dispatch under.
@@ -2108,6 +2168,17 @@ struct MaterializedHit
         return NotMaterialized(HitDisposition::Stale);
     }
 
+    // And the files beside the object, asked of the same moment for the same reason: a
+    // coverage compile's `.gcno` carries the stamp of the object it was compiled with, so a
+    // value without it -- or carrying one this compile does not write -- is no hit (#1796).
+    auto const wantedExtras = Cc::ExtraOutputFilesOf(cmd);
+    auto const placedExtras = Cc::PlaceExtraOutputs(wantedExtras, decoded.extraOutputs);
+    if (!placedExtras.has_value())
+    {
+        Note(record.verbose, std::format("STALE HIT ({}); recompiling", placedExtras.error()));
+        return NotMaterialized(HitDisposition::Stale);
+    }
+
     if (auto const missing = Cc::MissingReplayedDependency(assertions, layout, workingDirectory); missing.has_value())
     {
         // Named rather than merely counted: "why does this TU never cache" is
@@ -2123,20 +2194,30 @@ struct MaterializedHit
     // earlier build. `ReproducesDepFile` above made sure there is one when it is named.
     auto const depFileText = localized.size() > DepFileRegionIndex ? std::string_view { localized[DepFileRegionIndex].bytes }
                                                                    : std::string_view {};
-    if (auto const restored = RestoreCompileOutputs(cmd, decoded.objectBlob, depFileText); !restored.has_value())
+    if (auto const restored = RestoreCompileOutputs(cmd, decoded.objectBlob, depFileText, *placedExtras);
+        !restored.has_value())
     {
         // Named, with what it means, because the two mean different things: an object
-        // this machine cannot write is a cache it cannot use, while a depfile is this
-        // build's own output location refusing one file -- the entry is fine, the object
-        // was not touched (it is written last), and this compiles as a miss would.
+        // this machine cannot write is a cache it cannot use, while a depfile -- or the
+        // coverage notes, the other file written before it -- is this build's own output
+        // location refusing one file: the entry is fine, the object was not touched (it is
+        // written last), and this compiles as a miss would.
         auto const role = restored.error().role;
         auto const disposition =
             role == Cc::OutputRole::Object ? HitDisposition::ObjectUnwritable : HitDisposition::DepFileUnwritable;
+        // The disposition's reason names the depfile, the file it was first written for; the
+        // notes share its meaning and say so in their own words.
+        std::string const meaning =
+            role == Cc::OutputRole::CoverageNotes
+                ? std::string { "the coverage notes this build writes could not be written here; the cached entry is "
+                                "fine and the object was left as it was, so this compiles as a miss would" }
+                : std::string { Cc::CacheActionReason(
+                      Cc::ObserveFetch(Cc::CacheOutcomeKind::Hit, true, true, disposition)) };
         Note(record.verbose,
              std::format("could not restore the {} ({} failed): {}",
                          Cc::OutputRoleName(role),
                          Cc::AtomicWriteStepName(restored.error().step),
-                         Cc::CacheActionReason(Cc::ObserveFetch(Cc::CacheOutcomeKind::Hit, true, true, disposition))));
+                         meaning));
         return NotMaterialized(disposition);
     }
 
@@ -2231,7 +2312,7 @@ struct MaterializedHit
         != HitDisposition::Served)
         return std::nullopt;
 
-    record.valueBytes = decoded->objectBlob.size();
+    record.valueBytes = Cc::RestoredValueBytes(*decoded);
     return FinishServedHit(record, cfg, cmd, argv, key, fetched, checkout);
 }
 
@@ -2604,7 +2685,7 @@ void NoteNoManifest(InvocationRecord const& record, std::string_view reason)
                                        InvocationRecord& record,
                                        Config const& cfg,
                                        std::string const& key,
-                                       std::span<std::byte const> object,
+                                       CompileValue const& value,
                                        std::span<std::byte const> encoded,
                                        Cc::CheckoutRoots const& checkout,
                                        std::optional<Cc::CheckoutParts> const& metMarker)
@@ -2620,7 +2701,10 @@ void NoteNoManifest(InvocationRecord const& record, std::string_view reason)
     //
     // The marker is stored FIRST: between the two stores, a reader in another checkout
     // then misses rather than being served whatever the portable key held before.
-    auto const plan = Cc::PlanStore(key, object, checkout, metMarker);
+    //
+    // And off every file stored beside it (`ScanStoredValue`): gcov's notes name the working
+    // directory and the source even where the object names neither (#1796).
+    auto const plan = Cc::PlanStore(key, value, checkout, metMarker);
     if (plan.markerKey.has_value())
     {
         Note(record.verbose,
@@ -3229,7 +3313,9 @@ void RecordPlanRefusal(InvocationRecord& record, PlanRefusal const& refusal)
     auto const depFileText =
         cmd.depPath.empty() ? std::string {}
                             : Cc::RenderDepFile(depRules.targets, dependencyPaths, depRules.phonyPerDependency, cmd.source);
-    if (auto const restored = RestoreCompileOutputs(cmd, outcome.object, depFileText); !restored.has_value())
+    // No file beside the object: a compile that writes one is never dispatched
+    // (`RemoteCompileArgs`), since a worker returns the object alone.
+    if (auto const restored = RestoreCompileOutputs(cmd, outcome.object, depFileText, {}); !restored.has_value())
         return restored.error().role == Cc::OutputRole::Object
                    ? DeclineDispatch(record,
                                      Discarded("the dispatched object could not be written"),
@@ -3520,6 +3606,10 @@ struct CachedCompile
     // A hit the FETCH found and refused as stale, so the compile that follows is the repair of an
     // entry rather than a cold miss, and its record says so (#1707).
     bool staleHit { false };
+    // Whether the files this compile writes beside its object were emptied before it ran
+    // (`Cc::ClearExtraOutputs`), which is what makes the ones read back after it its own (#1796).
+    // Set by the LOCAL compile only: one dispatched never writes such a file here.
+    bool extrasCleared { false };
 
     /// @param result What `RunCached` returns.
     /// @return A step that settled the invocation with @p result.
@@ -3865,7 +3955,7 @@ FetchStep CachedCompile::ServeHit(Cc::CacheOutcome const& outcome)
 
         if (!Cc::CompilesForReal(action))
         {
-            record.valueBytes = decoded->objectBlob.size();
+            record.valueBytes = Cc::RestoredValueBytes(*decoded);
             record.cacheMs = MsSince(cacheStarted);
 
             // Backfill the direct-mode manifest from the hit we just served.
@@ -4124,6 +4214,20 @@ int CachedCompile::FinishMiss(Cc::CompileRun& run, bool& stored)
 
     CompileValue value;
     value.objectBlob = *objectBytes;
+
+    // The files beside the object, read back as the object is (#1796) -- and only when their
+    // paths were emptied before THIS compile ran (`compileLocal`), so what is read is the
+    // compile's own and never an earlier build's leftover. One the compile was asked for and
+    // did not write is a compile whose output this launcher does not understand, so nothing is
+    // cached: a value without it would be a hit that restores the object alone.
+    auto extras = Cc::ReadBackExtraOutputs(Cc::ExtraOutputFilesOf(cmd), extrasCleared);
+    if (!extras.has_value())
+    {
+        Note(record.verbose, std::format("{}; not caching", extras.error()));
+        return code;
+    }
+    value.extraOutputs = std::move(*extras);
+
     if (!FillTextRegions(run, value))
         return code;
 
@@ -4141,7 +4245,7 @@ int CachedCompile::FinishMiss(Cc::CompileRun& run, bool& stored)
         return code;
     }
 
-    stored = StoreCompiledObject(std::move(*permit), record, cfg, key, value.objectBlob, encoded, checkout, metMarker);
+    stored = StoreCompiledObject(std::move(*permit), record, cfg, key, value, encoded, checkout, metMarker);
     // A compile the cache did not take is not the "compiled and stored" a MISS claims (#1707).
     if (!stored && (record.outcome == Cc::Outcome::Miss || record.outcome == Cc::Outcome::Stale))
         record.outcome = Cc::Outcome::StoreFailed;
@@ -4276,7 +4380,17 @@ std::optional<int> CachedCompile::AdmitAndCompile()
             }
             return TryRemoteCompile(record, cfg, cmd, argv, key, *plan, dispatchDependencies, nullptr, {}, origin).run;
         },
-        .compileLocal = [&](Cc::LocalPlacement placement) { return RunLocalCompile(record, argv, placement); },
+        .compileLocal =
+            [&](Cc::LocalPlacement placement) {
+                // The files the compile writes beside its object, emptied first, so the store
+                // reads back only what THIS compile wrote (#1796). A path that cannot be
+                // emptied compiles all the same, and is not stored.
+                auto const cleared = Cc::ClearExtraOutputs(Cc::ExtraOutputFilesOf(cmd));
+                if (!cleared.has_value())
+                    Note(record.verbose, std::format("{}; the compile's notes will not be cached", cleared.error()));
+                extrasCleared = cleared.has_value();
+                return RunLocalCompile(record, argv, placement);
+            },
         .finish = [this](Cc::CompileRun& run, bool& stored) { return FinishMiss(run, stored); },
         .failedOpen =
             [&](std::string const& reason) { NoteAdmissionFailedOpen(record, cfg, admitMemo, admitMemoStore, reason); },

@@ -81,8 +81,15 @@ below).
   build drops the other's datagrams without a counter or a log line, so the two simply never see
   each other on a shared segment. Finish the upgrade on every machine on a segment.
 - **Consensus 5:** see [the consensus peer wire](#the-consensus-peer-wire-version-5).
-- **Every cached object misses once.** The launcher's key moved (`objkey-v7`, `manifest-v7`,
-  value generation 7). This costs one cold build per fleet and needs no step.
+- **Every cached object misses once.** The launcher's key moved (`objkey-v7`, `manifest-v7`),
+  and the stored value is generation 8: a server or launcher of generation 7 refuses a
+  generation-8 value as `foreign-value-generation`, and the reverse, so the two halves of a
+  mixed fleet do not share entries until both are upgraded. This costs one cold build per
+  fleet and needs no step.
+- **gcov coverage compiles are cached** (`--coverage`, `-coverage`, `-ftest-coverage`), with
+  their `.gcno` notes in the stored value ([#1796](https://github.com/LASTRADA-Software/pace/issues/1796)).
+  They are still compiled locally, never on a worker, and a worker of any version refuses
+  them. Nothing to do; a coverage build simply starts hitting.
 - **`pacectl live-stats` from an older build** refuses the newer layout. Upgrade the
   clients too.
 

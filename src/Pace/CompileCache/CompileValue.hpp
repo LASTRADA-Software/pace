@@ -172,7 +172,38 @@ namespace Pace
 /// Generation 6 never left the branch that introduced it, and it is retired rather than
 /// amended anyway: a frozen generation is a claim about behaviour, and a server built
 /// from that branch still stamps 6 on text it rewrites the old way. No key moves.
-inline constexpr std::uint8_t CompileValueVersion = 7;
+///
+/// **Generation 8 retires generation 7 for a FRAMING change, and no text rewrites
+/// differently** ([#1796](https://github.com/LASTRADA-Software/pace/issues/1796)). A value
+/// gains `extraOutputs` -- files a compile writes beside its object that a hit must restore
+/// with it, matched to it, from the same compile. The first and so far only kind is gcov's
+/// notes file (`ExtraOutputKind::GcovNotes`): gcc writes one random stamp into the `.gcno`
+/// AND the object, so a `.gcno` from any other compile makes the counters unreadable. One
+/// value rather than a second cache entry, because two entries can be evicted, raced and
+/// overwritten apart, and the pair is only worth anything whole.
+///
+/// The section is framed between the object and the text regions, and it is a FIELD rather
+/// than a `TextRegion`: `CanonicalStoredValue` rewrites regions and must carry a binary
+/// blob through untouched, and the regions are positional (`DepFileRegionIndex`), so a
+/// region appended for a file would have moved nothing and still been the wrong shape. A
+/// blob's paths are not canonicalized -- the launcher binds such a value to its checkout
+/// at the STORE instead, scanning the object and every extra output (`PlanStore`).
+///
+/// A generation-7 build meets a generation-8 frame as trailing bytes, inside the reserved
+/// range, and refuses it as `ForeignGeneration`; a generation-8 build meets a generation-7
+/// frame the same way from the other side. **An extra-output kind is part of this byte, as
+/// a grammar is**: a kind this build does not know makes the frame MALFORMED rather than a
+/// value served without the file, and a node tier stores what is malformed VERBATIM -- so a
+/// new kind is a generation bump, which `CompileValue_test` asks of the decoder.
+///
+/// **No `objkey-v*` or `manifest-v*` moves with it**, by the argument the generation-5
+/// paragraph above writes down. The key is unchanged and no input maps to a different right
+/// object: a coverage compile was never stored before this generation, so its key holds
+/// nothing either generation wrote, and every other compile's object is the same bytes. And
+/// both lookups fail CLOSED: a generation-7 value under an unchanged key, reached directly or
+/// through a direct-mode manifest, decodes through `DecodeCompileValue`, is refused as
+/// `ForeignGeneration`, and costs one miss that re-stores it.
+inline constexpr std::uint8_t CompileValueVersion = 8;
 
 /// Where the generation sits in an encoded value: its leading byte.
 ///
@@ -242,20 +273,56 @@ struct TextRegion
     std::string bytes;          ///< The captured text (canonical form once stored).
 };
 
-/// The structured value of a cached compile result: the untouched object blob
-/// plus zero or more tagged text regions. This is the shape the STORE frame
-/// carries and the canonical form the FETCH reply returns.
+/// What a file a compile writes beside its object IS, as a stored value tags it.
+///
+/// **Persisted**: the tag is a byte of every stored value that carries one, so each
+/// enumerator states its value and a renumbering is a generation bump. Zero names no kind,
+/// so a zero-filled frame is not mistaken for one. Adding a kind is a generation bump too,
+/// for the reason `CompileValueVersion`'s generation-8 paragraph gives.
+enum class ExtraOutputKind : std::uint8_t
+{
+    /// gcov's notes file (`.gcno`), written by `--coverage`, `-coverage` and `-ftest-coverage`.
+    /// It shares a random stamp with the object, so it is only usable beside the object it
+    /// was compiled with.
+    GcovNotes = 1,
+};
+
+/// What a diagnostic calls an extra output of @p kind.
+/// @param kind A kind this build knows.
+/// @return Its name, e.g. `coverage notes`.
+[[nodiscard]] std::string_view ExtraOutputKindName(ExtraOutputKind kind) noexcept;
+
+/// One file a compile wrote beside its object, which a hit restores with it. Binary,
+/// like the object, and never rewritten: no server canonicalizes it.
+struct ExtraOutput
+{
+    ExtraOutputKind kind { ExtraOutputKind::GcovNotes }; ///< Which file this is.
+    std::vector<std::byte> bytes;                        ///< Its bytes, stored verbatim.
+
+    /// @return Whether both are the same kind with the same bytes.
+    [[nodiscard]] bool operator==(ExtraOutput const&) const = default;
+};
+
+/// The structured value of a cached compile result: the untouched object blob,
+/// the untouched files the compile wrote beside it, and zero or more tagged text
+/// regions. This is the shape the STORE frame carries and the canonical form the
+/// FETCH reply returns.
 struct CompileValue
 {
     std::vector<std::byte> objectBlob;   ///< Binary object file; stored verbatim, never rewritten.
     std::vector<TextRegion> textRegions; ///< Captured text streams, path-canonicalized on store.
+    /// Files written beside the object, at most one per kind; stored verbatim, never rewritten.
+    std::vector<ExtraOutput> extraOutputs;
 };
 
 /// Serialize a CompileValue to its on-the-wire / stored byte form.
 ///
 /// Layout (all integers big-endian, matching the project's wire helpers):
-/// `[u8 CompileValueVersion][u32 objectLen][object bytes][u32 regionCount]`
-/// then per region `[u8 grammar][u32 textLen][text bytes]`.
+/// `[u8 CompileValueVersion][u32 objectLen][object bytes][u32 extraCount]`
+/// then per extra output `[u8 kind][u32 len][bytes]`, then `[u32 regionCount]`
+/// and per region `[u8 grammar][u32 textLen][text bytes]`. The extra outputs sit
+/// BEFORE the regions so the region count is still bounded by exactly the bytes
+/// the regions occupy.
 /// @param value The value to encode.
 /// @return The encoded bytes.
 [[nodiscard]] std::vector<std::byte> EncodeCompileValue(CompileValue const& value);
@@ -266,8 +333,9 @@ struct CompileValue
 /// @param bytes The encoded input.
 /// @return The decoded value; `ProtocolError(UnsupportedFeature)` when the leading
 ///         byte names a generation other than `CompileValueVersion`; or
-///         `ProtocolError(MalformedFrame)` on any overrun, unknown grammar tag or
-///         trailing byte.
+///         `ProtocolError(MalformedFrame)` on any overrun, unknown grammar tag,
+///         unknown or repeated extra-output kind, or trailing byte. A value carrying a
+///         file this build does not know is refused whole, never served without it.
 ///
 /// The two error codes are not interchangeable and the split is the whole point of
 /// `CanonicalizationOutcome` below: damaged bytes and a value written by another
