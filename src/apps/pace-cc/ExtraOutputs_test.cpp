@@ -139,3 +139,55 @@ TEST_CASE("A hit's restored bytes count the files beside the object", "[launcher
     value.extraOutputs.push_back({ .kind = ExtraOutputKind::GcovNotes, .bytes = BytesOf("NOTES") });
     CHECK(RestoredValueBytes(value) == 11);
 }
+
+namespace
+{
+/// @return A parsed clang module interface unit, with coverage, compiled into `obj/m.cppm.o`
+///         -- the line that writes BOTH kinds of file beside its object.
+[[nodiscard]] ParsedCommand CoveredInterfaceUnit()
+{
+    std::vector<std::string> const argv { "clang++", "--coverage", "-c",          "-fmodule-output=obj/m.pcm",
+                                          "m.cppm",  "-o",         "obj/m.cppm.o" };
+    return ParseCommand(argv, SlashArguments::MayNameAPath);
+}
+} // namespace
+
+TEST_CASE("A module interface unit writes its BMI beside the object, in table order", "[launcher][1796]")
+{
+    auto const files = ExtraOutputFilesOf(CoveredInterfaceUnit());
+    REQUIRE(files.size() == 2);
+    CHECK(files[0].kind == ExtraOutputKind::GcovNotes);
+    CHECK(files[0].path == "obj/m.cppm.gcno");
+    CHECK(files[1].kind == ExtraOutputKind::ClangModuleInterface);
+    CHECK(files[1].role == OutputRole::ModuleInterface);
+    CHECK(files[1].path == "obj/m.pcm");
+    CHECK(OutputRoleName(OutputRole::ModuleInterface) == "module interface (BMI)");
+}
+
+TEST_CASE("An interface unit's value without its BMI is a stale hit, never an object alone", "[launcher][1796]")
+{
+    // The value a generation-8 launcher stored for a `-x c++-module` line it cached without
+    // the BMI, or one a foreign producer planted: an importer would read whatever `.pcm` is
+    // at the path, from another compile.
+    auto const wanted = ExtraOutputFilesOf(CoveredInterfaceUnit());
+    auto const notesOnly = std::to_array<ExtraOutput>({ { .kind = ExtraOutputKind::GcovNotes, .bytes = BytesOf("NOTES") } });
+    auto const lacking = PlaceExtraOutputs(wanted, notesOnly);
+    REQUIRE_FALSE(lacking.has_value());
+    CHECK(lacking.error() == "the cached value lacks the module interface (BMI) this compile writes beside its object");
+
+    auto const both = std::to_array<ExtraOutput>({
+        { .kind = ExtraOutputKind::ClangModuleInterface, .bytes = BytesOf("CPCH") },
+        { .kind = ExtraOutputKind::GcovNotes, .bytes = BytesOf("NOTES") },
+    });
+    auto const placed = PlaceExtraOutputs(wanted, both);
+    REQUIRE(placed.has_value());
+    REQUIRE(placed->size() == 2);
+    CHECK(placed->at(1).role == OutputRole::ModuleInterface);
+    CHECK(placed->at(1).file.path == std::filesystem::path { "obj/m.pcm" });
+    CHECK(placed->at(1).file.bytes.size() == 4);
+
+    // And a BMI beside a compile that writes none has nowhere to go.
+    auto const stray = PlaceExtraOutputs(ExtraOutputFilesOf(CoverageCompile()), both);
+    REQUIRE_FALSE(stray.has_value());
+    CHECK(stray.error() == "the cached value carries module interface (BMI) this compile does not write");
+}

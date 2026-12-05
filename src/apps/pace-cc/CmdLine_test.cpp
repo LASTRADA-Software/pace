@@ -3007,6 +3007,164 @@ TEST_CASE("A coverage compile is never dispatched", "[cmdline][1796]")
     CHECK(RemoteCompileArgs(Parse(plain), plain, {}).has_value());
 }
 
+TEST_CASE("A clang module interface unit is cached, and names the BMI a hit restores", "[cmdline][1796]")
+{
+    // What CMake 4.3 hands clang 22 for an interface unit, its `@modmap` expanded: the value
+    // carries the BMI beside the object, so the line is cacheable and names the file.
+    auto const cmake = Parse({ "clang++",
+                               "-std=c++20",
+                               "-MD",
+                               "-MT",
+                               "CMakeFiles/app.dir/m.cppm.o",
+                               "-MF",
+                               "CMakeFiles/app.dir/m.cppm.o.d",
+                               "-x",
+                               "c++-module",
+                               "-fmodule-output=CMakeFiles/app.dir/m.pcm",
+                               "-o",
+                               "CMakeFiles/app.dir/m.cppm.o",
+                               "-c",
+                               "/src/m.cppm" });
+    CHECK(cmake.ParsedOk());
+    CHECK_FALSE(cmake.sideArtefact);
+    CHECK(cmake.uncacheable.empty());
+    CHECK(cmake.bmiPath == "CMakeFiles/app.dir/m.pcm");
+
+    // A bare `-fmodule-output` puts it beside the object, for every extension clang compiles
+    // as an interface unit and for any source `-x c++-module` makes one.
+    struct Row
+    {
+        std::vector<std::string> argv;
+        std::string_view bmi;
+    };
+    for (auto const& row: std::to_array<Row>({
+             { .argv = { "clang++", "-c", "-fmodule-output", "m.cppm", "-o", "d/m.cppm.o" }, .bmi = "d/m.cppm.pcm" },
+             { .argv = { "clang++", "-c", "-fmodule-output", "m.ccm", "-o", "d/m.o" }, .bmi = "d/m.pcm" },
+             { .argv = { "clang++", "-c", "-fmodule-output", "m.cxxm", "-o", "m" }, .bmi = "m.pcm" },
+             { .argv = { "clang-22", "-c", "-fmodule-output", "m.c++m", "-o", "m.o" }, .bmi = "m.pcm" },
+             { .argv = { "clang++", "-c", "-x", "c++-module", "m.cpp", "-fmodule-output", "-o", "m.o" }, .bmi = "m.pcm" },
+             { .argv = { "clang++", "-c", "-xc++-module", "m.ixx", "-fmodule-output", "-o", "m.o" }, .bmi = "m.pcm" },
+             // `-x none` hands the choice back to the extension.
+             { .argv = { "clang++", "-c", "-x", "c", "-x", "none", "m.cppm", "-fmodule-output", "-o", "m.o" },
+               .bmi = "m.pcm" },
+             // A joined spelling wins over a bare one wherever either stands, and the last
+             // joined one wins -- measured with clang 22.
+             { .argv = { "clang++", "-c", "-fmodule-output=a.pcm", "-fmodule-output", "m.cppm", "-o", "m.o" },
+               .bmi = "a.pcm" },
+             { .argv = { "clang++", "-c", "-fmodule-output", "-fmodule-output=a.pcm", "m.cppm", "-o", "m.o" },
+               .bmi = "a.pcm" },
+             { .argv = { "clang++", "-c", "-fmodule-output=a.pcm", "-fmodule-output=b.pcm", "m.cppm", "-o", "m.o" },
+               .bmi = "b.pcm" },
+         }))
+    {
+        INFO(row.argv[0] << " ... " << row.argv[3] << " " << row.argv[4]);
+        auto const cmd = Parse(row.argv);
+        CHECK(cmd.ParsedOk());
+        CHECK_FALSE(cmd.sideArtefact);
+        CHECK(cmd.bmiPath == row.bmi);
+    }
+}
+
+TEST_CASE("The BMI beside an object is named from the object path's last extension", "[cmdline][1796]")
+{
+    // clang 22's bare `-fmodule-output`, measured: the rule the coverage notes follow.
+    CHECK(ModuleInterfacePathFor("d/m.cppm.o") == std::optional<std::string> { "d/m.cppm.pcm" });
+    CHECK(ModuleInterfacePathFor("m.o") == std::optional<std::string> { "m.pcm" });
+    CHECK(ModuleInterfacePathFor("m") == std::optional<std::string> { "m.pcm" });
+    CHECK(ModuleInterfacePathFor("d.dir/m") == std::optional<std::string> { "d.dir/m.pcm" });
+    CHECK_FALSE(ModuleInterfacePathFor("d/.x").has_value());
+}
+
+TEST_CASE("A module interface unit whose BMI a hit could not place is not cached", "[cmdline][1796]")
+{
+    struct Row
+    {
+        std::vector<std::string> argv;
+        std::string_view because; ///< Part of the reason, or empty for a side-artefact refusal.
+    };
+    for (auto const& row: std::to_array<Row>({
+             // No `-fmodule-output`: clang 22 writes the BMI only under reduced BMIs.
+             { .argv = { "clang++", "-c", "m.cppm", "-o", "m.o" }, .because = "without -fmodule-output" },
+             { .argv = { "clang++", "-c", "-x", "c++-module", "m.cpp", "-o", "m.o" }, .because = "without -fmodule-output" },
+             { .argv = { "clang++", "-c", "-fmodule-output=", "m.cppm", "-o", "m.o" }, .because = "names no file" },
+             { .argv = { "clang++", "-c", "-fmodule-output", "m.cppm", "-o", "d/.x" }, .because = "dotfile" },
+             // A BMI-only compile writes no object at all.
+             { .argv = { "clang++", "--precompile", "m.cppm", "-fmodule-output", "-o", "m.pcm" }, .because = {} },
+             { .argv = { "clang++", "-c", "--precompile", "m.cppm", "-o", "m.pcm" }, .because = {} },
+             // Not an interface unit to clang, so its module output is a side artefact as before:
+             // `.ixx` is no clang extension, `-x c++` overrides `.cppm`, and an `-x` after the
+             // source does not reach it.
+             { .argv = { "clang++", "-c", "-fmodule-output", "m.ixx", "-o", "m.o" }, .because = {} },
+             { .argv = { "clang++", "-c", "-x", "c++", "m.cppm", "-fmodule-output", "-o", "m.o" }, .because = {} },
+             { .argv = { "clang++", "-c", "m.cpp", "-x", "c++-module", "-fmodule-output", "-o", "m.o" }, .because = {} },
+             { .argv = { "clang++", "-c", "-fmodule-output=a.pcm", "a.cpp", "-o", "a.o" }, .because = {} },
+         }))
+    {
+        auto const cmd = Parse(row.argv);
+        INFO(DescribeNotCacheable(cmd));
+        CHECK_FALSE(cmd.ParsedOk());
+        CHECK(cmd.bmiPath.empty());
+        if (row.because.empty())
+            CHECK(cmd.sideArtefact);
+        else
+            CHECK(DescribeNotCacheable(cmd).contains(row.because));
+    }
+}
+
+TEST_CASE("A module interface unit that also reads a BMI stays refused for it", "[cmdline][1796][1802]")
+{
+    // An interface that imports another module carries `-fmodule-file=` (#1802): it writes
+    // a BMI the value can carry and reads one the key cannot see, and the read decides.
+    for (auto const* reads: { "-fmodule-file=other=o.pcm", "-fprebuilt-module-path=pcms", "-fmodules" })
+    {
+        INFO(reads);
+        auto const cmd = Parse({ "clang++", "-c", reads, "-fmodule-output=m.pcm", "m.cppm", "-o", "m.o" });
+        CHECK_FALSE(cmd.ParsedOk());
+        CHECK(cmd.notCacheable == NotCacheable::ReadsModuleInterface);
+    }
+}
+
+TEST_CASE("Only clang's module interface units are cached with their BMI", "[cmdline][1796]")
+{
+    // GCC writes its interface through a module mapper into `gcm.cache/`, and MSVC through
+    // `/interface` and `/ifcOutput`: neither is placed here, so both stay refused -- and a
+    // GNU driver NAMED gcc is not read as clang whatever it may turn out to be.
+    for (auto const& argv: std::to_array<std::vector<std::string>>({
+             { "g++", "-c", "-fmodule-output=m.pcm", "m.cppm", "-o", "m.o" },
+             { "c++", "-c", "-fmodule-output", "m.cppm", "-o", "m.o" },
+             { "gcc", "-c", "-x", "c++-module", "-fmodule-output=m.pcm", "m.cpp", "-o", "m.o" },
+             { "g++", "-c", "-fmodules-ts", "-x", "c++", "m.cppm", "-o", "m.o" },
+             { "cl", "/c", "/interface", "/ifcOutputm.ifc", "m.ixx", "/Fom.obj" },
+             { "cl", "/c", "m.ixx", "/Fom.obj" },
+             { "clang-cl", "/c", "/clang:-fmodule-output=m.pcm", "m.cppm", "/Fom.obj" },
+         }))
+    {
+        INFO(argv.front() << " " << argv[2]);
+        auto const cmd = Parse(argv);
+        CHECK_FALSE(cmd.ParsedOk());
+        CHECK(cmd.bmiPath.empty());
+    }
+}
+
+TEST_CASE("A module interface unit cached with its BMI is never dispatched", "[cmdline][1796]")
+{
+    // A worker returns the object alone, so the BMI would be missing or another build's.
+    std::vector<std::string> const argv { "clang++", "-c", "-fmodule-output=m.pcm", "m.cppm", "-o", "m.o" };
+    auto const cmd = Parse(argv);
+    REQUIRE(cmd.ParsedOk());
+    auto const remote = RemoteCompileArgs(cmd, argv, {});
+    REQUIRE_FALSE(remote.has_value());
+    CHECK(remote.error().contains("BMI"));
+}
+
+TEST_CASE("Only a clang banner is evidence of clang", "[cmdline][1796]")
+{
+    CHECK(IsClangBanner("clang version 22.1.8 (Fedora 22.1.8-4.fc44)"));
+    CHECK(IsClangBanner("Apple clang version 17.0.0 (clang-1700.0.13.5)"));
+    CHECK_FALSE(IsClangBanner("g++ (GCC) 16.2.1 20260819 (Red Hat 16.2.1-2)"));
+    CHECK_FALSE(IsClangBanner("clang++"));
+}
+
 TEST_CASE("A compile depending on what the key cannot see is not cached, and says why", "[cmdline][1688][1692]")
 {
     for (auto const* flag: { "-march=native",

@@ -936,6 +936,26 @@ namespace
         std::optional<bool> _testCoverage {}; ///< The last of `-ftest-coverage` / `-fno-test-coverage`.
     };
 
+    /// The object path with the last extension of its last component replaced by @p extension
+    /// -- how gcc and clang name a file they write beside the object when nothing moves it.
+    /// Measured on gcc 16 and clang 22 alike: `d/x.cpp.o` gives `d/x.cpp<ext>`, `x.o` gives
+    /// `x<ext>`, and `x` gives `x<ext>`. A dot in a directory is not an extension, which is why
+    /// the component is found first.
+    /// @param objPath The object path, as `-o` named it.
+    /// @param extension The sibling's extension, dot included.
+    /// @return The sibling's path; nothing for an object whose name is a dotfile (`.x`), where
+    ///         the drivers disagree (`.x.gcno` under gcc, `.gcno` and `.pcm` under clang).
+    [[nodiscard]] std::optional<std::string> ObjectSiblingPath(std::string_view objPath, std::string_view extension)
+    {
+        auto const slash = objPath.find_last_of("/\\");
+        auto const nameStart = slash == std::string_view::npos ? 0 : slash + 1;
+        auto const dot = objPath.find_last_of('.');
+        if (dot == nameStart && dot != std::string_view::npos)
+            return std::nullopt;
+        auto const stem = dot == std::string_view::npos || dot < nameStart ? objPath : objPath.substr(0, dot);
+        return std::format("{}{}", stem, extension);
+    }
+
     /// The reason a coverage compile whose object is a dotfile (`-o .x`) is uncacheable: gcc and
     /// clang name its notes differently, so the launcher cannot say which file a hit restores.
     constexpr std::string_view DotfileObjectNotes =
@@ -965,6 +985,160 @@ namespace
             else
                 out.uncacheable = DotfileObjectNotes;
         }
+    }
+
+    /// clang's two spellings of where a module interface unit's BMI goes: bare, beside the
+    /// object (`ModuleInterfacePathFor`), and joined, at the path it names. Measured with clang
+    /// 22: a joined one wins over a bare one wherever either stands, the last joined one wins
+    /// among several, and the separated form (`-fmodule-output x.pcm`) does not exist -- `x.pcm`
+    /// is then an input.
+    constexpr std::string_view ModuleOutputFlag = "-fmodule-output";
+    constexpr std::string_view ModuleOutputJoined = "-fmodule-output=";
+
+    /// The `-x` value under which clang compiles any input as a module interface unit, and the
+    /// one that hands the choice back to the extension.
+    constexpr std::string_view ModuleInterfaceLanguage = "c++-module";
+    constexpr std::string_view LanguageFromExtension = "none";
+
+    /// The extensions clang compiles as a module interface unit, compared case-SENSITIVELY:
+    /// measured with clang 22, `.cppm`, `.ccm`, `.cxxm` and `.c++m` write a BMI, while `.ixx`,
+    /// `.mxx` and `.CPPM` are not compiled at all (a "linker input") unless `-x` says otherwise.
+    constexpr std::array<std::string_view, 4> ClangModuleInterfaceExtensions { ".cppm", ".ccm", ".cxxm", ".c++m" };
+
+    /// Why an interface unit that names no `-fmodule-output` is uncacheable: clang 22 writes
+    /// its BMI beside the object anyway, but only under reduced BMIs (`-fno-modules-reduced-bmi`
+    /// writes none, measured), a default the line does not state -- so whether there is a file
+    /// to restore is not on the command line.
+    constexpr std::string_view ImplicitModuleOutput =
+        "a C++ module interface unit compiled without -fmodule-output writes its BMI only where this clang's "
+        "reduced-BMI default says, which the command line does not state, so a hit could not restore it";
+
+    /// Why an interface unit whose `-fmodule-output=` names nothing is uncacheable.
+    constexpr std::string_view EmptyModuleOutput =
+        "-fmodule-output= names no file, so a hit could not say where the BMI goes";
+
+    /// Why an interface unit whose object is a dotfile is uncacheable, as the notes' twin.
+    constexpr std::string_view DotfileObjectModuleInterface =
+        "the object's name is a dotfile, beside which the BMI's name is not derived, so a hit could not restore it";
+
+    /// Whether a clang line says where an interface unit's BMI goes, read argument by argument
+    /// as clang reads it: a joined `-fmodule-output=<path>` wins over a bare `-fmodule-output`
+    /// wherever it stands, and the last joined one wins. Read on clang only: gcc spells its
+    /// modules differently and stays refused by `SideArtefacts`, which still names the flag.
+    class ModuleOutputReading
+    {
+      public:
+        /// Take one argument into account.
+        /// @param arg One argument.
+        /// @param driver The driver's row.
+        /// @return True when @p arg was a module-output spelling, which `ParseCommand` then
+        ///         asks nothing else.
+        [[nodiscard]] bool Read(std::string_view arg, DriverSpec const& driver)
+        {
+            if (driver.flavor != Flavor::Clang)
+                return false;
+            if (arg.starts_with(ModuleOutputJoined))
+                _named = std::string { arg.substr(ModuleOutputJoined.size()) };
+            else if (arg != ModuleOutputFlag)
+                return false;
+            _seen = true;
+            return true;
+        }
+
+        /// @return Whether the line carries either spelling.
+        [[nodiscard]] bool Seen() const noexcept
+        {
+            return _seen;
+        }
+
+        /// @return The path the last joined spelling names, if any did.
+        [[nodiscard]] std::optional<std::string> const& Named() const noexcept
+        {
+            return _named;
+        }
+
+      private:
+        bool _seen = false;                ///< Either spelling was seen.
+        std::optional<std::string> _named; ///< The last joined spelling's value.
+    };
+
+    /// Whether clang compiles @p source as a C++20 module interface unit: the last `-x` before
+    /// it decides (`-x c++-module`, or joined `-xc++-module`), and without one -- or after
+    /// `-x none` -- its extension does (`ClangModuleInterfaceExtensions`). An `-x` after the
+    /// source has no effect on it, measured, as the GNU drivers document.
+    /// @param args The options before the end-of-options marker.
+    /// @param source The translation unit, as `ParseCommand` found it.
+    /// @return True for an interface unit.
+    [[nodiscard]] bool CompilesModuleInterface(std::span<std::string const> args, std::string_view source)
+    {
+        std::optional<std::string_view> selected;
+        for (auto const i: std::views::iota(std::size_t { 0 }, args.size()))
+        {
+            std::string_view const arg = args[i];
+            if (arg == source)
+                break;
+            if (arg == "-x" && i + 1 < args.size())
+                selected = args[i + 1];
+            else if (arg.starts_with("-x") && arg.size() > 2)
+                selected = arg.substr(2);
+        }
+        if (selected.has_value() && *selected != LanguageFromExtension)
+            return *selected == ModuleInterfaceLanguage;
+        return std::ranges::any_of(ClangModuleInterfaceExtensions,
+                                   [source](std::string_view extension) { return source.ends_with(extension); });
+    }
+
+    /// Name where a clang module interface unit writes its BMI -- the path `-fmodule-output=`
+    /// names, or beside the object under a bare `-fmodule-output` -- or refuse the line when
+    /// the launcher cannot say exactly (#1796).
+    /// @param out The parse so far, of one translation unit on a clang line; gains `bmiPath` or
+    ///        `uncacheable`.
+    /// @param moduleOutput What the line says about the BMI's path.
+    void PlaceModuleInterface(ParsedCommand& out, ModuleOutputReading const& moduleOutput)
+    {
+        if (!moduleOutput.Seen())
+            out.uncacheable = ImplicitModuleOutput;
+        else if (auto const& named = moduleOutput.Named(); named.has_value())
+        {
+            if (named->empty())
+                out.uncacheable = EmptyModuleOutput;
+            else
+                out.bmiPath = *named;
+        }
+        else if (!out.objPath.empty())
+        {
+            if (auto bmi = ModuleInterfacePathFor(out.objPath); bmi.has_value())
+                out.bmiPath = std::move(*bmi);
+            else
+                out.uncacheable = DotfileObjectModuleInterface;
+        }
+    }
+
+    /// Settle what a line's module interface unit means for the cache, once the whole line is
+    /// read: a clang interface unit's BMI is placed (`PlaceModuleInterface`), and every other
+    /// one -- by extension on any driver, by `-x c++-module` on a GNU one, or a module output
+    /// on a line that compiles no interface -- still writes a `sideArtefact`, as it did.
+    /// @param out The parse so far; gains `bmiPath`, `uncacheable` or `sideArtefact`.
+    /// @param args The arguments after the compiler.
+    /// @param driver The driver's row.
+    /// @param moduleOutput What the line says about the BMI's path.
+    /// @param sources How many translation units the line names.
+    void ResolveModuleInterface(ParsedCommand& out,
+                                std::span<std::string const> args,
+                                DriverSpec const& driver,
+                                ModuleOutputReading const& moduleOutput,
+                                std::size_t sources)
+    {
+        auto const options = args.first(out.endOfOptions.has_value() ? *out.endOfOptions - 1 : args.size());
+        bool const interfaceUnit =
+            sources == 1 && driver.family == DriverFamily::Gnu && CompilesModuleInterface(options, out.source);
+        if (interfaceUnit && driver.flavor == Flavor::Clang && out.uncacheable.empty() && !out.sideArtefact)
+            PlaceModuleInterface(out, moduleOutput);
+        if (!out.bmiPath.empty())
+            return;
+        auto const language = LanguageOfSource(out.source);
+        if (interfaceUnit || moduleOutput.Seen() || (language.has_value() && !UncacheableBecause(*language).empty()))
+            out.sideArtefact = true;
     }
 
     /// One argument through which a compile READS a C++ module interface (a BMI), and which
@@ -1833,18 +2007,16 @@ namespace
 
 std::optional<std::string> GcovNotesPathFor(std::string_view objPath)
 {
-    // The LAST extension of the last component, measured on gcc 16 and clang 22 alike:
-    // `d/x.cpp.o` gives `d/x.cpp.gcno`, `x.o` gives `x.gcno`, and `x` gives `x.gcno`. A dot in
-    // a directory is not an extension, which is why the component is found first.
-    auto const slash = objPath.find_last_of("/\\");
-    auto const nameStart = slash == std::string_view::npos ? 0 : slash + 1;
-    auto const dot = objPath.find_last_of('.');
     // A name whose only dot leads it is where the two disagree: `-o .x` writes `.x.gcno` under
     // gcc and `.gcno` under clang. Not guessed between.
-    if (dot == nameStart && dot != std::string_view::npos)
-        return std::nullopt;
-    auto const stem = dot == std::string_view::npos || dot < nameStart ? objPath : objPath.substr(0, dot);
-    return std::format("{}.gcno", stem);
+    return ObjectSiblingPath(objPath, ".gcno");
+}
+
+std::optional<std::string> ModuleInterfacePathFor(std::string_view objPath)
+{
+    // clang alone writes it, and names a dotfile's `.pcm` exactly as it names its `.gcno`
+    // (`-o d/.x` writes `d/.pcm`, measured). Refused anyway, for one rule over every sibling.
+    return ObjectSiblingPath(objPath, ".pcm");
 }
 
 bool ReadsModuleInterface(std::string_view arg, DriverSpec const& driver)
@@ -1940,7 +2112,12 @@ Flavor ClassifyCompilerFromBanner(Flavor named, std::string_view banner) noexcep
     //
     // So an unrecognised banner leaves the name-based guess standing, which is both
     // the safe direction and what this did before there was a correction at all.
-    return banner.contains(ClangBannerMarker) ? Flavor::Clang : named;
+    return IsClangBanner(banner) ? Flavor::Clang : named;
+}
+
+bool IsClangBanner(std::string_view banner) noexcept
+{
+    return banner.contains(ClangBannerMarker);
 }
 
 DriverSpec const& DriverOf(Flavor flavor)
@@ -2019,6 +2196,7 @@ ParsedCommand ParseCommand(std::span<std::string const> argv, SlashArguments sla
     bool preprocessOnly = false;
     bool requestsGnuDepFile = false;
     GcovNotesReading gcovNotes;
+    ModuleOutputReading moduleOutput;
     bool sourceThroughSelector = false;
     std::size_t sources = 0;
     std::size_t skipUntil = 0; // index the next iteration must not re-process
@@ -2093,6 +2271,10 @@ ParsedCommand ParseCommand(std::span<std::string const> argv, SlashArguments sla
         // names it: the stored value carries the notes beside the object (#1796).
         if (gcovNotes.Read(a, driver))
             continue;
+        // And the BMI a clang module interface unit writes, for the same reason (#1796); a line
+        // that turns out to compile no interface unit is refused for it after the walk.
+        if (moduleOutput.Read(a, driver))
+            continue;
 
         // Asked of every argument, and of the SOURCE too by way of its extension
         // below: a compile that also writes a BMI, a precompiled header or `cl`'s
@@ -2131,15 +2313,14 @@ ParsedCommand ParseCommand(std::span<std::string const> argv, SlashArguments sla
     // cacheable makes every such compile report a MISS and then fail to store,
     // forever, and would hand an empty path to the file writer on a hit.
     //
-    // A module interface unit reaches a compiler two ways -- as `foo.ixx`, and as
-    // `cl /interface foo.cpp` -- and both must be stepped over for one reason: what
-    // a hit reproduces is the object and the dependency record, so the BMI beside it
-    // would afterwards be missing (which fails loudly) or left from a previous build
-    // (which does not). The extension is asked of the LANGUAGE table so that the
-    // rule has one home, and the flag of `ProducesSideArtefact` above, which also
-    // covers a precompiled header.
-    if (auto const language = LanguageOfSource(out.source); language.has_value() && !UncacheableBecause(*language).empty())
-        out.sideArtefact = true;
+    // A module interface unit reaches a compiler three ways -- as `foo.cppm`, as
+    // `clang++ -x c++-module foo.cpp`, and as `cl /interface foo.cpp` -- and writes a BMI
+    // beside its object. A clang one whose BMI the launcher places exactly is cached with
+    // it (#1796); every other one is stepped over, since a hit would leave the BMI missing
+    // (which fails loudly) or from a previous build (which does not). The extension is
+    // asked of the LANGUAGE table so that the rule has one home, and `cl`'s flag of
+    // `ProducesSideArtefact` above, which also covers a precompiled header.
+    ResolveModuleInterface(out, args, driver, moduleOutput, sources);
 
     if (requestsGnuDepFile && out.depPath.empty() && out.uncacheable.empty())
         out.uncacheable = UnnamedDepFile;
@@ -2322,6 +2503,33 @@ namespace
         return flavor == Flavor::ClangCl && std::ranges::contains(ClangClObjectDebugInfo, arg);
     }
 
+    /// A file a compile is CACHED with beside its object (#1796), which a worker does not
+    /// return, and what a dispatch refusal calls it: every `ParsedCommand` field the cache's
+    /// extra-output table (`ExtraOutputs.cpp`) reads.
+    struct UndispatchedSideFile
+    {
+        std::string ParsedCommand::* path; ///< Where the compile writes it; empty when it does not.
+        std::string_view name;             ///< What the refusal calls it.
+    };
+
+    constexpr std::array UndispatchedSideFiles {
+        UndispatchedSideFile { .path = &ParsedCommand::gcnoPath, .name = "coverage notes" },
+        UndispatchedSideFile { .path = &ParsedCommand::bmiPath, .name = "a C++ module interface (BMI)" },
+    };
+
+    /// Why a compile cached with a file beside its object cannot be dispatched, if it is one.
+    /// Its own function so `RemoteCompileArgs` stays under the analyser's complexity budget.
+    /// @param cmd The parsed command.
+    /// @return The refusal, or nothing.
+    [[nodiscard]] std::optional<std::string> SideFileRefusal(ParsedCommand const& cmd)
+    {
+        auto const* const row = core::findIfOrNull(
+            UndispatchedSideFiles, [&cmd](UndispatchedSideFile const& file) { return !(cmd.*file.path).empty(); });
+        if (row == nullptr)
+            return std::nullopt;
+        return std::format("the compile writes {} beside its object, which a worker does not return", row->name);
+    }
+
     /// Why a command line writing a SHARED PDB cannot be dispatched, if it does: a second artefact,
     /// and only the object comes back. Refused on the same reasoning as a module interface unit.
     /// Its own function so `RemoteCompileArgs` stays under the analyser's complexity budget.
@@ -2366,12 +2574,11 @@ std::expected<std::vector<std::string>, std::string> RemoteCompileArgs(ParsedCom
     if (auto const* const row = ExternalInputDependence(argv, driver); row != nullptr)
         return std::unexpected(std::format("{} keeps this compile here: {}", row->spelling, row->reason));
 
-    // A coverage compile is cached with its notes file (#1796), and a worker returns the object
-    // alone -- so the `.gcno` would be missing, or another build's beside this one's stamp. Asked
-    // here, before a lease, and again by the worker, whose allowlist refuses the flag by row.
-    if (!cmd.gcnoPath.empty())
-        return std::unexpected(
-            std::string { "the compile writes coverage notes beside its object, which a worker does not return" });
+    // A compile cached with a file beside its object (#1796) -- gcov's notes, a module's BMI --
+    // gets back the object alone from a worker, so the file would be missing or another build's.
+    // Asked here, before a lease, and again by the worker, which refuses the flags by row.
+    if (auto refusal = SideFileRefusal(cmd))
+        return std::unexpected(*std::move(refusal));
 
     // Asked FIRST, before a single argument is examined: whether the job can be dispatched at
     // all, and in which language (`DispatchedLanguage`).

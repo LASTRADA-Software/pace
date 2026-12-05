@@ -29,6 +29,9 @@ namespace
     constexpr std::array ExtraOutputRows {
         ExtraOutputRow {
             .kind = ExtraOutputKind::GcovNotes, .role = OutputRole::CoverageNotes, .path = &ParsedCommand::gcnoPath },
+        ExtraOutputRow { .kind = ExtraOutputKind::ClangModuleInterface,
+                         .role = OutputRole::ModuleInterface,
+                         .path = &ParsedCommand::bmiPath },
     };
 
 } // namespace

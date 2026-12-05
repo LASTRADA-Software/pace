@@ -852,6 +852,18 @@ struct PassThroughMatch
 ///         a dotfile (`.x`), which gcc and clang name differently (`.x.gcno` and `.gcno`).
 [[nodiscard]] std::optional<std::string> GcovNotesPathFor(std::string_view objPath);
 
+/// Where clang writes the BMI of a module interface unit compiled with a bare
+/// `-fmodule-output` to the object @p objPath: the object path with the last extension of its
+/// last component replaced by `.pcm` (`d/m.cppm.o` is `d/m.cppm.pcm`, `m` is `m.pcm`), measured
+/// with clang 22 -- the rule `GcovNotesPathFor` applies, with another extension.
+///
+/// `-fmodule-output=<path>` names the file outright and wins over the bare spelling wherever
+/// either stands; that is `ParseCommand`'s reading, not this function's.
+/// @param objPath The object path, as `-o` named it.
+/// @return The BMI's path, in the same spelling; nothing for an object whose name is a dotfile
+///         (`.x`), which is refused rather than derived, as the notes are.
+[[nodiscard]] std::optional<std::string> ModuleInterfacePathFor(std::string_view objPath);
+
 /// Whether one argument makes the compile READ a C++ module interface (a BMI) -- a module's
 /// `.pcm`, `.gcm` or `.ifc` -- which the key cannot see (#1802).
 ///
@@ -931,6 +943,13 @@ struct ParsedCommand
     /// the compile writes none. A line asking for notes a hit could not find -- moved by
     /// `-fprofile-note=`, `-dumpdir` or `-dumpbase` -- is uncacheable instead.
     std::string gcnoPath;
+    /// The BMI (`.pcm`) a clang C++20 module interface unit writes, which a hit restores with
+    /// the object (#1796): `-fmodule-output=<path>`, or `ModuleInterfacePathFor` of `objPath`
+    /// under a bare `-fmodule-output`. Empty for every other compile. An interface unit whose
+    /// BMI the launcher cannot place exactly -- no `-fmodule-output` at all, an empty one, a
+    /// dotfile object -- is uncacheable instead, and one compiled by any other driver writes a
+    /// `sideArtefact`.
+    std::string bmiPath;
     /// Why a line that is otherwise a compile is not cacheable, when an argument says so
     /// (`UncacheableFlags`): it reads a file or a machine property the key cannot see, or asks
     /// for a depfile the launcher cannot name. Empty when nothing did. A reason rather than a
@@ -1031,6 +1050,14 @@ struct ParsedCommand
 /// @param banner Its version line, as `CompilerBanner` returns it.
 /// @return The corrected flavor; @p named unchanged for every driver but the pair.
 [[nodiscard]] Flavor ClassifyCompilerFromBanner(Flavor named, std::string_view banner) noexcept;
+
+/// Whether @p banner is POSITIVE evidence of a clang driver -- the marker every vendor's
+/// spelling carries, the one `ClassifyCompilerFromBanner` promotes on. What a clang module
+/// interface unit's BMI is cached on (#1796): the line was read as clang's by the driver's
+/// NAME, and its BMI is placed by clang's rules, so a driver merely named clang is not enough.
+/// @param banner A version line, as `CompilerBanner` returns it.
+/// @return True when it says clang.
+[[nodiscard]] bool IsClangBanner(std::string_view banner) noexcept;
 
 /// Whether a driver compiles every input as C++ whatever its name says -- the `++` drivers (`g++-14`,
 /// `clang++.exe`, `c++`).
