@@ -667,7 +667,7 @@ namespace
     /// and matches nothing here. It is left out rather than half-matched, because a
     /// row that fires on `-Xclang` alone would un-cache every build that passes any
     /// `-Xclang` flag at all.
-    constexpr std::array<SideArtefactFlag, 38> SideArtefacts { {
+    constexpr std::array<SideArtefactFlag, 40> SideArtefacts { {
         { .spelling = "/interface", .families = DriverFamily::Msvc },
         { .spelling = "-interface", .families = DriverFamily::Msvc },
         { .spelling = "/internalPartition", .families = DriverFamily::Msvc },
@@ -701,6 +701,14 @@ namespace
         { .spelling = "--coverage", .families = DriverFamily::Gnu },
         { .spelling = "-coverage", .families = DriverFamily::Gnu },
         { .spelling = "-ftest-coverage", .families = DriverFamily::Gnu },
+        // clang-cl takes `--coverage` and `-coverage` as clang does and writes `a.gcno` beside
+        // `a.obj` (measured, clang-cl 22), so the GNU rows' omission of the MSVC family cached
+        // the compile and a hit restored the object alone. Refused rather than admitted with
+        // its notes: where clang-cl names the notes for every `/Fo` spelling is not measured,
+        // and the value only carries a file at a path the launcher derives exactly. clang-cl
+        // ignores `-ftest-coverage`, so it is no row.
+        { .spelling = "--coverage", .families = DriverFamily::Msvc, .onlyFlavor = Flavor::ClangCl },
+        { .spelling = "-coverage", .families = DriverFamily::Msvc, .onlyFlavor = Flavor::ClangCl },
         { .spelling = "-ftime-trace", .families = DriverFamily::Gnu },
         { .spelling = "-fstack-usage", .families = DriverFamily::Gnu },
         { .spelling = "-save-temps", .families = DriverFamily::Gnu },

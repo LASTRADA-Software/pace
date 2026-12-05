@@ -794,6 +794,15 @@ TEST_CASE("A worker refuses every gcov coverage spelling by row", "[compile-job]
         CHECK_FALSE(IsAcceptableJobArgument(flag, DriverOf(Flavor::Gcc), naming));
         CHECK_FALSE(IsAcceptableJobArgument(flag, DriverOf(Flavor::Clang), naming));
     }
+    // clang-cl is where the rows are the ONLY refusal of `--coverage` and `-coverage` that is
+    // not also a side-artefact one: an MSVC-family driver strips one introducer and meets them.
+    for (auto const* flag: { "--coverage", "-coverage" })
+    {
+        INFO("clang-cl argument " << flag);
+        std::vector<std::string> const naming { std::string { flag } };
+        CHECK(FindDeniedArgument(flag, DriverFamily::Msvc) != nullptr);
+        CHECK_FALSE(IsAcceptableJobArgument(flag, DriverOf(Flavor::ClangCl), naming));
+    }
     // The control: the flag that only instruments, writing no notes, is the profile family's.
     CHECK(FindDeniedArgument("-fprofile-arcs", DriverFamily::Gnu) != nullptr);
     CHECK(FindDeniedArgument("-O2", DriverFamily::Gnu) == nullptr);

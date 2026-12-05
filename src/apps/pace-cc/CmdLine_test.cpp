@@ -2876,6 +2876,25 @@ TEST_CASE("Coverage spellings a hit cannot restore stay side-artefact compiles",
     CHECK(passed.gcnoPath.empty());
 }
 
+TEST_CASE("clang-cl's coverage flags write notes beside the object, and are not cached", "[cmdline]")
+{
+    // `clang-cl --coverage /c a.cpp /Foa.obj` writes `a.gcno` (measured, clang-cl 22), and the
+    // GNU-only rows let the line through: a hit restored `a.obj` without its notes.
+    for (auto const* flag: { "--coverage", "-coverage" })
+    {
+        INFO(flag);
+        auto const cmd = Parse({ "clang-cl", "/c", flag, "a.cpp", "/Foa.obj" });
+        CHECK(cmd.sideArtefact);
+        CHECK_FALSE(cmd.ParsedOk());
+        CHECK(cmd.gcnoPath.empty());
+        CHECK(ProducesSideArtefact(flag, DriverOf(Flavor::ClangCl)));
+    }
+    // `cl` is not clang-cl, and the spelling means nothing to it a hit cannot reproduce.
+    CHECK_FALSE(ProducesSideArtefact("-coverage", DriverOf(Flavor::Cl)));
+    // clang-cl ignores `-ftest-coverage` (measured): no notes, so nothing to refuse.
+    CHECK(Parse({ "clang-cl", "/c", "-ftest-coverage", "a.cpp", "/Foa.obj" }).ParsedOk());
+}
+
 TEST_CASE("A coverage compile is never dispatched", "[cmdline][1796]")
 {
     // A worker returns the object alone, so the notes would be missing or another build's --

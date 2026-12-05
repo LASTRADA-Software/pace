@@ -113,7 +113,9 @@ is read as the compilers read it: `-ftest-coverage` and `-fno-test-coverage` are
 last-wins, and `--coverage` writes them whatever `-fno-test-coverage` says. Before
 such a compile runs, the launcher removes any `.gcno` at the notes path, so what
 it stores is the file this compile wrote and never one an earlier build left. A coverage compile is **never distributed**: a
-worker returns the object alone. `-fprofile-arcs` alone writes no notes, and is
+worker returns the object alone. Under **clang-cl** `--coverage` and `-coverage`
+are not cached at all: clang-cl writes the notes too, and where it names them is not
+measured for every `/Fo` spelling. `-fprofile-arcs` alone writes no notes, and is
 cached as any compile is. A hit's `valueBytes` in the stats counts the notes with the object.
 
 Nor is a compile that reads a file the key cannot see: a profile
