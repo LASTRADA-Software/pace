@@ -90,27 +90,65 @@ if(NOT PACE_BUILD_TESTS)
         "measures what the test suite reaches, and there is no suite to run.")
 endif()
 
-# A compiler cache and coverage instrumentation are quietly incompatible, and
-# this project ships the launcher that makes it worst. Coverage mapping data is
-# embedded in the object file and names its sources by ABSOLUTE path, while
-# pace-cc's whole purpose is that an object built under one checkout root
-# serves a compile under another. A cache hit therefore replays a perfectly
-# correct object carrying the PRODUCER's paths, and llvm-cov then reports files
-# that do not exist on this machine -- or, where the roots happen to collide,
-# attributes coverage to the wrong tree. Nothing fails; the report is simply
-# about somebody else's checkout.
+# A compiler-cache launcher is allowed when it is pace-cc, and refused otherwise.
+# The coverage mapping embedded in each object names its sources by ABSOLUTE path,
+# so an object built in one checkout must never serve a compile in another. pace-cc
+# does not let it: the mapping is one of the sections its store-time scan cannot
+# read as bytes (`__llvm_covmap`, `.lcovmap$`, a compressed stream), so it binds
+# the object to every part of its checkout (`RootBinding.hpp`). Another checkout
+# misses and compiles its own; the same checkout -- a rebuild, a CI runner whose
+# checkout path never changes -- hits (#1796). Any other launcher has no such scan,
+# and a hit replays an object naming the checkout that produced it: nothing fails,
+# and the report is about another tree.
 #
-# The clang-coverage preset sets USE_COMPILER_CACHE=OFF so this never fires on
-# the ordinary path. It stays here because the launcher can also be imposed
-# directly with -DCMAKE_CXX_COMPILER_LAUNCHER=, which USE_COMPILER_CACHE does
-# not gate (cmake/portable/CompileCache.cmake honours a launcher the caller set).
-if(CMAKE_C_COMPILER_LAUNCHER OR CMAKE_CXX_COMPILER_LAUNCHER)
-    message(FATAL_ERROR
-        "[Coverage] ENABLE_COVERAGE cannot be combined with a compiler-cache launcher "
-        "(C='${CMAKE_C_COMPILER_LAUNCHER}', CXX='${CMAKE_CXX_COMPILER_LAUNCHER}'): a cache hit "
-        "replays an object whose embedded coverage mapping names the checkout it was built "
-        "in, so the report would describe another tree. Configure with -DUSE_COMPILER_CACHE=OFF.")
-endif()
+# The launcher can be imposed directly with -DCMAKE_CXX_COMPILER_LAUNCHER=, which
+# USE_COMPILER_CACHE does not gate (cmake/portable/CompileCache.cmake honours a
+# launcher the caller set), so the check reads the launcher itself. It may be a
+# `cmake -E env NAME=VALUE ... <program>` line, so that prefix and its settings
+# are skipped and the PROGRAM is judged: an element merely naming pace-cc -- an
+# environment value such as `CCACHE_DIR=~/.cache/pace-cc`, or an argument --
+# must not admit the ccache it is handed to.
+foreach(lang IN ITEMS C CXX)
+    set(launcher "${CMAKE_${lang}_COMPILER_LAUNCHER}")
+    if(launcher)
+        set(launcherIsPaceCc FALSE)
+        set(launcherRest ${launcher})
+        list(LENGTH launcherRest launcherLength)
+        if(launcherLength GREATER 2)
+            list(GET launcherRest 0 first)
+            list(GET launcherRest 1 second)
+            list(GET launcherRest 2 third)
+            get_filename_component(firstName "${first}" NAME_WE)
+            if(firstName STREQUAL "cmake" AND second STREQUAL "-E" AND third STREQUAL "env")
+                list(SUBLIST launcherRest 3 -1 launcherRest)
+                # `env`'s own options (`--unset=NAME`, `--modify ...`) and its settings.
+                while(launcherRest)
+                    list(GET launcherRest 0 element)
+                    if(element MATCHES "^-" OR element MATCHES "=")
+                        list(REMOVE_AT launcherRest 0)
+                    else()
+                        break()
+                    endif()
+                endwhile()
+            endif()
+        endif()
+        if(launcherRest)
+            list(GET launcherRest 0 launcherProgram)
+            get_filename_component(launcherName "${launcherProgram}" NAME_WE)
+            if(launcherName STREQUAL "pace-cc")
+                set(launcherIsPaceCc TRUE)
+            endif()
+        endif()
+        if(NOT launcherIsPaceCc)
+            message(FATAL_ERROR
+                "[Coverage] ENABLE_COVERAGE cannot be combined with the compiler-cache launcher "
+                "'${launcher}' (${lang}): a cache hit replays an object whose embedded coverage "
+                "mapping names the checkout it was built in, so the report would describe another "
+                "tree. pace-cc binds such an object to its checkout and is allowed; configure with "
+                "-DUSE_COMPILER_CACHE=OFF otherwise.")
+        endif()
+    endif()
+endforeach()
 
 # The raw profile format is versioned, and llvm-profdata refuses a file a
 # different major version wrote. Prefer the suffixed binary matching the

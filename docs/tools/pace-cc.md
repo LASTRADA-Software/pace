@@ -1204,9 +1204,13 @@ Two things this is **not**:
   preprocessed output raw, so a translation unit whose `__FILE__` differs between
   checkouts also *keys* differently and the two never share an entry. There is no
   arrangement in which a program reports a source location from another checkout.
-- It is not coverage. Coverage mapping has the same defect and is guarded
-  outright: configuring a coverage build with a launcher imposed is a hard error,
-  not a warning.
+- It is not coverage. Coverage mapping names the producing checkout in data
+  `llvm-cov` reads, so a coverage object is not served into another checkout:
+  the map is a compressed stream the store-time scan cannot read as bytes, which
+  binds the object (ELF, Mach-O, COFF) to its checkout (see *An object that names its checkout is
+  not shared with another one* above). A rebuild of the same checkout hits, and so does a CI runner
+  whose checkout path never changes. `cmake/Coverage.cmake` refuses every other
+  launcher in a coverage build, since none of them does that scan.
 
 ## Known limitations
 
@@ -1227,7 +1231,7 @@ Two things this is **not**:
   `-fauto-profile`, `-fprofile-instr-use`); a plugin (`-fplugin=`,
   `-fpass-plugin=`); a specs file; `-B`; a depfile requested through `-Wp,-MD` or
   by `-MD`/`-MMD` without `-MF` (CMake always passes `-MF`); a side file
-  (`-gsplit-dwarf`, `--coverage`, `-ftime-trace`, `-fstack-usage`,
+  (`-gsplit-dwarf`, `--coverage` or `-coverage`, `-ftime-trace`, `-fstack-usage`,
   `-save-temps`); a `<header>.gch` gcc would read in place of a header; or a
   compiler whose version probe answered nothing.
 - A compile is **not cached** while an environment variable that adds compiler

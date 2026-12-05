@@ -667,7 +667,7 @@ namespace
     /// and matches nothing here. It is left out rather than half-matched, because a
     /// row that fires on `-Xclang` alone would un-cache every build that passes any
     /// `-Xclang` flag at all.
-    constexpr std::array<SideArtefactFlag, 37> SideArtefacts { {
+    constexpr std::array<SideArtefactFlag, 38> SideArtefacts { {
         { .spelling = "/interface", .families = DriverFamily::Msvc },
         { .spelling = "-interface", .families = DriverFamily::Msvc },
         { .spelling = "/internalPartition", .families = DriverFamily::Msvc },
@@ -689,6 +689,10 @@ namespace
         // object alone, so the side file is missing or from another compile.
         { .spelling = "-gsplit-dwarf", .families = DriverFamily::Gnu },
         { .spelling = "--coverage", .families = DriverFamily::Gnu },
+        // The single-dash spelling is the same option to gcc and clang, and writes the same
+        // `.gcno`. Only `--coverage` was a row, so `-coverage` was cached and a hit left the
+        // build without its notes file.
+        { .spelling = "-coverage", .families = DriverFamily::Gnu },
         { .spelling = "-ftest-coverage", .families = DriverFamily::Gnu },
         { .spelling = "-ftime-trace", .families = DriverFamily::Gnu },
         { .spelling = "-fstack-usage", .families = DriverFamily::Gnu },

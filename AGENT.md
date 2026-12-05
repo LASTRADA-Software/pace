@@ -1150,7 +1150,7 @@ what differs between compilers, standard libraries, hosts and tool versions.
   argv, `std::span{argv, argc}.subspan(1)`.
 - Coverage is Clang source-based, never gcov: ~2000 Catch2 cases are ~2000 processes, and gcov's
   shared `.gcda` races them. `%8m`, not `%p`. A report counting `*_test.cpp` measures the tests
-  testing themselves, and a compiler cache and coverage cannot be combined.
+  testing themselves, and the only compiler cache a coverage build admits is pace-cc.
 - A rulebook `## Open work` entry names an OPEN issue, or it is a rule that has gone false — the
   expensive shape being one saying something *cannot* be done. `ctest -R rulebook-open-work`. The
   ENTRY is a bullet's LEADING reference, `gh` falls back to PULL REQUESTS so the KIND is asserted,

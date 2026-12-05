@@ -1640,12 +1640,12 @@ jobs:
 
       # No ccache step here, unlike the two jobs above, and that is not an
       # oversight to correct. The clang-coverage preset sets
-      # USE_COMPILER_CACHE=OFF and cmake/Coverage.cmake refuses to configure at
-      # all if a compiler-cache launcher is set, because coverage mapping data
-      # is embedded in the object file and names its sources by absolute path —
-      # a replayed object describes the tree it was built in. So a cache step
-      # could never front this compile; it would only write an entry nothing
-      # reads, against the repository's Actions cache quota.
+      # USE_COMPILER_CACHE=OFF and cmake/Coverage.cmake refuses every launcher but
+      # pace-cc, because coverage mapping data is embedded in the object file and
+      # names its sources by absolute path — a replayed object describes the tree
+      # it was built in, and only pace-cc binds such an object to its checkout.
+      # So a ccache step could never front this compile; it would only write an
+      # entry nothing reads, against the repository's Actions cache quota.
 
       - name: "Install build tools"
         run: |

@@ -363,6 +363,7 @@ TEST_CASE("A compile writing a file beside its object is not cached", "[launcher
     for (std::string_view const flag: { "-gsplit-dwarf",
                                         "-gsplit-dwarf=single",
                                         "--coverage",
+                                        "-coverage",
                                         "-ftest-coverage",
                                         "-ftime-trace",
                                         "-ftime-trace=out.json",
@@ -2724,6 +2725,7 @@ TEST_CASE("A compile writing a GNU side file is not cached", "[cmdline][1691]")
 {
     for (auto const* flag: { "-gsplit-dwarf",
                              "--coverage",
+                             "-coverage",
                              "-ftest-coverage",
                              "-ftime-trace",
                              "-ftime-trace=t.json",
