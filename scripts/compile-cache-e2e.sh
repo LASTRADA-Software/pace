@@ -1291,7 +1291,9 @@ echo "   ceiling disabled by 0, as documented"
 
 # A flag that merely starts like a dropped one must not be dropped: -coverage
 # begins with -c, and eating it used to break preprocessing and force a
-# permanent, silent fallback to uncached compiles.
+# permanent, silent fallback to uncached compiles. It must be recognised AS
+# -coverage, which writes a `.gcno` beside the object and so is not cached: a hit
+# would restore the object alone.
 echo "== a flag prefixed like a dropped flag must not break caching =="
 export PACE_SOURCE_DIR="$proj" PACE_BINARY_DIR="${proj}/build"
 "$launcher" "$compiler" -std=c++23 -coverage -c "${proj}/a.cpp" -o "${proj}/build/cov.o" \
@@ -1301,9 +1303,12 @@ cat "${workdir}/coverage.log"
 if grep -q "preprocess failed" "${workdir}/coverage.log"; then
     fail "-coverage was mistaken for -c and broke the preprocess probe"
 fi
-grep -qE "MISS|HIT" "${workdir}/coverage.log" \
-    || fail "compile with -coverage was not a cache candidate"
-echo "   -coverage survived the preprocess line"
+if grep -qE "pace-cc: (MISS|HIT)" "${workdir}/coverage.log"; then
+    fail "compile with -coverage was cached, but a hit cannot restore its .gcno"
+fi
+grep -q "writes a second artefact" "${workdir}/coverage.log" \
+    || fail "compile with -coverage was not refused as a side-artefact compile"
+echo "   -coverage was read as -coverage, and refused for its .gcno"
 
 # --- 9: a root spelled differently from what the driver emits ----------------
 # Every root test in the launcher is a string prefix comparison, so a root whose

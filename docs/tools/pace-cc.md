@@ -1231,7 +1231,7 @@ Two things this is **not**:
   `-fauto-profile`, `-fprofile-instr-use`); a plugin (`-fplugin=`,
   `-fpass-plugin=`); a specs file; `-B`; a depfile requested through `-Wp,-MD` or
   by `-MD`/`-MMD` without `-MF` (CMake always passes `-MF`); a side file
-  (`-gsplit-dwarf`, `--coverage`, `-ftime-trace`, `-fstack-usage`,
+  (`-gsplit-dwarf`, `--coverage` or `-coverage`, `-ftime-trace`, `-fstack-usage`,
   `-save-temps`); a `<header>.gch` gcc would read in place of a header; or a
   compiler whose version probe answered nothing.
 - A compile is **not cached** while an environment variable that adds compiler
