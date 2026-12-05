@@ -100,6 +100,15 @@ Nor is a compile that reads a file the key cannot see: a profile
 or the depfile, so a changed profile would otherwise be answered with the object
 built from the old one.
 
+Nor is a compile that reads a C++ module interface (a BMI): a consumer that is
+handed one through `-fmodule-file=` or `-fprebuilt-module-path=` (clang),
+`-fmodule-mapper=`, `-fmodules` or `-fmodules-ts` (gcc, which then looks in
+`gcm.cache/`; clang's `-fmodules` reads its module cache), or `/reference`,
+`/headerUnit`, `/ifcSearchDir` or `/ifcMap` (MSVC) -- inside an expanded
+`@response-file` too, which is how CMake passes it. An `import` survives
+preprocessing verbatim and no depfile names the `.pcm`, so a changed interface
+would otherwise be answered with the object built against the old one (#1802).
+
 `-march=native` (and `-mcpu=`/`-mtune=native`) is keyed by the CPU the compiler
 resolves it to on the machine that compiles, read from its `-###` listing, so a
 shared cache never hands one CPU's object to another. Such a compile is never
@@ -1232,8 +1241,12 @@ Two things this is **not**:
   `-fpass-plugin=`); a specs file; `-B`; a depfile requested through `-Wp,-MD` or
   by `-MD`/`-MMD` without `-MF` (CMake always passes `-MF`); a side file
   (`-gsplit-dwarf`, `--coverage` or `-coverage`, `-ftime-trace`, `-fstack-usage`,
-  `-save-temps`); a `<header>.gch` gcc would read in place of a header; or a
-  compiler whose version probe answered nothing.
+  `-save-temps`); a `<header>.gch` gcc would read in place of a header; a C++
+  module interface (BMI) the compile reads (`-fmodule-file=`,
+  `-fprebuilt-module-path=`, `-fmodule-mapper=`, `-fmodules`, `-fmodules-ts`,
+  `/reference`, `/headerUnit`, `/ifcSearchDir`, `/ifcMap`), so a translation unit
+  that `import`s a module is compiled every time until consumers are keyed on
+  their BMIs; or a compiler whose version probe answered nothing.
 - A compile is **not cached** while an environment variable that adds compiler
   arguments or picks the programs a driver runs is set: `CL`, `_CL_`
   (`cl`, `clang-cl`), `CCC_OVERRIDE_OPTIONS` (clang), `COMPILER_PATH`,

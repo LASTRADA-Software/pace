@@ -135,6 +135,19 @@ collapse or a mis-serve and is now covered by regression tests:
   every `/Yc` build, and that CMake's `cmake_pch.hxx` + `/FI` shape behaves the
   same.
 
+  **A compile that READS a module interface (a BMI) is refused too, and for its own
+  reason** (`NotCacheable::ReadsModuleInterface`, the `ModuleInterfaceInputs` table,
+  #1802). A consumer's `import m;` survives `-E` verbatim and clang's `-MD` depfile
+  does not list the `.pcm`, so its key did not move when the interface did: measured
+  with clang 22.1.8 under CMake 4.3, the consumer was a HIT and the program returned
+  the OLD interface's value with exit 0. CMake passes the BMI inside `@<obj>.modmap`,
+  which is expanded before parsing, so the rows see it. gcc consumers were refused
+  only by accident, through `-fmodule-mapper` on the side-artefact table and for "a
+  second artefact" they do not write; the row moved to the new table, which also
+  holds `-fmodules`/`-fmodules-ts` (gcc reads `gcm.cache/` with no mapper at all).
+  The worker refuses every row by `DeniedArguments` as well. Keying a consumer on its
+  BMIs is #1796's later step; until then a module consumer is never cached.
+
 The first two break cross-checkout sharing while every unit test still passes,
 the third breaks it the moment two machines differ, the fourth breaks it the
 moment a root is spelled unusually, and the fifth is a wrong *build* rather than a

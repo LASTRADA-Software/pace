@@ -151,6 +151,20 @@ inline constexpr std::array DeniedArguments {
     // answer for a client that never asked it.
     DeniedArgument { .spelling = "Zi", .families = DriverFamily::Msvc },
     DeniedArgument { .spelling = "ZI", .families = DriverFamily::Msvc },
+
+    // -- the flags that make the compile READ a C++ module interface (#1802)
+    //
+    // A BMI is a file on the client, never in the preprocessed text, so a worker would
+    // read ITS file of that name or none. `ReadsModuleInterface` makes such a line
+    // uncacheable, so no launcher dispatches one; these are the worker's own answer, by
+    // row, so no `--allow-compile-arg` re-admits one. `fmodule-mapper` is a row above.
+    DeniedArgument { .spelling = "fmodule-file", .families = DriverFamily::Any },
+    DeniedArgument { .spelling = "fprebuilt-module-path", .families = DriverFamily::Any },
+    DeniedArgument { .spelling = "fmodules", .families = DriverFamily::Any },
+    DeniedArgument { .spelling = "reference", .families = DriverFamily::Msvc },
+    DeniedArgument { .spelling = "headerUnit", .families = DriverFamily::Msvc },
+    DeniedArgument { .spelling = "ifcSearchDir", .families = DriverFamily::Msvc },
+    DeniedArgument { .spelling = "ifcMap", .families = DriverFamily::Msvc },
 };
 
 static_assert(std::ranges::none_of(DeniedArguments, [](DeniedArgument const& row) { return row.spelling.empty(); }),

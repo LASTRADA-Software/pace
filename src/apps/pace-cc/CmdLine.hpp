@@ -839,6 +839,25 @@ struct PassThroughMatch
 ///         an object tied to an artefact the key cannot see.
 [[nodiscard]] bool ProducesSideArtefact(std::string_view arg, DriverSpec const& driver);
 
+/// Whether one argument makes the compile READ a C++ module interface (a BMI) -- a module's
+/// `.pcm`, `.gcm` or `.ifc` -- which the key cannot see (#1802).
+///
+/// An `import m;` survives preprocessing verbatim, and clang's `-MD` depfile does not list the
+/// `.pcm` it read, so nothing the key hashes changes when the interface does: a hit served the
+/// consumer the object built against the OLD interface, with exit 0. Refused rather than keyed;
+/// keying a consumer on its BMIs is later work (#1796). The rows are `ModuleInterfaceInputs`:
+/// clang's `-fmodule-file=` and `-fprebuilt-module-path=`, GCC's `-fmodule-mapper=` and the
+/// switches that make it look in `gcm.cache/`, `-fmodules` (clang's module cache too), and
+/// MSVC's `/reference`, `/headerUnit`, `/ifcSearchDir` and `/ifcMap`.
+///
+/// A pass-through (`/clang:-fmodule-file=m=m.pcm`) is judged as the argument it carries, by
+/// the driver it is handed to, as `ProducesSideArtefact` judges it.
+///
+/// @param arg    The argument as it appeared on the (response-file-expanded) command line.
+/// @param driver The driver whose spellings apply.
+/// @return True when the compile reads a BMI through this argument.
+[[nodiscard]] bool ReadsModuleInterface(std::string_view arg, DriverSpec const& driver);
+
 /// What an MSVC-family argument opening with `/` may mean on the host that runs the
 /// compiler (#1785).
 ///
@@ -874,6 +893,7 @@ enum class NotCacheable : std::uint8_t
     UnknownCompiler,       ///< No compiler, or one the launcher does not classify.
     UncacheableFlag,       ///< An argument says so: `ParsedCommand::uncacheable` names which.
     SideArtefact,          ///< A second artefact, or `cl /Yu`: `ParsedCommand::sideArtefact`.
+    ReadsModuleInterface,  ///< A BMI the key cannot see: `ParsedCommand::readsModuleInterface`.
     SeparatedPassThrough,  ///< `-clang:-MF` with its value apart: `ParsedCommand::separatedPassThrough`.
     PreprocessOnly,        ///< `-E`, `/EP`, `/P`.
     NotCompileOnly,        ///< No `/c` or `-c`: a link, or a compile-and-link.
@@ -905,6 +925,11 @@ struct ParsedCommand
     /// can say WHY it stepped aside: a link step and a module interface unit are both
     /// passed through, and only one of them looks like a defect.
     bool sideArtefact { false };
+    /// True when the line reads a C++ module interface (a BMI: `-fmodule-file=`, a module
+    /// mapper, `cl /reference`), which neither the preprocessed text nor the depfile names, so
+    /// a hit would serve the object built against whatever BMI was there when it was stored
+    /// (#1802). See `ReadsModuleInterface`.
+    bool readsModuleInterface { false };
     /// True when a pass-through dependency flag (`-clang:-MF`) arrived with its value
     /// in a SEPARATE argument, which the launcher cannot read. Uncacheable rather than
     /// guessed at: a hit writes the depfile the build named, and a misread name is a
