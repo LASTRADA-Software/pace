@@ -177,10 +177,11 @@ is the reproducible lesson, since no unit test can reach either:
     is defence in depth beneath the allowlist and never a substitute — `-fpass-plugin=`
     carries no separator either.
   - **The maintained tables are asked, not restated.** `ProducesSideArtefact` answers
-    "does this write something besides the object" (`-fmodule-mapper=`,
-    `-fmodule-output=`, `/Yc`); `DriverSpec::preprocessedInput` spells the language
+    "does this write something besides the object" (`-fmodule-output=`, `/Yc`), and
+    `ReadsModuleInterface` "does this read a BMI" (`-fmodule-mapper=`,
+    `-fmodule-file=`, `/reference`); `DriverSpec::preprocessedInput` spells the language
     tokens the client sends; `TargetPinPrefixFor` spells `--target=`. Copying any of
-    the three into rows here means a spelling added upstream turns every such job into
+    them into rows here means a spelling added upstream turns every such job into
     a silent `RejectedArgument`.
   - **An unclassifiable compiler refuses the JOB, not its arguments.** With
     `DriverFamily::None` the allowlist refuses everything, which reports a *worker*

@@ -667,7 +667,7 @@ namespace
     /// and matches nothing here. It is left out rather than half-matched, because a
     /// row that fires on `-Xclang` alone would un-cache every build that passes any
     /// `-Xclang` flag at all.
-    constexpr std::array<SideArtefactFlag, 40> SideArtefacts { {
+    constexpr std::array<SideArtefactFlag, 39> SideArtefacts { {
         { .spelling = "/interface", .families = DriverFamily::Msvc },
         { .spelling = "-interface", .families = DriverFamily::Msvc },
         { .spelling = "/internalPartition", .families = DriverFamily::Msvc },
@@ -679,7 +679,6 @@ namespace
         { .spelling = "/Yc", .families = DriverFamily::Msvc },
         { .spelling = "-Yc", .families = DriverFamily::Msvc },
         { .spelling = "-fmodule-output", .families = DriverFamily::Gnu },
-        { .spelling = "-fmodule-mapper", .families = DriverFamily::Gnu },
         { .spelling = "--precompile", .families = DriverFamily::Gnu },
         // The GNU flags that write a file beside the object (#1691), each measured by the
         // audit to write its side file: split DWARF (`a.dwo`, whose id the skeleton names),
@@ -967,6 +966,46 @@ namespace
                 out.uncacheable = DotfileObjectNotes;
         }
     }
+
+    /// One argument through which a compile READS a C++ module interface (a BMI), and which
+    /// drivers spell it that way. Private to the launcher.
+    struct ModuleInterfaceInput
+    {
+        std::string_view spelling;
+        DriverFamily families;
+        FlagMatch match;
+    };
+
+    /// The arguments that make a compile read a BMI the key cannot see (#1802): an `import`
+    /// survives preprocessing verbatim and no depfile names the module file, so a consumer's key
+    /// stays put when the interface changes. See `ReadsModuleInterface`.
+    ///
+    /// Measured with clang 22.1.8: `-fmodule-file=` (`name=path` and the deprecated bare path)
+    /// and `-fprebuilt-module-path=` are JOINED-only, the separate spelling being "unknown
+    /// argument", so a prefix row is the whole grammar. GCC 16.2.1 reads `gcm.cache/m.gcm` under
+    /// `-fmodules` (or `-fmodules-ts`) with no mapper at all, and through `-fmodule-mapper=`
+    /// otherwise -- which was a `SideArtefacts` row, so a CMake consumer was refused, but for "a
+    /// second artefact" it does not write. clang's `-fmodules` builds and reads its implicit
+    /// module cache, and its `-E` text keeps `#pragma clang module import`. The MSVC rows take
+    /// their value as the next argument or after a `:` (`/headerUnit:quote`), so they are
+    /// prefixes as well. Not a row: `-fmodule-map-file=`, which names a header module MAP and
+    /// reads no BMI unless `-fmodules` is on, and `-fno-modules`.
+    constexpr std::array ModuleInterfaceInputs {
+        ModuleInterfaceInput { .spelling = "-fmodule-file=", .families = DriverFamily::Gnu, .match = FlagMatch::Prefix },
+        ModuleInterfaceInput {
+            .spelling = "-fprebuilt-module-path=", .families = DriverFamily::Gnu, .match = FlagMatch::Prefix },
+        ModuleInterfaceInput { .spelling = "-fmodule-mapper", .families = DriverFamily::Gnu, .match = FlagMatch::Prefix },
+        ModuleInterfaceInput { .spelling = "-fmodules", .families = DriverFamily::Gnu, .match = FlagMatch::Exact },
+        ModuleInterfaceInput { .spelling = "-fmodules-ts", .families = DriverFamily::Gnu, .match = FlagMatch::Exact },
+        ModuleInterfaceInput { .spelling = "/reference", .families = DriverFamily::Msvc, .match = FlagMatch::Prefix },
+        ModuleInterfaceInput { .spelling = "-reference", .families = DriverFamily::Msvc, .match = FlagMatch::Prefix },
+        ModuleInterfaceInput { .spelling = "/headerUnit", .families = DriverFamily::Msvc, .match = FlagMatch::Prefix },
+        ModuleInterfaceInput { .spelling = "-headerUnit", .families = DriverFamily::Msvc, .match = FlagMatch::Prefix },
+        ModuleInterfaceInput { .spelling = "/ifcSearchDir", .families = DriverFamily::Msvc, .match = FlagMatch::Prefix },
+        ModuleInterfaceInput { .spelling = "-ifcSearchDir", .families = DriverFamily::Msvc, .match = FlagMatch::Prefix },
+        ModuleInterfaceInput { .spelling = "/ifcMap", .families = DriverFamily::Msvc, .match = FlagMatch::Prefix },
+        ModuleInterfaceInput { .spelling = "-ifcMap", .families = DriverFamily::Msvc, .match = FlagMatch::Prefix },
+    };
 
     /// The reason a GNU `-MD`/`-MMD` with no `-MF` is uncacheable (#1689): the driver derives
     /// the depfile's name from the output, the launcher knows a depfile only through `-MF`, and a
@@ -1485,6 +1524,11 @@ namespace
           .text = "the compile writes a second artefact (a BMI, a precompiled header or cl's shared /Zi PDB) or uses a "
                   "precompiled header with cl (/Yu), whose object is tied to the one pch.obj it was compiled against; a "
                   "cache hit cannot reproduce either, so not cached" },
+        { .reason = NotCacheable::ReadsModuleInterface,
+          .text = "the compile reads a C++ module interface (BMI) the key cannot see -- through -fmodule-file=, "
+                  "-fprebuilt-module-path=, a module mapper or module cache, or cl's /reference, /headerUnit, "
+                  "/ifcSearchDir or /ifcMap -- so a hit could serve an object built against an older interface; not "
+                  "cached" },
         { .reason = NotCacheable::SeparatedPassThrough,
           .text = "a clang-cl pass-through dependency flag (-clang:-MF) carries its value in a separate argument, which "
                   "the launcher cannot read; spell it fused (-clang:-MF<path>) to cache this compile" },
@@ -1803,6 +1847,17 @@ std::optional<std::string> GcovNotesPathFor(std::string_view objPath)
     return std::format("{}.gcno", stem);
 }
 
+bool ReadsModuleInterface(std::string_view arg, DriverSpec const& driver)
+{
+    if (auto const passed = MatchPassThrough(arg, driver.family); passed.has_value())
+        return ReadsModuleInterface(passed->inner, DriverOf(passed->into));
+    return std::ranges::any_of(ModuleInterfaceInputs, [&](ModuleInterfaceInput const& row) {
+        if (!Overlaps(row.families, driver.family))
+            return false;
+        return row.match == FlagMatch::Exact ? arg == row.spelling : arg.starts_with(row.spelling);
+    });
+}
+
 bool ProducesSideArtefact(std::string_view arg, DriverSpec const& driver)
 {
     // Judged as what a pass-through carries, by the driver it is handed to (#1680): clang-cl
@@ -2098,6 +2153,12 @@ ParsedCommand ParseCommand(std::span<std::string const> argv, SlashArguments sla
         if (auto const* const row = ExternalInputDependence(args, driver); row != nullptr)
             out.uncacheable = row->reason;
 
+    // A consumer of a C++ module reads a BMI no key input names (#1802). A whole-line fold over
+    // the options, beside the per-argument walk above rather than inside it.
+    out.readsModuleInterface = std::ranges::any_of(argv.subspan(1, OptionsEnd(out, argv) - 1), [&](std::string const& arg) {
+        return ReadsModuleInterface(arg, driver);
+    });
+
     // Every reason in the order it is reported, the first that holds winning; a line
     // none of them refuses is a cacheable compile. One list, so the reason the
     // launcher names and the decision it makes cannot drift apart.
@@ -2109,6 +2170,7 @@ ParsedCommand ParseCommand(std::span<std::string const> argv, SlashArguments sla
     auto const refusals = std::to_array<Refusal>({
         { .reason = NotCacheable::UncacheableFlag, .holds = !out.uncacheable.empty() },
         { .reason = NotCacheable::SideArtefact, .holds = out.sideArtefact },
+        { .reason = NotCacheable::ReadsModuleInterface, .holds = out.readsModuleInterface },
         { .reason = NotCacheable::SeparatedPassThrough, .holds = out.separatedPassThrough },
         { .reason = NotCacheable::PreprocessOnly, .holds = preprocessOnly },
         { .reason = NotCacheable::NotCompileOnly, .holds = !sawCompileOnly },

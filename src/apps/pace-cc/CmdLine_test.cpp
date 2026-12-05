@@ -5,6 +5,7 @@
 #include "CompileJob.hpp"
 #include "ExternalInputArguments.hpp"
 #include "IProcessRunner.hpp"
+#include "ResponseFiles.hpp"
 
 #include <Pace/Platform/EnvironmentTestUtils.hpp>
 
@@ -1731,8 +1732,7 @@ TEST_CASE("A compile that writes a second artefact is not cacheable")
     for (auto const& argv: { std::vector<std::string> { "cl", "/c", "/Ycpch.h", "a.cpp", "/Foa.obj" },
                              std::vector<std::string> { "cl", "/c", "/interface", "a.cpp", "/Foa.obj" },
                              std::vector<std::string> { "cl", "/c", "/ifcOutputa.ifc", "a.cpp", "/Foa.obj" },
-                             std::vector<std::string> { "clang++", "-c", "-fmodule-output=a.pcm", "a.cpp", "-o", "a.o" },
-                             std::vector<std::string> { "g++", "-c", "-fmodule-mapper=a.modmap", "a.cpp", "-o", "a.o" } })
+                             std::vector<std::string> { "clang++", "-c", "-fmodule-output=a.pcm", "a.cpp", "-o", "a.o" } })
     {
         auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
         INFO("flag: " << argv[2]);
@@ -1742,12 +1742,110 @@ TEST_CASE("A compile that writes a second artefact is not cacheable")
 
     // And an ordinary compile is untouched.
     for (auto const& argv: { std::vector<std::string> { "cl", "/c", "/O2", "a.cpp", "/Foa.obj" },
-                             std::vector<std::string> { "g++", "-c", "-fmodules-ts", "a.cpp", "-o", "a.o" } })
+                             std::vector<std::string> { "g++", "-c", "-O2", "a.cpp", "-o", "a.o" } })
     {
         auto const cmd = ParseCommand(argv, SlashArguments::OptionsOnly);
         INFO("flag: " << argv[2]);
         CHECK_FALSE(cmd.sideArtefact);
         CHECK(cmd.ParsedOk());
+    }
+}
+
+TEST_CASE("A compile that reads a module interface is neither cached nor dispatched", "[launcher][1802]")
+{
+    // #1802: a translation unit that `import`s a module reads its BMI, which neither the
+    // preprocessed text (it keeps `import m;` verbatim) nor clang's depfile names. Keyed, the
+    // consumer was served the object built against the OLD interface, with exit 0.
+    struct Row
+    {
+        std::vector<std::string> argv;
+        std::string_view flag; ///< The argument a worker must refuse as well.
+    };
+    auto const rows = std::to_array<Row>({
+        { .argv = { "clang++", "-std=c++20", "-fmodule-file=m=m.pcm", "-c", "a.cpp", "-o", "a.o" },
+          .flag = "-fmodule-file=m=m.pcm" },
+        { .argv = { "clang++", "-std=c++20", "-fmodule-file=m.pcm", "-c", "a.cpp", "-o", "a.o" },
+          .flag = "-fmodule-file=m.pcm" },
+        { .argv = { "clang++", "-std=c++20", "-fprebuilt-module-path=build", "-c", "a.cpp", "-o", "a.o" },
+          .flag = "-fprebuilt-module-path=build" },
+        // `-Xclang` hands clang's frontend the next argument, which is examined on its own.
+        { .argv = { "clang++", "-Xclang", "-fmodule-file=m=m.pcm", "-c", "a.cpp", "-o", "a.o" },
+          .flag = "-fmodule-file=m=m.pcm" },
+        { .argv = { "clang++", "-fmodules", "-c", "a.cpp", "-o", "a.o" }, .flag = "-fmodules" },
+        // GCC finds a BMI through its module mapper, or in `gcm.cache/` once modules are on.
+        { .argv = { "g++", "-std=c++20", "-fmodule-mapper=a.modmap", "-c", "a.cpp", "-o", "a.o" },
+          .flag = "-fmodule-mapper=a.modmap" },
+        { .argv = { "g++", "-std=c++20", "-fmodules-ts", "-c", "a.cpp", "-o", "a.o" }, .flag = "-fmodules-ts" },
+        { .argv = { "g++", "-std=c++20", "-fmodules", "-c", "a.cpp", "-o", "a.o" }, .flag = "-fmodules" },
+        // clang-cl's pass-through is judged as what it carries, by the driver it hands it to.
+        { .argv = { "clang-cl", "/c", "/clang:-fmodule-file=m=m.pcm", "a.cpp", "/Foa.obj" },
+          .flag = "/clang:-fmodule-file=m=m.pcm" },
+        // MSVC's spellings, with an introducer of either kind.
+        { .argv = { "cl", "/c", "/std:c++20", "/reference", "m=m.ifc", "a.cpp", "/Foa.obj" }, .flag = "/reference" },
+        { .argv = { "cl", "/c", "/std:c++20", "-reference", "m.ifc", "a.cpp", "/Foa.obj" }, .flag = "-reference" },
+        { .argv = { "cl", "/c", "/std:c++20", "/ifcSearchDir", "ifc", "a.cpp", "/Foa.obj" }, .flag = "/ifcSearchDir" },
+        { .argv = { "cl", "/c", "/std:c++20", "/ifcMap", "map.toml", "a.cpp", "/Foa.obj" }, .flag = "/ifcMap" },
+        { .argv = { "cl", "/c", "/std:c++20", "/headerUnit", "a.h=a.h.ifc", "a.cpp", "/Foa.obj" }, .flag = "/headerUnit" },
+        { .argv = { "cl", "/c", "/std:c++20", "/headerUnit:quote", "a.h=a.h.ifc", "a.cpp", "/Foa.obj" },
+          .flag = "/headerUnit:quote" },
+        { .argv = { "cl", "/c", "/std:c++20", "-headerUnit:angle", "vector=vector.ifc", "a.cpp", "/Foa.obj" },
+          .flag = "-headerUnit:angle" },
+    });
+    for (auto const& row: rows)
+    {
+        CAPTURE(row.argv);
+        auto const cmd = Parse(row.argv);
+        CHECK_FALSE(cmd.ParsedOk());
+        CHECK(cmd.notCacheable == NotCacheable::ReadsModuleInterface);
+        CHECK(DescribeNotCacheable(cmd).contains("reads a C++ module interface"));
+        // A worker refuses the argument whatever its operator allows, so no dispatch reads a BMI.
+        auto const& driver = DriverOf(cmd.flavor);
+        std::vector<std::string> const allowed { std::string { row.flag } };
+        CHECK(FindDeniedArgument(row.flag, driver.family) != nullptr);
+        CHECK_FALSE(IsAcceptableJobArgument(row.flag, driver, allowed));
+    }
+
+    // Controls: a header module map names no BMI, and neither does turning modules off.
+    for (auto const& argv:
+         { std::vector<std::string> { "clang++", "-fmodule-map-file=a.modulemap", "-c", "a.cpp", "-o", "a.o" },
+           std::vector<std::string> { "clang++", "-fno-modules", "-c", "a.cpp", "-o", "a.o" },
+           std::vector<std::string> { "g++", "-std=c++20", "-c", "a.cpp", "-o", "a.o" },
+           std::vector<std::string> { "cl", "/c", "/std:c++20", "a.cpp", "/Foa.obj" } })
+    {
+        CAPTURE(argv);
+        CHECK(Parse(argv).ParsedOk());
+    }
+}
+
+TEST_CASE("A module interface named inside a response file is refused too", "[launcher][1802]")
+{
+    // CMake's shape: the BMI reaches the consumer through `@<object>.modmap`. The launcher
+    // parses the EXPANDED line, so the refusal must hold there -- and the line without the file
+    // is the control that stays cacheable.
+    auto const read = [](std::string_view path) -> std::optional<std::string> {
+        if (path == "main.cpp.o.modmap")
+            return std::string { "-fmodule-file=m=CMakeFiles/app.dir/m.pcm\n" };
+        if (path == "main.cpp.obj.modmap")
+            return std::string { "-reference \"m=CMakeFiles/app.dir/m.ifc\"\n" };
+        return std::nullopt;
+    };
+    for (auto const& argv: {
+             std::vector<std::string> { "clang++", "-std=c++20", "@main.cpp.o.modmap", "-c", "main.cpp", "-o", "main.o" },
+             std::vector<std::string> { "cl", "/c", "/std:c++20", "@main.cpp.obj.modmap", "main.cpp", "/Fomain.obj" },
+         })
+    {
+        CAPTURE(argv);
+        auto const family = DriverOf(ClassifyCompiler(argv.front())).family;
+        auto const expanded = ExpandResponseFiles(argv, family, read);
+        REQUIRE(expanded.has_value());
+        auto const cmd = Parse(*expanded);
+        CHECK_FALSE(cmd.ParsedOk());
+        CHECK(cmd.notCacheable == NotCacheable::ReadsModuleInterface);
+        CHECK(DescribeNotCacheable(cmd).contains("reads a C++ module interface"));
+
+        std::vector<std::string> without = argv;
+        std::erase_if(without, [](std::string const& arg) { return arg.starts_with('@'); });
+        CHECK(Parse(without).ParsedOk());
     }
 }
 
