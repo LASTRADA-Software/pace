@@ -3177,17 +3177,18 @@ makes it anyway and says so there.
   wall clock *indirectly*, and that second-order effect is **unquantified** — it is
   recorded as a direction, not as a figure.
 
-- **`Code coverage` is four-fifths an uncached compile, and it cannot be cached.**
+- **`Code coverage` is four-fifths an uncached compile.**
   Step timings over 10 code-touching pull-request runs on 2026-09-02: `Build`
   **11.05 min** (max 13.03); `Measure coverage` — the whole ~2000-case suite under
   instrumentation *plus* `llvm-profdata` and `llvm-cov` — **2.31 min** (max 2.37, a
   60 ms spread); no other step averaging over 20 seconds. So the natural guess, that only
   the report-merging step is cheap to move, is correct and useless: that step is
   already cheap. The expense is a full instrumented build with no compiler cache in
-  front of it, and `cmake/Coverage.cmake` refuses to configure with one because a
-  replayed object's coverage mapping names the tree it was built in. **This job
-  gets shorter by running less often, never by building faster** — which puts it
-  back on the `package-macos` merits above, rather than on anything a cache can do.
+  front of it. `cmake/Coverage.cmake` refuses ccache and sccache, because a replayed
+  object's coverage mapping names the tree it was built in; it admits pace-cc, which
+  binds such an object to its checkout (#1796). This job has no pace-cc daemon in front
+  of it, so it gets shorter by running less often or by gaining one — which puts it
+  back on the `package-macos` merits above.
 
 - **A WSL build belongs under `~`, not under `/mnt/d`, and the cost of getting it
   wrong is threefold.** `/mnt/*` is a bridge to the Windows filesystem — served
@@ -4470,14 +4471,18 @@ under a lock, so no suppression and no serialization is needed.
 **`%8m`, never `%p`.** Measured on this tree, 2228 test processes produce **55** raw
 profiles totalling 20 MB. `%p` would have written one multi-megabyte file *per process*.
 
-**A compiler cache and coverage cannot be combined.** Coverage mapping data is embedded
-in the object file and names its sources by **absolute path**, while `pace-cc`
-exists precisely so an object built under one checkout root can serve a compile under
-another. A hit replays a perfectly valid object carrying the *producer's* paths, and
-llvm-cov then reports files that do not exist here — a report about somebody else's
-tree, with nothing failing to say so. The preset sets `USE_COMPILER_CACHE=OFF`, and
-`cmake/Coverage.cmake` refuses to configure if a launcher is set anyway, since
-`-DCMAKE_CXX_COMPILER_LAUNCHER=` bypasses that option.
+**The only compiler cache a coverage build admits is pace-cc.** Coverage mapping data is
+embedded in the object file and names its sources by **absolute path**, while a compiler
+cache exists precisely so an object built under one checkout root can serve a compile
+under another. A hit replays a perfectly valid object carrying the *producer's* paths,
+and llvm-cov then reports files that do not exist here — a report about somebody else's
+tree, with nothing failing to say so. pace-cc does not replay one: the coverage map is a
+section its root-binding scan cannot read as bytes, so the object is bound to its
+checkout, another checkout misses, and the same checkout hits (#1796,
+`compile-cache-e2e`'s coverage case). ccache and sccache have no such scan, so
+`cmake/Coverage.cmake` refuses them, judging the launched PROGRAM rather than any element
+naming pace-cc — `-DCMAKE_CXX_COMPILER_LAUNCHER=` bypasses `USE_COMPILER_CACHE`. The
+preset still sets `USE_COMPILER_CACHE=OFF`: no job running it has a daemon.
 
 **`*_test.cpp` is excluded from the report, and that is load-bearing.** Tests here live
 *next to* the implementation, so ~150 `*_test.cpp` files compile straight into the test
@@ -4488,7 +4493,7 @@ restates it only so Codecov's view cannot silently disagree.
 
 **Every misconfiguration is a `FATAL_ERROR`, not a warning that disables itself.** A
 non-Clang compiler, Windows, an enabled sanitizer, no test suite, a missing `python3`, a
-compiler-cache launcher, or an `llvm-profdata` whose major version differs from the
+compiler-cache launcher other than pace-cc, or an `llvm-profdata` whose major version differs from the
 compiler's — the raw profile format is versioned, and a mismatch otherwise surfaces as a
 complaint about the *file* rather than about the tool. A coverage build that quietly
 instruments nothing still compiles, still runs the suite and still writes a report, so

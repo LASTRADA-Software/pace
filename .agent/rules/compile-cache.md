@@ -2836,9 +2836,13 @@ without reopening the argument:
   gives up cross-checkout sharing on **every** `cl` compile, debug info or not,
   and that sharing is what the launcher exists to provide on that platform. So the
   residue is accepted and stated rather than closed. Coverage, which has the same
-  defect, is hard-guarded (`cmake/Coverage.cmake` refuses a launcher outright);
-  debug info is not, because a wrong source path in a debugger is a nuisance and a
-  wrong coverage report is a lie that looks like data.
+  defect, does not share it: the coverage map is a section the root-binding scan
+  cannot read as bytes, so a coverage object on ELF, Mach-O or an ordinary COFF
+  object is bound to its checkout and not replayed into another (#1796), and
+  `cmake/Coverage.cmake` refuses every launcher but pace-cc, since ccache and sccache
+  have no such scan. Debug info is not bound, because a wrong
+  source path in a debugger is a nuisance and a wrong coverage report is a lie that
+  looks like data.
 
 ## A performance figure is a quantity under conditions, and both halves get lost separately
 

@@ -1564,12 +1564,13 @@ write_bound_tree() {
 }
 
 # Compile one tree through the launcher. The environment assignments come first and
-# there is always at least one, so `"$@"` is never empty under `set -u`.
+# there is always at least one, so `"$@"` is never empty under `set -u`. `flag` is
+# word-split: it is one flag or two (the coverage pair), never a path.
 bound_compile() {
     local root="$1" log="$2" flag="$3"
     shift 3
     env "$@" PACE_SOURCE_DIR="$root" PACE_BINARY_DIR="${root}/build" \
-        "$launcher" "$compiler" -std=c++20 ${flag:+"$flag"} -MD -MF "${root}/build/u.d" \
+        "$launcher" "$compiler" -std=c++20 ${flag:+$flag} -MD -MF "${root}/build/u.d" \
         -c "${root}/src/u.cpp" -o "${root}/build/u.o" 2> "$log"
 }
 
@@ -1680,6 +1681,61 @@ for debug in off on; do
     fi
     echo "   debug info ${debug}: logged ${logged}, WRONG OBJECT line=${wrong}"
 done
+
+# A clang source-based coverage object is bound by its coverage MAP (#1796), which holds
+# the compilation directory and the source's absolute path in a compressed stream: the
+# scan cannot read it, so it binds the object to every part of its checkout. The key is
+# portable -- the map reaches no key -- so the second checkout meets the first one's
+# marker (BOUND-MISS) and compiles its own, and the first checkout hits its own copy
+# again. That rebuild hit is what `cmake/Coverage.cmake` admits pace-cc for, and the
+# cross-checkout miss is why it admits no other launcher. The path is not findable in
+# the compressed map, so the two objects are compared instead: a served copy of a's
+# object would be byte-identical. Clang alone has the flags (gcc's coverage is gcov,
+# whose `.gcno` side file is a separate matter). The "direct on" leg asserts the
+# manifest was stored and followed, as check_root_bound does, or it would be a silent
+# duplicate of the "direct off" one.
+echo "== a coverage object is not served into another checkout =="
+# Captured first: `grep -q` exits at its first match, and under pipefail the
+# producer's SIGPIPE would then be the pipeline's status.
+compiler_banner="$("$compiler" --version 2>/dev/null || true)"
+if [[ "$compiler_banner" == *[Cc]lang* ]]; then
+    for direct in on off; do
+        dir="${workdir}/bound/coverage-${direct}"
+        a="${dir}/checkout-a"
+        b="${dir}/checkout-b"
+        write_bound_tree "$a" none "rootbound-coverage-${direct}"
+        write_bound_tree "$b" none "rootbound-coverage-${direct}"
+        no_direct="PACE_E2E_CASE=coverage"
+        [[ "$direct" == off ]] && no_direct="PACE_NO_DIRECT=1"
+        cov="-fprofile-instr-generate -fcoverage-mapping"
+        bound_compile "$a" "${dir}/a.log" "$cov" "$no_direct" || fail "coverage/direct ${direct}: checkout a failed"
+        bound_compile "$b" "${dir}/b.log" "$cov" "$no_direct" || fail "coverage/direct ${direct}: checkout b failed"
+        cp "${a}/build/u.o" "${dir}/a.o"
+        rm -f "${a}/build/u.o"
+        bound_compile "$a" "${dir}/a2.log" "$cov" "$no_direct" || fail "coverage/direct ${direct}: checkout a failed again"
+        oa="$(bound_outcome "${dir}/a.log")"
+        ob="$(bound_outcome "${dir}/b.log")"
+        oa2="$(bound_outcome "${dir}/a2.log")"
+        if [[ "$oa" != MISS || "$ob" != BOUND-MISS || "$oa2" != BOUND-HIT ]]; then
+            cat "${dir}/a.log" "${dir}/b.log" "${dir}/a2.log"
+            fail "coverage/direct ${direct}: a=${oa} b=${ob} (want BOUND-MISS) a-again=${oa2} (want BOUND-HIT)"
+        fi
+        if [[ "$direct" == on ]]; then
+            grep -q "pace-cc: MANIFEST stored" "${dir}/a.log" \
+                || { cat "${dir}/a.log"; fail "coverage/direct on: checkout a recorded no manifest"; }
+            grep -q "the direct-mode object is root-bound and this checkout has no copy" "${dir}/b.log" \
+                || { cat "${dir}/b.log"; fail "coverage/direct on: checkout b did not follow a's manifest"; }
+        fi
+        if cmp -s "${dir}/a.o" "${b}/build/u.o"; then
+            fail "coverage/direct ${direct}: checkout b was served checkout a's coverage object"
+        fi
+        cmp -s "${dir}/a.o" "${a}/build/u.o" \
+            || fail "coverage/direct ${direct}: checkout a's hit is not the object it stored"
+        echo "   coverage, direct ${direct}: a=${oa} b=${ob} a-again=${oa2}"
+    done
+else
+    echo "   skipped: ${compiler} is not clang, which alone has source-based coverage"
+fi
 
 # --- 11: a save DURING a compile records nothing unsound (#1650) -------------
 # The launcher used to hash its manifest AFTER the compile, so a save landing during it
