@@ -174,6 +174,7 @@ set(_pace_cc_sources
     DependencyOutput.cpp
     DependencyProbe.cpp
     DirectManifest.cpp
+    ExtraOutputs.cpp
     HitVerification.cpp
     InputFiles.cpp
     InputWitness.cpp
@@ -318,6 +319,7 @@ if(PACE_BUILD_TESTS)
         CacheKey_test.cpp
         ParallelFor_test.cpp
         CacheProtocol_test.cpp
+        ExtraOutputs_test.cpp
         HitVerification_test.cpp
         InputFiles_test.cpp
         InputWitness_test.cpp

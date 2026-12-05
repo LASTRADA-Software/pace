@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "ArgumentDenials.hpp"
 #include "CmdLine.hpp"
 #include "CompileJob.hpp"
 #include "StubObjectTestSupport.hpp"
@@ -778,6 +779,24 @@ TEST_CASE("SafeSourceName keeps a name that is one, and replaces every name that
     CHECK(SafeSourceName("LPT9.cc") == "tu.cc");
     // ... and a name that merely starts like one is ordinary.
     CHECK(SafeSourceName("console.cpp") == "console.cpp");
+}
+
+TEST_CASE("A worker refuses every gcov coverage spelling by row", "[compile-job][1796]")
+{
+    // The launcher caches a coverage compile WITH its `.gcno`, which a worker does not
+    // return, so it never asks for a lease for one. These are the worker's own answer, and
+    // by ROW: an operator naming the flag admits nothing.
+    for (auto const* flag: { "--coverage", "-coverage", "-ftest-coverage" })
+    {
+        INFO("argument " << flag);
+        std::vector<std::string> const naming { std::string { flag } };
+        CHECK(FindDeniedArgument(flag, DriverFamily::Gnu) != nullptr);
+        CHECK_FALSE(IsAcceptableJobArgument(flag, DriverOf(Flavor::Gcc), naming));
+        CHECK_FALSE(IsAcceptableJobArgument(flag, DriverOf(Flavor::Clang), naming));
+    }
+    // The control: the flag that only instruments, writing no notes, is the profile family's.
+    CHECK(FindDeniedArgument("-fprofile-arcs", DriverFamily::Gnu) != nullptr);
+    CHECK(FindDeniedArgument("-O2", DriverFamily::Gnu) == nullptr);
 }
 
 TEST_CASE("IsAcceptableJobArgument admits the code-generation flags a compile carries", "[compile-job]")

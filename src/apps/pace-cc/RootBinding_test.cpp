@@ -247,6 +247,23 @@ class BoundCheckout
     return EncodeCompileValue(value);
 }
 
+/// The value a compile of @p object stores, before it is encoded: what `PlanStore` scans.
+/// @param object The object file. @return The value, its object alone.
+[[nodiscard]] CompileValue Stored(std::span<std::byte const> object)
+{
+    CompileValue value;
+    value.objectBlob.assign(object.begin(), object.end());
+    return value;
+}
+
+/// @param text Bytes spelled as text. @return Them.
+[[nodiscard]] std::vector<std::byte> BytesOf(std::string_view text)
+{
+    std::vector<std::byte> bytes;
+    std::ranges::transform(text, std::back_inserter(bytes), [](char c) { return static_cast<std::byte>(c); });
+    return bytes;
+}
+
 /// @param value A decoded value. @return Its object blob as text.
 [[nodiscard]] std::string BlobText(CompileValue const& value)
 {
@@ -914,17 +931,77 @@ TEST_CASE("A portable object is stored under its own key and a bound one behind 
     constexpr std::string_view Portable = "0123456789abcdef0123456789abcdef";
     auto const checkout = CheckoutAt(RootA);
 
-    auto const portable = PlanStore(std::string { Portable }, BuildCoff(ClSections("CODE"), 1), checkout, std::nullopt);
+    auto const portable =
+        PlanStore(std::string { Portable }, Stored(BuildCoff(ClSections("CODE"), 1)), checkout, std::nullopt);
     CHECK(portable.scan.binding == RootBinding::Portable);
     CHECK(portable.objectKey == Portable);
     CHECK_FALSE(portable.markerKey.has_value());
 
     auto const boundImage = BuildCoff({ { .name = ".rdata", .data = R"(D:\work\checkout-a\src\tu.cpp)" } }, 1);
-    auto const bound = PlanStore(std::string { Portable }, boundImage, checkout, std::nullopt);
+    auto const bound = PlanStore(std::string { Portable }, Stored(boundImage), checkout, std::nullopt);
     CHECK(bound.scan.binding == RootBinding::Bound);
     CHECK(bound.scan.parts == CheckoutParts {}.With(CheckoutPart::SourceRoot));
     CHECK(bound.objectKey == ComputeRootBoundKey(Portable, checkout, bound.scan.parts));
     CHECK(bound.markerKey == std::optional<std::string> { Portable });
+}
+
+TEST_CASE("Coverage notes naming the checkout bind an object that names none", "[launcher][rootbinding][1796]")
+{
+    // gcc writes the working directory and the source path into the `.gcno` as plain strings,
+    // and the object beside it may name nothing a program sees. The pair is served together,
+    // so the notes bind it: a second checkout must not be handed the first one's notes.
+    constexpr std::string_view Portable = "0123456789abcdef0123456789abcdef";
+    auto const checkout = CheckoutAt(RootA);
+    auto value = Stored(BuildCoff(ClSections("CODE"), 1));
+    REQUIRE(PlanStore(std::string { Portable }, value, checkout, std::nullopt).scan.binding == RootBinding::Portable);
+
+    value.extraOutputs.push_back(
+        ExtraOutput { .kind = ExtraOutputKind::GcovNotes,
+                      .bytes = BytesOf(std::string { "oncg\x01" } + std::string { RootA } + R"(\build)") });
+    auto const plan = PlanStore(std::string { Portable }, value, checkout, std::nullopt);
+    CHECK(plan.scan.binding == RootBinding::Bound);
+    CHECK(plan.scan.parts.Contains(CheckoutPart::BuildTree));
+    CHECK(plan.scan.evidence.contains("coverage notes"));
+    CHECK(plan.objectKey == ComputeRootBoundKey(Portable, checkout, plan.scan.parts));
+    CHECK(plan.markerKey == std::optional<std::string> { Portable });
+
+    // The control: notes naming nothing of this checkout leave a portable object portable.
+    auto portableNotes = Stored(BuildCoff(ClSections("CODE"), 1));
+    portableNotes.extraOutputs.push_back(
+        ExtraOutput { .kind = ExtraOutputKind::GcovNotes, .bytes = BytesOf("oncg/usr/include/stdio.h") });
+    CHECK(PlanStore(std::string { Portable }, portableNotes, checkout, std::nullopt).scan.binding == RootBinding::Portable);
+}
+
+TEST_CASE("The parts a value is bound to are the union of its object's and its notes'", "[launcher][rootbinding][1796]")
+{
+    // The object names the source root, the notes the build tree: a key folding either one
+    // alone would serve the pair to a checkout that shares only that part.
+    constexpr std::string_view Portable = "0123456789abcdef0123456789abcdef";
+    auto const checkout = CheckoutAt(RootA);
+    auto value = Stored(BuildCoff({ { .name = ".rdata", .data = R"(D:\work\checkout-a\src\tu.cpp)" } }, 1));
+    auto const objectOnly = ScanStoredValue(value, checkout);
+    REQUIRE(objectOnly.parts == CheckoutParts {}.With(CheckoutPart::SourceRoot));
+
+    value.extraOutputs.push_back(ExtraOutput { .kind = ExtraOutputKind::GcovNotes,
+                                               .bytes = BytesOf(std::string { RootA } + R"(\build\CMakeFiles)") });
+    auto const both = ScanStoredValue(value, checkout);
+    CHECK(both.binding == RootBinding::Bound);
+    CHECK(both.parts.Contains(CheckoutPart::SourceRoot));
+    CHECK(both.parts.Contains(CheckoutPart::BuildTree));
+    CHECK(PlanStore(std::string { Portable }, value, checkout, std::nullopt).objectKey
+          == ComputeRootBoundKey(Portable, checkout, both.parts));
+}
+
+TEST_CASE("A value carrying a file beside its blob is never read as a marker", "[launcher][rootbinding][1796]")
+{
+    // A marker carries no region and no extra output; a blob that merely begins like one
+    // beside a file is an object, served as one -- never a marker followed to another key.
+    auto const marker = DecodeCompileValue(EncodeRootBoundMarker(CheckoutParts::All()));
+    REQUIRE(marker.has_value());
+    REQUIRE(ReadRootBoundMarker(*marker).kind == MarkerKind::Marker);
+    auto withNotes = *marker;
+    withNotes.extraOutputs.push_back(ExtraOutput { .kind = ExtraOutputKind::GcovNotes, .bytes = BytesOf("oncg") });
+    CHECK(ReadRootBoundMarker(withNotes).kind == MarkerKind::Object);
 }
 
 TEST_CASE("A compile that met a marker stores bound whatever its object says", "[launcher][rootbinding]")
@@ -934,7 +1011,7 @@ TEST_CASE("A compile that met a marker stores bound whatever its object says", "
     constexpr std::string_view Portable = "0123456789abcdef0123456789abcdef";
     auto const checkout = CheckoutAt(RootA);
     auto const met = CheckoutParts {}.With(CheckoutPart::BuildTree);
-    auto const plan = PlanStore(std::string { Portable }, BuildCoff(ClSections("CODE"), 1), checkout, met);
+    auto const plan = PlanStore(std::string { Portable }, Stored(BuildCoff(ClSections("CODE"), 1)), checkout, met);
     CHECK(plan.scan.binding == RootBinding::Bound);
     CHECK(plan.scan.evidence.contains("marker"));
     CHECK(plan.scan.parts == met);
@@ -977,7 +1054,7 @@ TEST_CASE("Every followed marker reaches the store, whatever the bound key held"
         REQUIRE(fetched.markerParts.has_value());
 
         // What the launcher then compiles names nothing, and the plan still keeps it bound.
-        auto const plan = PlanStore(portable, BuildCoff(ClSections("CODE"), 1), checkout, fetched.markerParts);
+        auto const plan = PlanStore(portable, Stored(BuildCoff(ClSections("CODE"), 1)), checkout, fetched.markerParts);
         CHECK(plan.scan.binding == RootBinding::Bound);
         CHECK(plan.scan.parts == met);
         CHECK(plan.objectKey == boundKey);
@@ -1030,7 +1107,7 @@ namespace
 {
     std::string const portable = "0123456789abcdef0123456789abcdef";
     std::map<std::string, std::vector<std::byte>> cache;
-    auto const plan = PlanStore(portable, object, a, std::nullopt);
+    auto const plan = PlanStore(portable, Stored(object), a, std::nullopt);
     cache[plan.objectKey] = ObjectValue("A'S OBJECT");
     if (plan.markerKey.has_value())
         cache[Testing::Unwrap(plan.markerKey)] = EncodeRootBoundMarker(plan.scan.parts);
@@ -1080,7 +1157,7 @@ TEST_CASE("A marker sends another checkout to a key it never stored", "[launcher
     std::map<std::string, std::vector<std::byte>> cache;
 
     auto const objectA = BuildCoff({ { .name = ".rdata", .data = R"(D:\work\checkout-a\src\tu.cpp)" } }, 1);
-    auto const plan = PlanStore(portable, objectA, layoutA, std::nullopt);
+    auto const plan = PlanStore(portable, Stored(objectA), layoutA, std::nullopt);
     REQUIRE(plan.markerKey.has_value());
     cache[plan.objectKey] = ObjectValue("A'S OBJECT");
     cache[Testing::Unwrap(plan.markerKey)] = EncodeRootBoundMarker(plan.scan.parts);

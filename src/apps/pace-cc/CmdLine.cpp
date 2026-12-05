@@ -688,10 +688,17 @@ namespace
         // `-fsave-optimization-record`, `-fcallgraph-info`, `-aux-info`). A hit restores the
         // object alone, so the side file is missing or from another compile.
         { .spelling = "-gsplit-dwarf", .families = DriverFamily::Gnu },
+        // The coverage notes are the one side file a hit restores (#1796): a stored value
+        // carries the `.gcno` beside the object, from the same compile, so the random stamp
+        // gcc writes into both still matches. `ParseCommand` admits these spellings exactly,
+        // by `GcovNotesSwitches`, before it asks this table; a longer one
+        // (`-coverage-notes-file=`, a cc1 option) or one through a pass-through is still
+        // refused here. The rows stay because the flag STILL writes a second artefact: a worker
+        // returns only the object, so `ProducesSideArtefact` keeps refusing it at both ends of
+        // dispatch. The single-dash spelling is the same option to gcc and clang, and writes
+        // the same `.gcno`. Only `--coverage` was a row once, so `-coverage` was cached and a
+        // hit left the build without its notes file.
         { .spelling = "--coverage", .families = DriverFamily::Gnu },
-        // The single-dash spelling is the same option to gcc and clang, and writes the same
-        // `.gcno`. Only `--coverage` was a row, so `-coverage` was cached and a hit left the
-        // build without its notes file.
         { .spelling = "-coverage", .families = DriverFamily::Gnu },
         { .spelling = "-ftest-coverage", .families = DriverFamily::Gnu },
         { .spelling = "-ftime-trace", .families = DriverFamily::Gnu },
@@ -822,6 +829,136 @@ namespace
                           .match = FlagMatch::Prefix,
                           .reason = "a depfile requested through -Wp is one a hit cannot reproduce" },
     };
+
+    /// Arguments that move the coverage notes file away from where `GcovNotesPathFor` puts it
+    /// -- beside the object, named for it -- so a coverage compile carrying one is refused
+    /// rather than restored to a guessed path (#1796). Asked only of a line that writes the
+    /// notes; elsewhere they move nothing a hit restores. gcc's `-fprofile-note=` names the file
+    /// outright, and `-dumpdir` and `-dumpbase` (and `-dumpbase-ext`) move every auxiliary
+    /// output, which gcc and clang derive differently. `-fprofile-dir` leaves the notes where
+    /// they are, so it is no row HERE -- which says nothing about the `.gcda` path it embeds in
+    /// the object, and whether that keeps an entry to its checkout is the root-binding scan's
+    /// question, not this table's.
+    constexpr std::array GcovNotesPlacementFlags {
+        UncacheableFlag { .spelling = "-fprofile-note=",
+                          .families = DriverFamily::Gnu,
+                          .match = FlagMatch::Prefix,
+                          .reason = "-fprofile-note names the coverage notes file away from the object, where a hit "
+                                    "could not restore it" },
+        UncacheableFlag { .spelling = "-dumpdir",
+                          .families = DriverFamily::Gnu,
+                          .match = FlagMatch::Prefix,
+                          .reason = "-dumpdir moves the coverage notes file away from the object, where a hit could "
+                                    "not restore it" },
+        UncacheableFlag { .spelling = "-dumpbase",
+                          .families = DriverFamily::Gnu,
+                          .match = FlagMatch::Prefix,
+                          .reason = "-dumpbase renames the coverage notes file, and gcc and clang derive it "
+                                    "differently, so a hit could not restore it" },
+    };
+
+    /// What one argument says about whether a GNU compile writes gcov's notes file.
+    enum class GcovNotesSwitch : std::uint8_t
+    {
+        None,     ///< Nothing.
+        Coverage, ///< `--coverage` / `-coverage`: notes, whatever else the line says.
+        TestOn,   ///< `-ftest-coverage`: notes, unless a later `-fno-test-coverage` says otherwise.
+        TestOff,  ///< `-fno-test-coverage`: no notes from `-ftest-coverage`, unless a later one.
+    };
+
+    /// One spelling that switches gcov's notes on or off.
+    struct GcovNotesSwitchRow
+    {
+        std::string_view spelling;
+        GcovNotesSwitch effect;
+    };
+
+    /// The spellings, matched WHOLE and on a GNU driver itself, never through a pass-through.
+    /// Measured on gcc 16 and clang 22 alike: `-ftest-coverage` and `-fno-test-coverage` are
+    /// last-wins, while `--coverage` and `-coverage` write the notes wherever a
+    /// `-fno-test-coverage` stands, before or after them -- and `-fno-profile-arcs` takes
+    /// nothing away from either. A line read any other way would store a `.gcno` the compile
+    /// did not write, or restore none where it wrote one.
+    constexpr std::array GcovNotesSwitches {
+        GcovNotesSwitchRow { .spelling = "--coverage", .effect = GcovNotesSwitch::Coverage },
+        GcovNotesSwitchRow { .spelling = "-coverage", .effect = GcovNotesSwitch::Coverage },
+        GcovNotesSwitchRow { .spelling = "-ftest-coverage", .effect = GcovNotesSwitch::TestOn },
+        GcovNotesSwitchRow { .spelling = "-fno-test-coverage", .effect = GcovNotesSwitch::TestOff },
+    };
+
+    /// What @p arg says about gcov's notes file on @p driver.
+    /// @param arg One argument.
+    /// @param driver The driver's row.
+    /// @return The switch, or `None` for any other argument or a driver that is not GNU.
+    [[nodiscard]] GcovNotesSwitch GcovNotesSwitchOf(std::string_view arg, DriverSpec const& driver)
+    {
+        if (driver.family != DriverFamily::Gnu)
+            return GcovNotesSwitch::None;
+        auto const* const row = core::findOrNull(GcovNotesSwitches, arg, &GcovNotesSwitchRow::spelling);
+        return row == nullptr ? GcovNotesSwitch::None : row->effect;
+    }
+
+    /// Whether a GNU line writes gcov's notes, read argument by argument as the compilers read
+    /// it (`GcovNotesSwitches`): `--coverage` and `-coverage` unconditionally, `-ftest-coverage`
+    /// unless the LAST of it and `-fno-test-coverage` is the latter.
+    class GcovNotesReading
+    {
+      public:
+        /// Take one argument into account.
+        /// @param arg One argument.
+        /// @param driver The driver's row.
+        /// @return True when @p arg was a notes switch, which `ParseCommand` then asks nothing else.
+        [[nodiscard]] bool Read(std::string_view arg, DriverSpec const& driver)
+        {
+            auto const notes = GcovNotesSwitchOf(arg, driver);
+            if (notes == GcovNotesSwitch::Coverage)
+                _coverage = true;
+            else if (notes != GcovNotesSwitch::None)
+                _testCoverage = notes == GcovNotesSwitch::TestOn;
+            return notes != GcovNotesSwitch::None;
+        }
+
+        /// @return Whether the line, read whole, writes the notes.
+        [[nodiscard]] bool WritesNotes() const noexcept
+        {
+            return _coverage || _testCoverage.value_or(false);
+        }
+
+      private:
+        bool _coverage = false;               ///< `--coverage` or `-coverage` was seen.
+        std::optional<bool> _testCoverage {}; ///< The last of `-ftest-coverage` / `-fno-test-coverage`.
+    };
+
+    /// The reason a coverage compile whose object is a dotfile (`-o .x`) is uncacheable: gcc and
+    /// clang name its notes differently, so the launcher cannot say which file a hit restores.
+    constexpr std::string_view DotfileObjectNotes =
+        "the object's name is a dotfile, whose coverage notes gcc and clang name differently, so a hit could not "
+        "restore them";
+
+    /// Name where a line that writes gcov's notes puts them -- beside the object, named for it
+    /// -- or, when an argument moves them or the object is a dotfile, refuse the line rather
+    /// than restore the file to a guessed path.
+    /// @param out The parse so far; gains `gcnoPath` or `uncacheable`.
+    /// @param args The arguments after the compiler.
+    /// @param driver The driver's row.
+    void PlaceGcovNotes(ParsedCommand& out, std::span<std::string const> args, DriverSpec const& driver)
+    {
+        auto const options = args.first(out.endOfOptions.has_value() ? *out.endOfOptions - 1 : args.size());
+        auto const* const moved = core::findIfOrNull(GcovNotesPlacementFlags, [&](UncacheableFlag const& row) {
+            return Overlaps(row.families, driver.family) && std::ranges::any_of(options, [&](std::string const& arg) {
+                       return std::string_view { arg }.starts_with(row.spelling);
+                   });
+        });
+        if (moved != nullptr)
+            out.uncacheable = moved->reason;
+        else if (!out.objPath.empty())
+        {
+            if (auto notes = GcovNotesPathFor(out.objPath); notes.has_value())
+                out.gcnoPath = std::move(*notes);
+            else
+                out.uncacheable = DotfileObjectNotes;
+        }
+    }
 
     /// The reason a GNU `-MD`/`-MMD` with no `-MF` is uncacheable (#1689): the driver derives
     /// the depfile's name from the output, the launcher knows a depfile only through `-MF`, and a
@@ -1411,6 +1548,46 @@ namespace
         return nullptr;
     }
 
+    /// Take a path-valued flag's value into the field its role names, joined (`/Fo<path>`,
+    /// `-MFdep.d`) or from the next argument (`/Fo <path>`, `-o <path>`).
+    /// @param out The parse so far.
+    /// @param match The matched flag and its joined value, if any.
+    /// @param args The arguments after the compiler.
+    /// @param i The flag's index in @p args.
+    /// @return The index `ParseCommand` must not re-process below: past the value when the
+    ///         next argument was consumed, else @p i + 1.
+    [[nodiscard]] std::size_t TakePathValue(ParsedCommand& out,
+                                            PathValueMatch const& match,
+                                            std::span<std::string const> args,
+                                            std::size_t i)
+    {
+        // A pass-through spelling with its value in the next argument: that value
+        // is wrapped in a pass-through of its own, so it is refused, not read.
+        if (match.flag.joinedOnly && match.value.empty())
+        {
+            out.separatedPassThrough = true;
+            return i + 1;
+        }
+        auto const destination = DestinationFor(match.flag.role);
+        // An include directory or a dependency target goes nowhere, and its
+        // separated value is deliberately left to be scanned rather than
+        // consumed: it is not a source path, so nothing downstream reads it.
+        // What a stored depfile must not have respelled is read from the
+        // depfile itself, structurally — see ParseDepFileTargets.
+        if (destination == nullptr)
+            return i + 1;
+
+        if (!match.value.empty())
+        {
+            out.*destination = std::string { match.value };
+            return i + 1;
+        }
+        if (i + 1 >= args.size())
+            return i + 1;
+        out.*destination = args[i + 1];
+        return i + 2; // consume the value argument
+    }
+
     /// Find the flag `arg` must be dropped as, if any: one of the driver's own
     /// drop flags, or a path-valued flag whose role has no business on a
     /// preprocess line.
@@ -1602,6 +1779,22 @@ namespace
     }
 } // namespace
 
+std::optional<std::string> GcovNotesPathFor(std::string_view objPath)
+{
+    // The LAST extension of the last component, measured on gcc 16 and clang 22 alike:
+    // `d/x.cpp.o` gives `d/x.cpp.gcno`, `x.o` gives `x.gcno`, and `x` gives `x.gcno`. A dot in
+    // a directory is not an extension, which is why the component is found first.
+    auto const slash = objPath.find_last_of("/\\");
+    auto const nameStart = slash == std::string_view::npos ? 0 : slash + 1;
+    auto const dot = objPath.find_last_of('.');
+    // A name whose only dot leads it is where the two disagree: `-o .x` writes `.x.gcno` under
+    // gcc and `.gcno` under clang. Not guessed between.
+    if (dot == nameStart && dot != std::string_view::npos)
+        return std::nullopt;
+    auto const stem = dot == std::string_view::npos || dot < nameStart ? objPath : objPath.substr(0, dot);
+    return std::format("{}.gcno", stem);
+}
+
 bool ProducesSideArtefact(std::string_view arg, DriverSpec const& driver)
 {
     // Judged as what a pass-through carries, by the driver it is handed to (#1680): clang-cl
@@ -1762,6 +1955,7 @@ ParsedCommand ParseCommand(std::span<std::string const> argv, SlashArguments sla
     bool sawCompileOnly = false;
     bool preprocessOnly = false;
     bool requestsGnuDepFile = false;
+    GcovNotesReading gcovNotes;
     bool sourceThroughSelector = false;
     std::size_t sources = 0;
     std::size_t skipUntil = 0; // index the next iteration must not re-process
@@ -1828,34 +2022,14 @@ ParsedCommand ParseCommand(std::span<std::string const> argv, SlashArguments sla
         // `/Fo`, used to be.
         if (auto const match = MatchPathValueFlag(a, IntroducersOf(driver.family), driver.family))
         {
-            // A pass-through spelling with its value in the next argument: that value
-            // is wrapped in a pass-through of its own, so it is refused, not read.
-            if (match->flag.joinedOnly && match->value.empty())
-            {
-                out.separatedPassThrough = true;
-                continue;
-            }
-            auto const destination = DestinationFor(match->flag.role);
-            // An include directory or a dependency target goes nowhere, and its
-            // separated value is deliberately left to be scanned rather than
-            // consumed: it is not a source path, so nothing downstream reads it.
-            // What a stored depfile must not have respelled is read from the
-            // depfile itself, structurally — see ParseDepFileTargets.
-            if (destination == nullptr)
-                continue;
-
-            if (!match->value.empty())
-            {
-                out.*destination = std::string { match->value };
-                continue;
-            }
-            if (i + 1 < args.size())
-            {
-                out.*destination = args[i + 1];
-                skipUntil = i + 2; // consume the value argument
-            }
+            skipUntil = TakePathValue(out, *match, args, i);
             continue;
         }
+
+        // The one side file a hit restores, asked BEFORE the refusal below, which still
+        // names it: the stored value carries the notes beside the object (#1796).
+        if (gcovNotes.Read(a, driver))
+            continue;
 
         // Asked of every argument, and of the SOURCE too by way of its extension
         // below: a compile that also writes a BMI, a precompiled header or `cl`'s
@@ -1906,6 +2080,9 @@ ParsedCommand ParseCommand(std::span<std::string const> argv, SlashArguments sla
 
     if (requestsGnuDepFile && out.depPath.empty() && out.uncacheable.empty())
         out.uncacheable = UnnamedDepFile;
+
+    if (gcovNotes.WritesNotes() && out.uncacheable.empty())
+        PlaceGcovNotes(out, args, driver);
 
     // A line whose compiler reads a file outside the preprocessed input -- GCC's contracts
     // reopen the source -- is one the key cannot describe and a worker cannot reproduce.
@@ -2118,6 +2295,13 @@ std::expected<std::vector<std::string>, std::string> RemoteCompileArgs(ParsedCom
     // dispatch half's own answer for a caller that never asked it.
     if (auto const* const row = ExternalInputDependence(argv, driver); row != nullptr)
         return std::unexpected(std::format("{} keeps this compile here: {}", row->spelling, row->reason));
+
+    // A coverage compile is cached with its notes file (#1796), and a worker returns the object
+    // alone -- so the `.gcno` would be missing, or another build's beside this one's stamp. Asked
+    // here, before a lease, and again by the worker, whose allowlist refuses the flag by row.
+    if (!cmd.gcnoPath.empty())
+        return std::unexpected(
+            std::string { "the compile writes coverage notes beside its object, which a worker does not return" });
 
     // Asked FIRST, before a single argument is examined: whether the job can be dispatched at
     // all, and in which language (`DispatchedLanguage`).

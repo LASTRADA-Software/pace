@@ -74,7 +74,8 @@ enum class FetchObservation : std::uint8_t
     /// Decoded, but the object could not be written here. The cache is not usable on
     /// this machine right now.
     HitObjectUnwritable,
-    /// Decoded, but the DEPFILE this build names could not be written. Nothing about the
+    /// Decoded, but the DEPFILE this build names -- or another file a restore writes before
+    /// the object, the coverage notes (#1796) -- could not be written. Nothing about the
     /// cache: the entry is fine and the object was not touched, since it is written last.
     HitDepFileUnwritable,
     /// Decoded, but a dependency it replays is missing here, so what it asserts is
@@ -222,9 +223,11 @@ inline constexpr std::size_t DepFileRegionIndex = 2;
 enum class HitDisposition : std::uint8_t
 {
     Served,            ///< Object and depfile written, streams replayed.
-    Stale,             ///< A replayed dependency is missing here; recompile and re-store.
+    Stale,             ///< A replayed dependency is missing here, or the value does not carry exactly the
+                       ///< files beside the object this compile writes (#1796); recompile and re-store.
     ObjectUnwritable,  ///< The object could not be written; abandon the cache.
-    DepFileUnwritable, ///< The depfile could not be written; the object was not touched.
+    DepFileUnwritable, ///< The depfile, or another file written before the object (the coverage
+                       ///< notes, #1796), could not be written; the object was not touched.
 };
 
 /// Fold what the fetch actually produced into one observation.
