@@ -88,10 +88,33 @@ and comment lines, so a comment inserted above a function kept the key while
 edited file was served the object built before the edit.
 
 A compile that writes a file beside its object -- `-gsplit-dwarf` (`.dwo`),
-`--coverage` / `-ftest-coverage` (`.gcno`), `-ftime-trace`, `-fstack-usage`,
-`-save-temps`, `-fdump-*`, `-fsave-optimization-record`, `-fcallgraph-info`,
-`-aux-info` -- is not cached: a hit restores only the object and the depfile, so
-the side file would be missing or left over from another build.
+`-ftime-trace`, `-fstack-usage`, `-save-temps`, `-fdump-*`,
+`-fsave-optimization-record`, `-fcallgraph-info`, `-aux-info` -- is not cached: a
+hit restores only the object and the depfile, so the side file would be missing or
+left over from another build.
+
+**gcov coverage is the exception** ([#1796](https://github.com/LASTRADA-Software/pace/issues/1796)).
+`--coverage`, `-coverage` and `-ftest-coverage` (gcc and clang) write a `.gcno`
+notes file beside the object, named from the object path (`obj/a.cpp.o` writes
+`obj/a.cpp.gcno`), and the stored value carries those notes with the object. A hit
+restores both, from the same compile -- gcc stamps the two with one random number,
+so notes from any other compile leave the counters unreadable -- writing the notes
+before the object, whose rename stays the commit. A value that lacks the notes this
+compile writes, or carries notes it does not write, is a stale hit: the compile runs
+and the value is stored again. The notes name the source path and the working
+directory, so they are scanned for the checkout like the object is, and an entry is
+bound to every part of the checkout either file names: a second checkout compiles
+its own notes rather than being handed the first one's. Three things keep such a
+compile uncached, because they move the notes where the launcher would not look for
+them: `-fprofile-note=`, `-dumpdir` and `-dumpbase` (and `-dumpbase-ext`).
+`PACE_VERBOSE` names the one it met. So does an object named as a dotfile
+(`-o .x`), whose notes gcc and clang name differently. Whether a line writes notes
+is read as the compilers read it: `-ftest-coverage` and `-fno-test-coverage` are
+last-wins, and `--coverage` writes them whatever `-fno-test-coverage` says. Before
+such a compile runs, the launcher removes any `.gcno` at the notes path, so what
+it stores is the file this compile wrote and never one an earlier build left. A coverage compile is **never distributed**: a
+worker returns the object alone. `-fprofile-arcs` alone writes no notes, and is
+cached as any compile is. A hit's `valueBytes` in the stats counts the notes with the object.
 
 Nor is a compile that reads a file the key cannot see: a profile
 (`-fprofile-use`, `-fprofile-sample-use`, `-fauto-profile`, clang's
@@ -534,13 +557,18 @@ the identity probe is forced to English,
 ([#879](https://github.com/LASTRADA-Software/pace/issues/879)), so a value written
 by a generation-2 build is refused rather than replayed.
 
-The byte has moved three times since: to 4 for
+The byte has moved five times since: to 4 for
 [#202](https://github.com/LASTRADA-Software/pace/issues/202), to 5 for
 [#1270](https://github.com/LASTRADA-Software/pace/issues/1270), which put back the
-half of the note anchor #891 gave away, and to **6**, where an MSVC-family compile's
+half of the note anchor #891 gave away, to 6, where an MSVC-family compile's
 replayed warnings, errors and `note:` lines stopped naming the checkout that stored them
 and a stored path's `..` segments are collapsed
-([#1593](https://github.com/LASTRADA-Software/pace/issues/1593)). Each of those is
+([#1593](https://github.com/LASTRADA-Software/pace/issues/1593)), to 7, which
+finished that work: a collapsed path under no root is stored as its collapsed absolute
+spelling, the MSVC diagnostic head reads `(<line>) : ` and clang-cl's GCC-format head,
+and a UNC share is the anchor `..` cannot climb past; and to **8**, where a value
+carries the files a compile writes beside its object -- so far gcov's `.gcno`
+([#1796](https://github.com/LASTRADA-Software/pace/issues/1796)). Each of those is
 its own cold cache, and the
 paragraph below applies to every one of them unchanged. **Expect one cold cache on the
 upgrade** — one, because a refused generation now falls through to the miss path and the
@@ -1231,9 +1259,10 @@ Two things this is **not**:
   `-fauto-profile`, `-fprofile-instr-use`); a plugin (`-fplugin=`,
   `-fpass-plugin=`); a specs file; `-B`; a depfile requested through `-Wp,-MD` or
   by `-MD`/`-MMD` without `-MF` (CMake always passes `-MF`); a side file
-  (`-gsplit-dwarf`, `--coverage` or `-coverage`, `-ftime-trace`, `-fstack-usage`,
-  `-save-temps`); a `<header>.gch` gcc would read in place of a header; or a
-  compiler whose version probe answered nothing.
+  (`-gsplit-dwarf`, `-ftime-trace`, `-fstack-usage`, `-save-temps`); a gcov
+  coverage compile whose notes `-fprofile-note=`, `-dumpdir` or `-dumpbase` moves;
+  a `<header>.gch` gcc would read in place of a header; or a compiler whose
+  version probe answered nothing.
 - A compile is **not cached** while an environment variable that adds compiler
   arguments or picks the programs a driver runs is set: `CL`, `_CL_`
   (`cl`, `clang-cl`), `CCC_OVERRIDE_OPTIONS` (clang), `COMPILER_PATH`,

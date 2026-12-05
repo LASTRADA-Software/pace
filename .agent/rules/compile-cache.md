@@ -96,7 +96,10 @@ collapse or a mis-serve and is now covered by regression tests:
     second derivation of "which spellings are this root", or a mapping that can
     happen without the recording, is the defect.
 
-- **A compile that writes a second artefact is not cached at all.** What a hit
+- **A compile that writes a second artefact is not cached at all** -- with ONE exception,
+  gcov's notes file, which the stored value carries beside the object (#1796; see
+  [the files a hit restores beside the object](#a-file-a-hit-restores-beside-the-object-travels-in-the-value)).
+  What a hit
   reproduces is the object and the dependency record; a **C++ module interface
   unit** also writes a BMI (`.ifc`, `.pcm`), and `/Yc` a precompiled header.
   `cl /Zi` and `/ZI` write the translation unit's types into a PDB shared across the
@@ -142,6 +145,61 @@ cold cache, so `scripts/compile-cache-e2e.sh` (POSIX) and
 `run-launcher-e2e.ps1` (Windows) assert them end-to-end in CI on both
 platforms.
 
+
+## A file a hit restores beside the object travels IN the value
+<!-- agent-tripwire: A new `ExtraOutputKind` is a `CompileValueVersion` bump -->
+
+Generation 8 (#1796) gave a value `extraOutputs`: files a compile writes beside its object
+that a hit restores WITH it, from the same compile. gcov's notes (`ExtraOutputKind::GcovNotes`)
+are the first; gcc writes one random stamp into the `.gcno` and the object, so notes from any
+other compile make the counters unreadable. One value rather than a second entry, because two
+entries can be evicted, raced and served apart.
+
+**A new kind is a generation bump, never a skip.** A reader refuses a whole value whose kind
+it does not know, or that repeats one, as malformed: skipping an unknown file would restore the
+object without a file it was compiled with, which is the hazard the field exists to close. And
+a node's tier stores a malformed value verbatim, so a server that did not know the kind would
+store a value no reader of its generation decodes. The conformance pipeline carries one extra
+of every kind the decoder accepts, so adding a kind without the bump fails the generation pin.
+
+## Root binding is a UNION over the object and every extra output
+<!-- agent-tripwire: The root-binding scan is a UNION over the object AND every extra output -->
+
+`ScanStoredValue` scans the object AND each extra output, and `PlanStore` binds the entry by
+every part of the checkout ANY of them names. A file restored with the object is served into
+exactly the checkouts the object is, so a path either names binds the pair: gcc writes the
+working directory and the source path into the `.gcno` as plain strings, while the object
+beside it may name neither. Scanning the object alone handed a second checkout the first one's
+notes. A root-bound MARKER carries no text region and no extra output (`ReadRootBoundMarker`),
+so a value carrying one is never read as a marker.
+
+## An extra output's placement is exact, or there is no hit
+<!-- agent-tripwire: An extra output is placed EXACTLY or the line is uncacheable -->
+
+**The path is the compilers' own rule, or the line is not cached.** `GcovNotesPathFor` names
+the notes from the object path (last extension of the last component), as gcc and clang both
+do when nothing moves the file. What moves it -- `-fprofile-note=`, `-dumpdir`, `-dumpbase` --
+makes the line uncacheable, and so does a dotfile object (`-o .x`), which gcc names `.x.gcno`
+and clang `.gcno`. WHETHER the compile writes notes is read as the compilers read it:
+`-ftest-coverage`/`-fno-test-coverage` are last-wins, `--coverage`/`-coverage` write notes
+regardless (`GcovNotesSwitches`).
+
+**The value carries exactly the kinds the compile writes, or the hit is STALE**
+(`PlaceExtraOutputs`): missing notes or notes the compile does not write recompile and
+re-store, and never restore the object alone. **And the store reads back only what THIS
+compile wrote**: the paths are emptied before the local compile (`ClearExtraOutputs`), so a
+leftover `.gcno` from an earlier build is never stored beside a fresh object. A restore writes
+the extras before the object, whose rename stays the commit; a verification sets aside and
+puts back every served file, not the object alone.
+
+## A compile that writes an extra output is never dispatched
+<!-- agent-tripwire: A coverage compile is never dispatched: a worker returns the object alone -->
+
+A worker returns the object, nothing else, so a compile with a `gcnoPath` would come back
+without its notes. `RemoteCompileArgs` refuses it before a lease, and the worker refuses
+`--coverage`, `-coverage` and `-ftest-coverage` by `DeniedArguments` ROW -- not by absence --
+so `--allow-compile-arg` cannot re-admit them. Carrying extras on the wire is a protocol
+change, not a launcher one.
 
 ## A compiler that reopens the SOURCE by path is neither cached nor dispatched
 
@@ -2731,7 +2789,9 @@ zero exit code, and stays that way, because a direct hit never re-records. Batch
   (this machine's CPU), a profile, a plugin, a specs file, `-B`, and a depfile named through
   `-Wp,` or not named at all (`-MD` without `-MF`) are `UncacheableFlags` rows, each with the
   reason the launcher prints; `-gsplit-dwarf`, `--coverage`, `-ftime-trace`, `-fstack-usage` and
-  `-save-temps` are `SideArtefacts` rows; and a `<header>.gch` gcc would read in place of a
+  `-save-temps` are `SideArtefacts` rows (the gcov spellings are read by `GcovNotesSwitches`
+  first, and cached WITH their notes -- the rows stay so that dispatch still refuses them,
+  #1796); and a `<header>.gch` gcc would read in place of a
   header is checked for after the key's preprocess. A trailing `-x` decides nothing for a GNU
   driver, and dispatch reads only the selectors before the source (#1697). A driver whose
   identity probe answered nothing keys on its file name, which every version shares, so that
