@@ -170,7 +170,7 @@ launcher's cache key is made of. Before `apps/pace-cc/`, `CompileCache/`.
 - Bump `manifest-v*` whenever `objkey-v*` moves. The reverse is not required.
 - The key, the object and the manifest are taken at THREE moments, so a save between them files one
   content under another's key (#1650): `Cc::InputWitness` decides by identity and a fenced T0, never mtime alone.
-- A compile that writes a second artefact (a BMI, a PCH, `cl`'s `/Zi` PDB) or reads a PCH (`/Yu`) is refused. One whose compiler REOPENS THE SOURCE by path (GCC contracts, ON by default under `-std=c++26`) is neither cached nor dispatched: `ExternalInputArguments`, a WHOLE-LINE fold both ends read.
+- A compile that writes a second artefact (a BMI, a PCH, `cl`'s `/Zi` PDB), reads a PCH (`/Yu`) or reads a BMI is refused. One whose compiler REOPENS THE SOURCE by path (GCC contracts, ON by default under `-std=c++26`) is neither cached nor dispatched: `ExternalInputArguments`, a WHOLE-LINE fold both ends read.
 - The compiler identity is the driver AND the target it generates for. The **key** folds
   the target, the **fingerprint** must not.
 - The FINGERPRINT folds the driver's argument GRAMMAR (`DriverGrammarName`) — a NAME, never

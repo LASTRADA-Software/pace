@@ -150,7 +150,7 @@ namespace
     /// volatile flag family GCC and Clang have: a new code-loading `-f*` in a future
     /// release would be admitted *by default* until somebody noticed. That is not
     /// hypothetical -- `-fmodule-mapper=|program args` makes GCC spawn a subprocess
-    /// (this tree already declares it a side-artefact flag), and `-fpass-plugin=x.so`
+    /// (this tree already declares it a module-interface input), and `-fpass-plugin=x.so`
     /// is Clang's new pass-manager plugin loader. Neither begins with `-fplugin`, and
     /// neither carries a path separator, so neither a carve-out on that spelling nor
     /// the shape rule beneath it would have stopped them. Enumeration makes the whole
@@ -733,11 +733,12 @@ namespace
         if (arg.starts_with('@'))
             return BuiltInVerdict::Refused; // a response file names a path with no separator in it
 
-        // Asked of the MAINTAINED table rather than restated as rows here: a flag that
+        // Asked of the MAINTAINED tables rather than restated as rows here: a flag that
         // makes the compile write a second artefact is refused, because only the object
-        // comes back. `-fmodule-mapper=|program args` is on it and makes GCC spawn a
-        // subprocess, so this check is load-bearing rather than tidy.
-        if (ProducesSideArtefact(arg, driver))
+        // comes back, and so is one that makes it read a module interface, which is a file
+        // on the client (#1802). `-fmodule-mapper=|program args` is on the second and makes
+        // GCC spawn a subprocess, so this check is load-bearing rather than tidy.
+        if (ProducesSideArtefact(arg, driver) || ReadsModuleInterface(arg, driver))
             return BuiltInVerdict::Refused;
 
         // The language the client states for a preprocessed input, read out of the

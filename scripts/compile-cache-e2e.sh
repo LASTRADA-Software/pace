@@ -778,6 +778,59 @@ if cmp -s "${workdir}/edited-1.o" "${edited}/build/e.o"; then
 fi
 echo "   an edit re-keys, and the object follows the source"
 
+# --- 6b: a module consumer is not served an object built against an old BMI --
+# A translation unit that `import`s a module reads that module's BMI, and nothing the
+# key hashes sees it: the preprocessed text keeps `import m;` verbatim and clang's
+# depfile does not list the `.pcm` (#1802). CMake hands the BMI over in a response
+# file (`@main.cpp.o.modmap` holding `-fmodule-file=m=<pcm>`), which the launcher
+# expands before it parses, so the case passes it the same way. Keyed, the second
+# round below was a HIT: the program returned the OLD interface's value with exit 0. The
+# value is a `constexpr` so that it is compiled INTO the consumer's object: an exported
+# function's body would come from the interface's own object and hide a stale consumer.
+# The interface is precompiled directly, not through the launcher, which refuses a
+# BMI-writing compile on its own grounds; what is asserted is the CONSUMER's refusal.
+echo "== a module consumer is not served an object built against an old BMI =="
+# Captured first: `grep -q` exits at its first match, and under pipefail the
+# producer's SIGPIPE would then be the pipeline's status.
+module_banner="$("$compiler" --version 2>/dev/null || true)"
+if [[ "$module_banner" == *[Cc]lang* ]]; then
+    modules="${workdir}/modules"
+    mkdir -p "${modules}/build"
+    export PACE_SOURCE_DIR="$modules" PACE_BINARY_DIR="${modules}/build"
+    printf 'import m;\nint main() { return answer; }\n' > "${modules}/main.cpp"
+    printf -- '-fmodule-file=m=%s\n' "${modules}/build/m.pcm" > "${modules}/build/main.cpp.o.modmap"
+    for revision in 3 5; do
+        printf 'export module m;\nexport constexpr int answer = %s;\n' "$revision" > "${modules}/m.cppm"
+        "$compiler" -std=c++20 -x c++-module "${modules}/m.cppm" --precompile -o "${modules}/build/m.pcm" \
+            || fail "modules: the interface (revision ${revision}) did not precompile"
+        "$compiler" -std=c++20 -c "${modules}/build/m.pcm" -o "${modules}/build/m.o" \
+            || fail "modules: the interface's BMI (revision ${revision}) did not compile to an object"
+        rm -f "${modules}/build/main.o"
+        "$launcher" "$compiler" -std=c++20 "@${modules}/build/main.cpp.o.modmap" -c "${modules}/main.cpp" \
+            -o "${modules}/build/main.o" 2> "${modules}/consumer-${revision}.log" \
+            || { cat "${modules}/consumer-${revision}.log"; fail "modules: the consumer (revision ${revision}) returned non-zero"; }
+        cat "${modules}/consumer-${revision}.log"
+        "$compiler" "${modules}/build/main.o" "${modules}/build/m.o" -o "${modules}/build/app" \
+            || fail "modules: revision ${revision} did not link"
+        returned=0
+        "${modules}/build/app" || returned=$?
+        [[ "$returned" == "$revision" ]] \
+            || fail "modules: the program returned ${returned} for interface revision ${revision} -- an object built against another BMI"
+    done
+    # Asked after both rounds, so a regression reports the wrong PROGRAM above -- the symptom
+    # #1802 is -- before the outcome that explains it.
+    for revision in 3 5; do
+        if grep -qE "pace-cc: (MISS|HIT)" "${modules}/consumer-${revision}.log"; then
+            fail "modules: a consumer of a module was cached (revision ${revision}), but its key cannot see the BMI"
+        fi
+        grep -q "reads a C++ module interface" "${modules}/consumer-${revision}.log" \
+            || fail "modules: the consumer (revision ${revision}) was not refused for the BMI it reads"
+    done
+    echo "   a module consumer is refused for its BMI, and follows the interface"
+else
+    echo "   skipped: ${compiler} is not clang, whose -fmodule-file= this case drives"
+fi
+
 # --- 7: a relatively-spelled build must still populate a usable manifest -----
 # Direct mode revalidates a translation unit by re-hashing the files its manifest
 # names, and BuildManifest decided what to name by asking ClassifyAgainstRoots —
@@ -2019,7 +2072,8 @@ e2e_launcher_state_assert_caller_untouched
 [[ -z "$dead_inconclusive" ]] \
     || echo "compile-cache E2E: one judgement was NOT made, and this run does not vouch for it -- ${dead_inconclusive}"
 echo "compile-cache E2E OK: miss/hit, byte-identical, >1 MiB values, store ceiling, cross-depth, nested roots," \
-     "moved-header convergence (both layouts keyed apart), an edit re-keying, root-bound objects keyed apart," \
+     "moved-header convergence (both layouts keyed apart), an edit re-keying, a module consumer refused for its BMI," \
+     "root-bound objects keyed apart," \
      "a save during a compile storing nothing unsound," \
      "authentication (refused without a credential, cached with one), and safe fallback"
 exit 0
