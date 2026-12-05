@@ -144,6 +144,12 @@ inline constexpr std::array DeniedArguments {
     DeniedArgument { .spelling = "fcoverage-mcdc", .families = DriverFamily::Any },
     DeniedArgument { .spelling = "fcoverage-prefix-map", .families = DriverFamily::Any },
     DeniedArgument { .spelling = "ftest-coverage", .families = DriverFamily::Any },
+    // gcov's notes by their other two spellings (#1796): `-coverage`, and `--coverage` with one
+    // introducer stripped. The launcher caches such a compile WITH its `.gcno`, which a worker
+    // does not return, so it never asks for a lease for one -- and these are the worker's own
+    // answer, as a row rather than by absence, so `--allow-compile-arg` cannot buy one back.
+    DeniedArgument { .spelling = "coverage", .families = DriverFamily::Any },
+    DeniedArgument { .spelling = "-coverage", .families = DriverFamily::Any },
     // MSVC's separate-PDB debug formats. `/Z7` is allowed above and is the whole
     // reason these two are not: it puts the debug information IN the object, which
     // is the only place a hit can reproduce it. `RemoteCompileArgs` refuses a

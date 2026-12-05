@@ -6,6 +6,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -416,6 +417,42 @@ TEST_CASE("A verification put-back keeps the served object aside until it is con
         CHECK(line.contains("could not verify"));
         CHECK(line.contains(aside.string()));
         CHECK(line.contains("replace"));
+    }
+}
+
+TEST_CASE("A verification put-back restores every served file, the object last", "[launcher][verify][1796]")
+{
+    // A coverage hit served an object AND its notes; a failed fresh compile may have clobbered
+    // both. Putting back the object alone would leave it beside notes from another compile.
+    Testing::ScratchDirectory const scratch { "pace-cc-verify-putback-all" };
+    scratch.Write("u.gcno.pace-verify", "SERVED NOTES");
+    scratch.Write("u.o.pace-verify", "SERVED OBJECT");
+    scratch.Write("u.gcno", "CLOBBERED");
+    scratch.Write("u.o", "CLOBBERED");
+    auto const files = std::to_array<SetAside>({
+        { .aside = scratch / "u.gcno.pace-verify", .served = scratch / "u.gcno" },
+        { .aside = scratch / "u.o.pace-verify", .served = scratch / "u.o" },
+    });
+
+    SECTION("confirmed: both are the served pair again, and both asides are gone")
+    {
+        auto const disk = MakeDiskFiles();
+        auto const result = RestoreServedOutputs(files, *disk);
+        CHECK(result.detail.empty());
+        CHECK(ReadFileShared(scratch / "u.gcno") == std::optional<std::string> { "SERVED NOTES" });
+        CHECK(ReadFileShared(scratch / "u.o") == std::optional<std::string> { "SERVED OBJECT" });
+        CHECK_FALSE(std::filesystem::exists(files[0].aside));
+        CHECK_FALSE(std::filesystem::exists(files[1].aside));
+    }
+
+    SECTION("the notes refused: the object is not put back either, and both asides are kept")
+    {
+        RefusingReplace refusing;
+        auto const result = RestoreServedOutputs(files, refusing);
+        CHECK(result.detail.contains(files[0].aside.string()));
+        CHECK(ReadFileShared(files[0].aside) == std::optional<std::string> { "SERVED NOTES" });
+        CHECK(ReadFileShared(files[1].aside) == std::optional<std::string> { "SERVED OBJECT" });
+        CHECK(ReadFileShared(scratch / "u.o") == std::optional<std::string> { "CLOBBERED" });
     }
 }
 

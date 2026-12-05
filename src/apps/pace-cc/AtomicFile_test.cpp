@@ -223,10 +223,9 @@ TEST_CASE("A restore commits the depfile first and the object last", "[launcher]
     disk.files[depfile] = "OLD DEPS";
     auto const objectBytes = Bytes("NEW OBJECT");
     auto const depBytes = Bytes("NEW DEPS");
-    auto const restored = RestoreOutputs(RestoredFile { .path = object, .bytes = objectBytes },
-                                         RestoredFile { .path = depfile, .bytes = depBytes },
-                                         Writer,
-                                         disk);
+    auto const sides = std::to_array<SideFile>(
+        { { .role = OutputRole::DependencyRecord, .file = RestoredFile { .path = depfile, .bytes = depBytes } } });
+    auto const restored = RestoreOutputs(RestoredFile { .path = object, .bytes = objectBytes }, sides, Writer, disk);
     CHECK(restored.has_value());
     CHECK(disk.replaced == std::vector<std::filesystem::path> { depfile, object });
     CHECK(disk.files == std::map<std::filesystem::path, std::string> { { object, "NEW OBJECT" }, { depfile, "NEW DEPS" } });
@@ -245,10 +244,9 @@ TEST_CASE("A failure between a restore's two writes leaves the old object beside
     disk.failReplaceOnto = object;
     auto const objectBytes = Bytes("NEW OBJECT");
     auto const depBytes = Bytes("NEW DEPS");
-    auto const restored = RestoreOutputs(RestoredFile { .path = object, .bytes = objectBytes },
-                                         RestoredFile { .path = depfile, .bytes = depBytes },
-                                         Writer,
-                                         disk);
+    auto const sides = std::to_array<SideFile>(
+        { { .role = OutputRole::DependencyRecord, .file = RestoredFile { .path = depfile, .bytes = depBytes } } });
+    auto const restored = RestoreOutputs(RestoredFile { .path = object, .bytes = objectBytes }, sides, Writer, disk);
     REQUIRE_FALSE(restored.has_value());
     CHECK(restored.error().role == OutputRole::Object);
     CHECK(restored.error().step == AtomicWriteStep::Replace);
@@ -264,10 +262,9 @@ TEST_CASE("A depfile that cannot be restored leaves the object untouched and nam
     disk.failReplaceOnto = depfile;
     auto const objectBytes = Bytes("NEW OBJECT");
     auto const depBytes = Bytes("NEW DEPS");
-    auto const restored = RestoreOutputs(RestoredFile { .path = object, .bytes = objectBytes },
-                                         RestoredFile { .path = depfile, .bytes = depBytes },
-                                         Writer,
-                                         disk);
+    auto const sides = std::to_array<SideFile>(
+        { { .role = OutputRole::DependencyRecord, .file = RestoredFile { .path = depfile, .bytes = depBytes } } });
+    auto const restored = RestoreOutputs(RestoredFile { .path = object, .bytes = objectBytes }, sides, Writer, disk);
     REQUIRE_FALSE(restored.has_value());
     CHECK(restored.error().role == OutputRole::DependencyRecord);
     CHECK(OutputRoleName(restored.error().role) == "depfile");
@@ -283,8 +280,50 @@ TEST_CASE("A restore with no depfile writes the object alone", "[launcher][atomi
     FakeDisk disk;
     std::filesystem::path const object = "u.obj";
     auto const objectBytes = Bytes("NEW OBJECT");
-    CHECK(RestoreOutputs(RestoredFile { .path = object, .bytes = objectBytes }, std::nullopt, Writer, disk).has_value());
+    CHECK(RestoreOutputs(RestoredFile { .path = object, .bytes = objectBytes }, {}, Writer, disk).has_value());
     CHECK(disk.replaced == std::vector<std::filesystem::path> { object });
+}
+
+TEST_CASE("A restore writes the coverage notes before the object, in the order given", "[launcher][atomicfile][1796]")
+{
+    // The notes carry the stamp the object was compiled with, so a new object beside the
+    // previous `.gcno` is a pair gcov refuses -- the object's rename stays the commit.
+    FakeDisk disk;
+    std::filesystem::path const object = "u.o";
+    std::filesystem::path const depfile = "u.d";
+    std::filesystem::path const notes = "u.gcno";
+    auto const objectBytes = Bytes("NEW OBJECT");
+    auto const depBytes = Bytes("NEW DEPS");
+    auto const notesBytes = Bytes("NEW NOTES");
+    auto const sides = std::to_array<SideFile>({
+        { .role = OutputRole::DependencyRecord, .file = RestoredFile { .path = depfile, .bytes = depBytes } },
+        { .role = OutputRole::CoverageNotes, .file = RestoredFile { .path = notes, .bytes = notesBytes } },
+    });
+    REQUIRE(RestoreOutputs(RestoredFile { .path = object, .bytes = objectBytes }, sides, Writer, disk).has_value());
+    CHECK(disk.replaced == std::vector<std::filesystem::path> { depfile, notes, object });
+    CHECK(disk.files
+          == std::map<std::filesystem::path, std::string> {
+              { object, "NEW OBJECT" }, { depfile, "NEW DEPS" }, { notes, "NEW NOTES" } });
+}
+
+TEST_CASE("Coverage notes that cannot be restored leave the old object and name the notes", "[launcher][atomicfile][1796]")
+{
+    FakeDisk disk;
+    std::filesystem::path const object = "u.o";
+    std::filesystem::path const notes = "u.gcno";
+    disk.files[object] = "OLD OBJECT";
+    disk.files[notes] = "OLD NOTES";
+    disk.failReplaceOnto = notes;
+    auto const objectBytes = Bytes("NEW OBJECT");
+    auto const notesBytes = Bytes("NEW NOTES");
+    auto const sides = std::to_array<SideFile>(
+        { { .role = OutputRole::CoverageNotes, .file = RestoredFile { .path = notes, .bytes = notesBytes } } });
+    auto const restored = RestoreOutputs(RestoredFile { .path = object, .bytes = objectBytes }, sides, Writer, disk);
+    REQUIRE_FALSE(restored.has_value());
+    CHECK(restored.error().role == OutputRole::CoverageNotes);
+    CHECK(OutputRoleName(restored.error().role) == "coverage notes");
+    // The pair is still the OLD pair: the object was never begun.
+    CHECK(disk.files == std::map<std::filesystem::path, std::string> { { object, "OLD OBJECT" }, { notes, "OLD NOTES" } });
 }
 
 TEST_CASE("The temp file of an atomic write sits beside its target", "[launcher][atomicfile]")

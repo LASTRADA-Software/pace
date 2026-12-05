@@ -119,6 +119,7 @@ namespace
 
     constexpr EnumTable<OutputRole, OutputRoleRow> OutputRoleTable { {
         { .role = OutputRole::DependencyRecord, .name = "depfile" },
+        { .role = OutputRole::CoverageNotes, .name = "coverage notes" },
         { .role = OutputRole::Object, .name = "object" },
     } };
     static_assert(RowsInEnumeratorOrder(OutputRoleTable, &OutputRoleRow::role));
@@ -141,7 +142,7 @@ std::string_view OutputRoleName(OutputRole role) noexcept
 }
 
 std::expected<void, RestoreFailure> RestoreOutputs(RestoredFile const& object,
-                                                   std::optional<RestoredFile> const& dependencyRecord,
+                                                   std::span<SideFile const> beforeObject,
                                                    std::uint64_t writerId,
                                                    IAtomicWriteFiles& files)
 {
@@ -151,8 +152,8 @@ std::expected<void, RestoreFailure> RestoreOutputs(RestoredFile const& object,
             return RestoreFailure { .role = role, .step = step };
         });
     };
-    if (dependencyRecord.has_value())
-        if (auto written = restore(*dependencyRecord, OutputRole::DependencyRecord); !written.has_value())
+    for (auto const& side: beforeObject)
+        if (auto written = restore(side.file, side.role); !written.has_value())
             return written;
     return restore(object, OutputRole::Object);
 }

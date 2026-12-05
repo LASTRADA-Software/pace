@@ -241,4 +241,23 @@ struct HitComparison
                                                 std::filesystem::path const& served,
                                                 IAtomicWriteFiles& files);
 
+/// One file a hit wrote, and where the verifier set a copy of it aside.
+struct SetAside
+{
+    std::filesystem::path aside;  ///< The copy.
+    std::filesystem::path served; ///< The build's path, which the verifier's compile overwrites.
+};
+
+/// Put back EVERY file a hit served, in order, by `RestoreServedObject` each: the files
+/// beside the object first and the object last, as a restore writes them.
+///
+/// A verifier's compile rewrites the object AND the files beside it, so putting back the
+/// object alone would leave it beside a `.gcno` from another compile -- one whose stamp
+/// gcov refuses (#1796). The first put-back that fails stops the rest, the object's
+/// included, and its own aside is kept and named; the asides after it are kept too.
+/// @param files The served files and their asides, the object last.
+/// @param disk The filesystem.
+/// @return What `RestoreServedObject` answered for the last file attempted.
+[[nodiscard]] HitComparison RestoreServedOutputs(std::span<SetAside const> files, IAtomicWriteFiles& disk);
+
 } // namespace Pace::Cc

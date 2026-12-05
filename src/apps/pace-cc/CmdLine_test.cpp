@@ -359,12 +359,10 @@ TEST_CASE("A line naming the host CPU is never dispatched, and nothing else is m
 TEST_CASE("A compile writing a file beside its object is not cached", "[launcher]")
 {
     // #1691: a hit restores the object and the depfile, so a side file is missing afterwards
-    // or left over from another build (a `.dwo` the restored skeleton does not match).
+    // or left over from another build (a `.dwo` the restored skeleton does not match). The
+    // coverage notes are the exception a hit restores (#1796), in a case of their own.
     for (std::string_view const flag: { "-gsplit-dwarf",
                                         "-gsplit-dwarf=single",
-                                        "--coverage",
-                                        "-coverage",
-                                        "-ftest-coverage",
                                         "-ftime-trace",
                                         "-ftime-trace=out.json",
                                         "-fstack-usage",
@@ -2723,23 +2721,192 @@ TEST_CASE("A real clang-cl worker compiles under /WX what the client compiles, m
 
 TEST_CASE("A compile writing a GNU side file is not cached", "[cmdline][1691]")
 {
-    for (auto const* flag: { "-gsplit-dwarf",
-                             "--coverage",
-                             "-coverage",
-                             "-ftest-coverage",
-                             "-ftime-trace",
-                             "-ftime-trace=t.json",
-                             "-fstack-usage",
-                             "-save-temps",
-                             "-save-temps=obj" })
+    for (auto const* flag:
+         { "-gsplit-dwarf", "-ftime-trace", "-ftime-trace=t.json", "-fstack-usage", "-save-temps", "-save-temps=obj" })
     {
         INFO("flag: " << flag);
         auto const cmd = Parse({ "g++", "-c", flag, "a.cpp", "-o", "a.o" });
         CHECK(cmd.sideArtefact);
         CHECK_FALSE(cmd.ParsedOk());
+        CHECK(cmd.gcnoPath.empty());
     }
     // The control: debug info IN the object is still cached.
     CHECK(Parse({ "g++", "-c", "-g", "a.cpp", "-o", "a.o" }).ParsedOk());
+}
+
+TEST_CASE("A gcov coverage compile is cached, and names the notes file a hit restores", "[cmdline][1796]")
+{
+    // The value carries the `.gcno` beside the object (#1796), so the line is cacheable --
+    // and the flag STILL writes a second artefact, which is what keeps it off a worker.
+    for (auto const* compiler: { "g++", "gcc", "clang++", "clang" })
+    {
+        for (auto const* flag: { "--coverage", "-coverage", "-ftest-coverage" })
+        {
+            INFO(compiler << " " << flag);
+            auto const cmd = Parse({ compiler, "-c", flag, "src/a.cpp", "-o", "obj/a.cpp.o" });
+            CHECK(cmd.ParsedOk());
+            CHECK_FALSE(cmd.sideArtefact);
+            CHECK(cmd.uncacheable.empty());
+            CHECK(cmd.gcnoPath == "obj/a.cpp.gcno");
+            CHECK(ProducesSideArtefact(flag, DriverOf(cmd.flavor)));
+        }
+    }
+    // `-fprofile-arcs` alone writes no notes: the control that the path follows the FLAG.
+    auto const arcs = Parse({ "g++", "-c", "-fprofile-arcs", "a.cpp", "-o", "a.o" });
+    CHECK(arcs.ParsedOk());
+    CHECK(arcs.gcnoPath.empty());
+}
+
+TEST_CASE("The coverage notes are named from the object path's last extension", "[cmdline][1796]")
+{
+    // Measured on gcc 16 and clang 22, which agree when nothing moves the file.
+    struct Row
+    {
+        std::string_view object;
+        std::string_view notes;
+    };
+    for (auto const& row: std::to_array<Row>({
+             { .object = "d/x.cpp.o", .notes = "d/x.cpp.gcno" },
+             { .object = "x.o", .notes = "x.gcno" },
+             { .object = "x", .notes = "x.gcno" },
+             { .object = "d.dir/x", .notes = "d.dir/x.gcno" },
+             { .object = R"(d.dir\x.obj)", .notes = R"(d.dir\x.gcno)" },
+             { .object = "/abs/build/CMakeFiles/t.dir/a.cpp.o", .notes = "/abs/build/CMakeFiles/t.dir/a.cpp.gcno" },
+         }))
+    {
+        INFO(row.object);
+        CHECK(GcovNotesPathFor(row.object) == std::optional<std::string> { row.notes });
+    }
+    // A dotfile is where the two disagree -- `-o .x` writes `.x.gcno` under gcc 16 and
+    // `.gcno` under clang 22 -- so no path is named, and the line is not cached.
+    for (auto const* object: { ".x", "d/.x", R"(d\.x)" })
+    {
+        INFO(object);
+        CHECK_FALSE(GcovNotesPathFor(object).has_value());
+    }
+    // A dotfile WITH an extension has a stem both agree on.
+    CHECK(GcovNotesPathFor("d/.x.o") == std::optional<std::string> { "d/.x.gcno" });
+    for (auto const* compiler: { "g++", "clang++" })
+    {
+        INFO(compiler);
+        auto const cmd = Parse({ compiler, "-c", "--coverage", "a.cpp", "-o", "obj/.x" });
+        CHECK_FALSE(cmd.ParsedOk());
+        CHECK(cmd.gcnoPath.empty());
+        CHECK(cmd.uncacheable.contains("dotfile"));
+    }
+}
+
+TEST_CASE("Whether a compile writes coverage notes is read as the compilers read it", "[cmdline][1796]")
+{
+    // Measured on gcc 16 and clang 22: `-ftest-coverage` / `-fno-test-coverage` are last-wins,
+    // while `--coverage` and `-coverage` write the notes wherever `-fno-test-coverage` stands,
+    // and `-fno-profile-arcs` takes nothing away. A line misread as writing notes would store
+    // whatever `.gcno` an earlier build left at the path beside a fresh object.
+    struct Row
+    {
+        std::vector<std::string> flags;
+        bool notes;
+    };
+    for (auto const& row: std::to_array<Row>({
+             { .flags = { "-fprofile-arcs", "-ftest-coverage", "-fno-test-coverage" }, .notes = false },
+             { .flags = { "-ftest-coverage", "-fno-test-coverage" }, .notes = false },
+             { .flags = { "-fno-test-coverage", "-ftest-coverage" }, .notes = true },
+             { .flags = { "-ftest-coverage", "-fno-test-coverage", "-ftest-coverage" }, .notes = true },
+             { .flags = { "--coverage", "-fno-test-coverage" }, .notes = true },
+             { .flags = { "-coverage", "-fno-test-coverage" }, .notes = true },
+             { .flags = { "-fno-test-coverage", "--coverage" }, .notes = true },
+             { .flags = { "--coverage", "-fno-profile-arcs" }, .notes = true },
+             { .flags = { "-fno-test-coverage" }, .notes = false },
+         }))
+    {
+        for (auto const* compiler: { "g++", "clang++" })
+        {
+            std::vector<std::string> argv { compiler, "-c", "a.cpp", "-o", "a.o" };
+            argv.insert(argv.end(), row.flags.begin(), row.flags.end());
+            auto const cmd = Parse(argv);
+            INFO(compiler << " " << row.flags.size() << " flags, last " << row.flags.back());
+            CHECK(cmd.ParsedOk());
+            CHECK(cmd.gcnoPath == (row.notes ? "a.gcno" : ""));
+        }
+    }
+}
+
+TEST_CASE("A coverage compile whose notes an argument moves is not cached, and says which", "[cmdline][1796]")
+{
+    struct Row
+    {
+        std::vector<std::string> extra;
+        std::string_view named;
+    };
+    for (auto const& row: std::to_array<Row>({
+             { .extra = { "-fprofile-note=/tmp/n.gcno" }, .named = "-fprofile-note" },
+             { .extra = { "-dumpdir", "aux/" }, .named = "-dumpdir" },
+             { .extra = { "-dumpbase", "a" }, .named = "-dumpbase" },
+             { .extra = { "-dumpbase-ext", ".cpp" }, .named = "-dumpbase" },
+         }))
+    {
+        INFO(row.named);
+        std::vector<std::string> argv { "g++", "-c", "--coverage", "a.cpp", "-o", "a.o" };
+        argv.insert(argv.end(), row.extra.begin(), row.extra.end());
+        auto const cmd = Parse(argv);
+        CHECK_FALSE(cmd.ParsedOk());
+        CHECK(cmd.notCacheable == NotCacheable::UncacheableFlag);
+        CHECK(cmd.uncacheable.starts_with(row.named));
+        CHECK(cmd.gcnoPath.empty());
+        CHECK(DescribeNotCacheable(cmd).contains("coverage notes"));
+
+        // The control: without coverage the same argument moves nothing a hit restores.
+        std::vector<std::string> plain { "g++", "-c", "a.cpp", "-o", "a.o" };
+        plain.insert(plain.end(), row.extra.begin(), row.extra.end());
+        CHECK(Parse(plain).uncacheable.empty());
+    }
+    // `-fprofile-dir` leaves the notes beside the object, so it moves nothing this table
+    // answers for. (What it embeds in the object is the root-binding scan's question.)
+    CHECK(Parse({ "g++", "-c", "--coverage", "-fprofile-dir=prof", "a.cpp", "-o", "a.o" }).ParsedOk());
+}
+
+TEST_CASE("Coverage spellings a hit cannot restore stay side-artefact compiles", "[cmdline][1796]")
+{
+    // A cc1 option that names the notes file, and the coverage flag carried through a
+    // clang-cl pass-through, whose notes nothing measured where clang-cl writes.
+    CHECK(Parse({ "clang++", "-c", "-Xclang", "-coverage-notes-file=n.gcno", "a.cpp", "-o", "a.o" }).sideArtefact);
+    auto const passed = Parse({ "clang-cl", "/c", "/clang:--coverage", "a.cpp", "/Foa.obj" });
+    CHECK(passed.sideArtefact);
+    CHECK_FALSE(passed.ParsedOk());
+    CHECK(passed.gcnoPath.empty());
+}
+
+TEST_CASE("clang-cl's coverage flags write notes beside the object, and are not cached", "[cmdline]")
+{
+    // `clang-cl --coverage /c a.cpp /Foa.obj` writes `a.gcno` (measured, clang-cl 22), and the
+    // GNU-only rows let the line through: a hit restored `a.obj` without its notes.
+    for (auto const* flag: { "--coverage", "-coverage" })
+    {
+        INFO(flag);
+        auto const cmd = Parse({ "clang-cl", "/c", flag, "a.cpp", "/Foa.obj" });
+        CHECK(cmd.sideArtefact);
+        CHECK_FALSE(cmd.ParsedOk());
+        CHECK(cmd.gcnoPath.empty());
+        CHECK(ProducesSideArtefact(flag, DriverOf(Flavor::ClangCl)));
+    }
+    // `cl` is not clang-cl, and the spelling means nothing to it a hit cannot reproduce.
+    CHECK_FALSE(ProducesSideArtefact("-coverage", DriverOf(Flavor::Cl)));
+    // clang-cl ignores `-ftest-coverage` (measured): no notes, so nothing to refuse.
+    CHECK(Parse({ "clang-cl", "/c", "-ftest-coverage", "a.cpp", "/Foa.obj" }).ParsedOk());
+}
+
+TEST_CASE("A coverage compile is never dispatched", "[cmdline][1796]")
+{
+    // A worker returns the object alone, so the notes would be missing or another build's --
+    // refused by the launcher before it asks for a lease.
+    std::vector<std::string> const argv { "g++", "--coverage", "-c", "a.cpp", "-o", "a.o" };
+    auto const remote = RemoteCompileArgs(Parse(argv), argv, {});
+    REQUIRE_FALSE(remote.has_value());
+    CHECK(remote.error().contains("coverage notes"));
+
+    // The control: the same line without coverage is dispatchable.
+    std::vector<std::string> const plain { "g++", "-c", "a.cpp", "-o", "a.o" };
+    CHECK(RemoteCompileArgs(Parse(plain), plain, {}).has_value());
 }
 
 TEST_CASE("A compile depending on what the key cannot see is not cached, and says why", "[cmdline][1688][1692]")

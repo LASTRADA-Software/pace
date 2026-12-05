@@ -666,6 +666,13 @@ CheckoutParts CheckoutParts::With(CheckoutPart part) const noexcept
     return with;
 }
 
+CheckoutParts CheckoutParts::With(CheckoutParts other) const noexcept
+{
+    CheckoutParts with = *this;
+    with._bits = static_cast<std::uint8_t>(with._bits | other._bits);
+    return with;
+}
+
 bool CheckoutParts::Contains(CheckoutPart part) const noexcept
 {
     return (_bits & BitOf(part)) != 0;
@@ -811,7 +818,9 @@ std::vector<std::byte> EncodeRootBoundMarker(CheckoutParts parts)
 MarkerReading ReadRootBoundMarker(CompileValue const& value)
 {
     std::string_view const blob { reinterpret_cast<char const*>(value.objectBlob.data()), value.objectBlob.size() };
-    if (!value.textRegions.empty() || !blob.starts_with(MarkerPrefix))
+    // A marker carries no region and no file beside its blob; a stored object always carries
+    // both streams, so the two never meet.
+    if (!value.textRegions.empty() || !value.extraOutputs.empty() || !blob.starts_with(MarkerPrefix))
         return { .kind = MarkerKind::Object, .parts = {} };
 
     auto const unreadable = MarkerReading { .kind = MarkerKind::UnreadableMarker, .parts = {} };
@@ -837,12 +846,30 @@ MarkerReading ReadRootBoundMarker(CompileValue const& value)
     return { .kind = MarkerKind::Marker, .parts = parts };
 }
 
+RootBindingScan ScanStoredValue(CompileValue const& value, CheckoutRoots const& checkout)
+{
+    auto scan = ScanCheckout(value.objectBlob, checkout);
+    for (auto const& extra: value.extraOutputs)
+    {
+        auto named = ScanCheckout(extra.bytes, checkout);
+        if (named.binding == RootBinding::Portable)
+            continue;
+        // Worded to follow "it", as the object's own evidence is: "it names ...; and carries a
+        // coverage notes file that names ...".
+        auto const evidence = std::format("carries a {} file that {}", ExtraOutputKindName(extra.kind), named.evidence);
+        scan.evidence = scan.binding == RootBinding::Bound ? std::format("{}; and {}", scan.evidence, evidence) : evidence;
+        scan.binding = RootBinding::Bound;
+        scan.parts = scan.parts.With(named.parts);
+    }
+    return scan;
+}
+
 StorePlan PlanStore(std::string const& portableKey,
-                    std::span<std::byte const> object,
+                    CompileValue const& value,
                     CheckoutRoots const& checkout,
                     std::optional<CheckoutParts> metMarker)
 {
-    auto scan = ScanCheckout(object, checkout);
+    auto scan = ScanStoredValue(value, checkout);
     if (metMarker.has_value() && scan.binding == RootBinding::Portable)
         scan = RootBindingScan { .binding = RootBinding::Bound,
                                  .evidence = std::format("found a root-bound marker at its portable key, which a "

@@ -34,24 +34,31 @@ TEST_CASE("EncodeCompileValue writes the layout its header documents, byte for b
     // this encoder used to carry and under `ByteAppender` alike (#305). These bytes are
     // spelled field by field through a builder sharing no code with the encoder,
     // against the layout `CompileValue.hpp` writes out:
-    // `[u8 generation][u32 objectLen][object][u32 regionCount]{[u8 grammar][u32 len][text]}`.
+    // `[u8 generation][u32 objectLen][object][u32 extraCount]{[u8 kind][u32 len][bytes]}`
+    // `[u32 regionCount]{[u8 grammar][u32 len][text]}`.
     //
     // The generation byte is read from `CompileValueVersion` rather than typed, because
     // a literal here would have to be edited at every bump and would then be asserting
     // its own edit. The GRAMMAR tags are typed, because those ARE a wire contract: an
     // enum whose ordinal is written to a stored value states `= N`, and a literal is
     // what makes a renumbering show up here as a changed number rather than as an
-    // invisible consequence of one inserted enumerator.
+    // invisible consequence of one inserted enumerator. The extra-output KIND is typed
+    // for the same reason.
     CompileValue value;
     value.objectBlob = { std::byte { 0x01 }, std::byte { 0xFE } };
     value.textRegions.push_back({ .grammar = Grammar::ShowIncludes, .bytes = "note" });
     value.textRegions.push_back({ .grammar = Grammar::GccDepfile, .bytes = "" });
+    value.extraOutputs.push_back({ .kind = ExtraOutputKind::GcovNotes, .bytes = { std::byte { 0xAB } } });
 
     auto const expected = Testing::DeclaredCountBlob {}
                               .Byte(CompileValueVersion)
                               .U32(2)
                               .Byte(0x01)
                               .Byte(0xFE) // the object blob, length-prefixed
+                              .U32(1)     // extraCount
+                              .Byte(1)    // ExtraOutputKind::GcovNotes
+                              .U32(1)
+                              .Byte(0xAB) // its bytes, length-prefixed
                               .U32(2)     // regionCount
                               .Byte(0)    // Grammar::ShowIncludes
                               .Field("note")
@@ -65,6 +72,7 @@ TEST_CASE("EncodeCompileValue writes the layout its header documents, byte for b
     // rather than being absorbed by two literals moving together.
     CHECK(static_cast<std::uint8_t>(Grammar::ShowIncludes) == 0);
     CHECK(static_cast<std::uint8_t>(Grammar::GccDepfile) == 2);
+    CHECK(static_cast<std::uint8_t>(ExtraOutputKind::GcovNotes) == 1);
 }
 
 TEST_CASE("CompileValue encode/decode round-trips object blob and regions")
@@ -97,7 +105,7 @@ TEST_CASE("CompileValue with an empty object and no regions round-trips")
 
 TEST_CASE("DecodeCompileValue rejects truncated input")
 {
-    auto const bytes = EncodeCompileValue({ .objectBlob = { std::byte { 1 } }, .textRegions = {} });
+    auto const bytes = EncodeCompileValue({ .objectBlob = { std::byte { 1 } }, .textRegions = {}, .extraOutputs = {} });
     auto const truncated = std::span<std::byte const> { bytes.data(), bytes.size() - 1 };
     CHECK_FALSE(DecodeCompileValue(truncated).has_value());
 }
@@ -109,8 +117,8 @@ TEST_CASE("DecodeCompileValue refuses another generation, and does not call it m
     // knows the generation is the leading byte, here and in the three other places this
     // was hand-rolled (#649); it refuses an encoder that produced nothing rather than
     // reading off the end.
-    auto const bytes =
-        Testing::StampGeneration(EncodeCompileValue({ .objectBlob = {}, .textRegions = {} }), Testing::ForeignGeneration);
+    auto const bytes = Testing::StampGeneration(
+        EncodeCompileValue({ .objectBlob = {}, .textRegions = {}, .extraOutputs = {} }), Testing::ForeignGeneration);
 
     auto const decoded = DecodeCompileValue(bytes);
     REQUIRE_FALSE(decoded.has_value());
@@ -172,6 +180,7 @@ namespace
     return Pace::Testing::DeclaredCountBlob {}
         .Byte(CompileValueVersion)
         .U32(0) // objectLen
+        .U32(0) // extraCount
         .U32(regionCount)
         .Pad(trailingBytes)
         .Vector();
@@ -190,18 +199,19 @@ TEST_CASE("The generation byte is pinned by value, not only by name")
     // like, and it is expected to be edited by a deliberate generation bump -- which
     // is exactly the moment somebody should have to think about it.
     //
-    // Generation 7 since a span leaving every root is stored collapsed, a `) : ` head is read,
-    // clang-cl's GCC-format head joined `Grammar::MsvcStream`, and a UNC share became one anchor.
+    // Generation 8 since a value carries the files a compile writes beside its object
+    // (`extraOutputs`, gcov's notes first), framed between the object and the regions.
     auto const encoded = EncodeCompileValue(CompileValue {});
     REQUIRE_FALSE(encoded.empty());
-    CHECK(encoded.front() == std::byte { 7 });
+    CHECK(encoded.front() == std::byte { 8 });
 }
 
 TEST_CASE("DecodeCompileValue refuses a region count the frame cannot supply")
 {
     // Issue #267. `regionCount` is a `u32` read off the wire, and this reserved from
     // it before a single region had been read. A region costs five wire bytes at the
-    // very least -- a grammar tag and a length prefix -- so the nine-byte frame below
+    // very least -- a grammar tag and a length prefix -- so the frame below, nine bytes
+    // then and thirteen since generation 8 framed an empty extra-output count,
     // declared four billion of them and asked for roughly 172 GB. Measured rather than
     // estimated: `sizeof(TextRegion)` is 40, and 0xFFFFFFFF * 40 is 171.8e9.
     //
@@ -209,7 +219,7 @@ TEST_CASE("DecodeCompileValue refuses a region count the frame cannot supply")
     // not only the compile fleet, and from a worker's reply to the launcher. Run under
     // a 2 GiB address-space cap, the pre-fix decoder aborts on `std::bad_alloc`.
     auto const frame = FrameDeclaring(Pace::Testing::ImpossibleCount, 0);
-    REQUIRE(frame.size() == 9);
+    REQUIRE(frame.size() == 13);
 
     auto const decoded = DecodeCompileValue(frame);
     // The refusal itself is the assertion, not merely "it did not crash": a decoder
@@ -257,6 +267,134 @@ TEST_CASE("MinRegionBytes tracks the encoder rather than a comment")
     one.textRegions.push_back(TextRegion { .grammar = Grammar::ShowIncludes, .bytes = {} });
 
     CHECK(EncodeCompileValue(one).size() - EncodeCompileValue(empty).size() == 5);
+}
+
+TEST_CASE("An empty extra output costs what the decoder's bound assumes", "[compilevalue][1796]")
+{
+    // `MinExtraOutputBytes` is derived by hand from the encoder's loop, as `MinRegionBytes`
+    // is: a kind tag and a length prefix. Measured off the encoder, so a field added to
+    // that loop fails here rather than leaving the count bound weaker than the format.
+    CompileValue const empty {};
+    CompileValue one;
+    one.extraOutputs.push_back(ExtraOutput { .kind = ExtraOutputKind::GcovNotes, .bytes = {} });
+
+    CHECK(EncodeCompileValue(one).size() - EncodeCompileValue(empty).size() == 5);
+}
+
+namespace
+{
+/// A value carrying an object, both streams and a coverage-notes file whose bytes spell
+/// a producer path -- which a server must carry through untouched.
+[[nodiscard]] CompileValue ValueWithNotes()
+{
+    CompileValue value;
+    value.objectBlob = { std::byte { 0x7F }, std::byte { 'E' }, std::byte { 'L' }, std::byte { 'F' } };
+    value.textRegions.push_back({ .grammar = Grammar::GccDiagnostics, .bytes = "" });
+    value.textRegions.push_back({ .grammar = Grammar::GccDiagnostics, .bytes = "/home/dev/proj/a.cpp:1:1: warning: x\n" });
+    constexpr std::string_view notes = "oncg\x01/home/dev/proj/build\x01/home/dev/proj/a.cpp";
+    ExtraOutput gcno { .kind = ExtraOutputKind::GcovNotes, .bytes = {} };
+    for (char const c: notes)
+        gcno.bytes.push_back(static_cast<std::byte>(c));
+    value.extraOutputs.push_back(std::move(gcno));
+    return value;
+}
+} // namespace
+
+TEST_CASE("A value's extra outputs round-trip beside its object and regions", "[compilevalue][1796]")
+{
+    auto const value = ValueWithNotes();
+    auto const back = DecodeCompileValue(EncodeCompileValue(value));
+    REQUIRE(back.has_value());
+    CHECK(back->objectBlob == value.objectBlob);
+    REQUIRE(back->textRegions.size() == 2);
+    CHECK(back->textRegions[1].bytes == value.textRegions[1].bytes);
+    REQUIRE(back->extraOutputs.size() == 1);
+    CHECK(back->extraOutputs.front().kind == ExtraOutputKind::GcovNotes);
+    CHECK(back->extraOutputs.front().bytes == value.extraOutputs.front().bytes);
+    CHECK(ExtraOutputKindName(ExtraOutputKind::GcovNotes) == "coverage notes");
+}
+
+TEST_CASE("A value carrying a file this build does not know is refused whole", "[compilevalue][1796]")
+{
+    // Served without the file, the object is the partial hit the section exists to rule
+    // out: a `.gcno` from another compile, or none, beside an object whose stamp names it.
+    // Malformed rather than foreign: the leading byte IS this build's, so calling it another
+    // generation would be a lie about which build wrote it.
+    auto bytes = EncodeCompileValue(ValueWithNotes());
+    // `[gen][u32 4][4 object bytes][u32 1]` puts the kind tag at offset 13.
+    constexpr std::size_t KindOffset = 1 + 4 + 4 + 4;
+    REQUIRE(bytes.size() > KindOffset);
+    REQUIRE(bytes[KindOffset] == static_cast<std::byte>(ExtraOutputKind::GcovNotes));
+
+    for (auto const tag: { 0, 2, 0x7F, 0xFF })
+    {
+        CAPTURE(tag);
+        bytes[KindOffset] = static_cast<std::byte>(tag);
+        auto const decoded = DecodeCompileValue(bytes);
+        REQUIRE_FALSE(decoded.has_value());
+        CHECK(decoded.error().code == ProtocolErrorCode::MalformedFrame);
+        CHECK(decoded.error().context.contains("extra-output kind"));
+        CHECK(CanonicalStoredValue(bytes, "/home/dev/proj", "/home/dev/proj/build").outcome
+              == CanonicalizationOutcome::NotACompileValue);
+    }
+}
+
+TEST_CASE("A value carrying one kind of extra output twice is refused", "[compilevalue][1796]")
+{
+    // A restore writes a kind to ONE path, so a second copy could only be served by
+    // picking one -- and nothing could say which the object was compiled with.
+    auto value = ValueWithNotes();
+    value.extraOutputs.push_back(value.extraOutputs.front());
+    auto const decoded = DecodeCompileValue(EncodeCompileValue(value));
+    REQUIRE_FALSE(decoded.has_value());
+    CHECK(decoded.error().code == ProtocolErrorCode::MalformedFrame);
+    CHECK(decoded.error().context.contains("twice"));
+}
+
+TEST_CASE("A truncated extra-output section is refused at every length", "[compilevalue][1796]")
+{
+    // Every prefix of a valid frame, so no field of the new section -- count, kind,
+    // length, bytes -- can be cut short and still decode.
+    auto const bytes = EncodeCompileValue(ValueWithNotes());
+    REQUIRE(DecodeCompileValue(bytes).has_value());
+    for (auto const length: std::views::iota(std::size_t { 0 }, bytes.size()))
+    {
+        CAPTURE(length);
+        CHECK_FALSE(DecodeCompileValue(std::span<std::byte const> { bytes.data(), length }).has_value());
+    }
+}
+
+TEST_CASE("DecodeCompileValue bounds an extra-output count by the bytes actually left", "[compilevalue][1796]")
+{
+    // The same #267 guard the regions have: a count is a claim about bytes the frame
+    // must already carry, refused before anything is sized from it.
+    auto const frame = Testing::DeclaredCountBlob {}
+                           .Byte(CompileValueVersion)
+                           .U32(0) // objectLen
+                           .U32(Testing::ImpossibleCount)
+                           .Vector();
+    auto const decoded = DecodeCompileValue(frame);
+    REQUIRE_FALSE(decoded.has_value());
+    CHECK(decoded.error().code == ProtocolErrorCode::MalformedFrame);
+    CHECK(decoded.error().context.contains("extra-output count"));
+}
+
+TEST_CASE("Canonicalizing a stored value never rewrites an extra output", "[compilevalue][1796]")
+{
+    // The notes carry the producer's source root and build tree as plain strings -- gcc
+    // writes both -- and a region carrying the same text IS rewritten. The file is binary
+    // and is bound at the store rather than rewritten here, so it must come back byte for
+    // byte; the region beside it is the control that canonicalization ran at all.
+    auto const value = ValueWithNotes();
+    auto const canonical = CanonicalStoredValue(EncodeCompileValue(value), "/home/dev/proj", "/home/dev/proj/build");
+    REQUIRE(canonical.outcome == CanonicalizationOutcome::Canonicalized);
+    auto const stored = DecodeCompileValue(canonical.bytes);
+    REQUIRE(stored.has_value());
+    REQUIRE(stored->textRegions.size() == 2);
+    CHECK(stored->textRegions[1].bytes == "<SRCROOT>/a.cpp:1:1: warning: x\n");
+    CHECK(stored->objectBlob == value.objectBlob);
+    REQUIRE(stored->extraOutputs.size() == 1);
+    CHECK(stored->extraOutputs.front().bytes == value.extraOutputs.front().bytes);
 }
 
 TEST_CASE("CanonicalStoredValue tells a foreign generation from bytes that are not a value")
@@ -578,6 +716,27 @@ struct PipelineTrace
     std::string replayed;               ///< Canonical marker rewritten to the consumer's own.
 };
 
+/// Every extra-output kind this build's decoder accepts, asked OF the decoder.
+///
+/// Derived for the reason `AcceptedGrammarTags` is: a kind added to the decoder is a
+/// generation bump, and the conformance pipeline below carries one file of EVERY kind
+/// this answers, so such a kind moves every row's digest rather than shipping under the
+/// generation it was not part of.
+/// @return The accepted kind bytes, ascending.
+[[nodiscard]] std::vector<std::uint8_t> AcceptedExtraOutputKinds()
+{
+    std::vector<std::uint8_t> accepted;
+    for (auto const tag: std::views::iota(0, 256))
+    {
+        CompileValue probe;
+        probe.extraOutputs.push_back(
+            ExtraOutput { .kind = static_cast<ExtraOutputKind>(static_cast<std::uint8_t>(tag)), .bytes = {} });
+        if (DecodeCompileValue(EncodeCompileValue(probe)).has_value())
+            accepted.push_back(static_cast<std::uint8_t>(tag));
+    }
+    return accepted;
+}
+
 /// Run one row through producer-normalize, canonicalize, localize and
 /// replay-restore.
 /// @param row The corpus row.
@@ -591,6 +750,15 @@ struct PipelineTrace
     // A real object blob, because the contract includes leaving it untouched.
     produced.objectBlob = { std::byte { 0x7F }, std::byte { 0x45 }, std::byte { 0x4C }, std::byte { 0x46 } };
     produced.textRegions.push_back(TextRegion { .grammar = row.grammar, .bytes = trace.normalized });
+    // And one file of every kind the decoder accepts, spelling the producer's source root:
+    // the contract leaves it untouched as it leaves the object, and a kind added to the
+    // decoder moves the digest, which is what makes it a bump rather than a repin.
+    for (auto const kind: AcceptedExtraOutputKinds())
+    {
+        auto const root = AsBytes(row.producerSourceRoot);
+        produced.extraOutputs.push_back(
+            ExtraOutput { .kind = static_cast<ExtraOutputKind>(kind), .bytes = { root.begin(), root.end() } });
+    }
 
     auto const canonical = CanonicalStoredValue(EncodeCompileValue(produced), row.producerSourceRoot, row.producerBuildTree);
     REQUIRE(canonical.outcome == CanonicalizationOutcome::Canonicalized);
@@ -598,6 +766,7 @@ struct PipelineTrace
 
     auto const stored = DecodeCompileValue(canonical.bytes);
     REQUIRE(stored.has_value());
+    REQUIRE(stored->extraOutputs == produced.extraOutputs);
     REQUIRE(stored->textRegions.size() == 1);
     trace.canonical = stored->textRegions.front().bytes;
 
@@ -1176,7 +1345,11 @@ constexpr std::array StoredValueGenerations {
     // `) : ` head and clang-cl's GCC-format head were not read; and a UNC collapse climbed past
     // the share. It never left the branch that introduced it, and is retired anyway.
     StoredValueGeneration { .key = 6, .digest = "648044ebb1e95a4ce9dc085b542ba818ab03426685595d8bfa726af8a6f4e60c" },
+    // Generation 7 is RETIRED (#1796): a value carried the object alone, so a compile that
+    // writes gcov's notes beside it could not be cached. Generation 8 frames `extraOutputs`
+    // between the object and the regions; no text rewrites differently.
     StoredValueGeneration { .key = 7, .digest = "d0d9b6a4bd49f2578c3bc23d12cb5c0355c441a54b4b740f013be91e71cf87ae" },
+    StoredValueGeneration { .key = 8, .digest = "70e75a542ece16a334af4cc2f7db35312499ad52a0936463ee1a2de0c6acea7a" },
 };
 
 /// One corpus row's own contribution to a generation's conformance digest.
@@ -1455,12 +1628,79 @@ constexpr std::array Generation7Rows {
                 .digest = "d15f021fcd72f9ed25404338a235ab4c6334ba9d9a5239148865adf58189a891" },
 };
 
+/// Generation 8's rows, frozen as this build produces them.
+constexpr std::array Generation8Rows {
+    RowDigest { .row = "posix showIncludes under both roots",
+                .digest = "8d3d9b68d8d69cc6e43ce420862c84bef4e4c3e837c7b2a1c1ebed3387450a0a" },
+    RowDigest { .row = "windows showIncludes, mixed case, CRLF",
+                .digest = "fe091b88bed34c7ef858ae4ae49d4517e4d41479a22d533246894642cb6b4082" },
+    RowDigest { .row = "showIncludes final line with no newline",
+                .digest = "43e8d450d465c303525138dd77d862a8e13f371baf6ff1d52ec61530d88839b1" },
+    RowDigest { .row = "showIncludes already carrying tokens is left alone",
+                .digest = "fed2523420a431666d4e2cd107a89410491b1acf5baf04e46946dac9fbf3b7e4" },
+    RowDigest { .row = "msvc diagnostics, line and column",
+                .digest = "a636ebd521aeef44a0b78d5518768f710f867a9dcafbbbb73ace29632359a8f5" },
+    RowDigest { .row = "gcc depfile, target, continuations and escaped space",
+                .digest = "9dc5b44ea5e7bacee9af580dee261d07566198264c3a0a5cde7b067a8984e2ac" },
+    RowDigest { .row = "depfile under a drive-relative root",
+                .digest = "9888ddbb5dfa480e649d8e41f344bad9f512bf8569bb4ca99ab1db0929225abb" },
+    RowDigest { .row = "showIncludes under a UNC root",
+                .digest = "10c547b0462af031cb85147e4c4b89a2264984c358863f47cb8f0bcb2c8bc350" },
+    RowDigest { .row = "a bare root produces, and a bare root consumes",
+                .digest = "939f838c75c7ab79e8dfbe1bc225d1151f19cb2ff3f9ffbe8e9ae0361de63dac" },
+    RowDigest { .row = "a bare drive root produces, and a bare drive root consumes",
+                .digest = "c6b9aa69cd30cf81049a4786294b1ae30e3b0978b6659c66d90532ab0864a6e6" },
+    RowDigest { .row = "an untrimmed root produces, and an untrimmed root consumes",
+                .digest = "7506efb722eaef7ff7d13ce0c9d509103cd4c47b787a60699ff4687e77462635" },
+    RowDigest { .row = "a drive-relative root consumes",
+                .digest = "1090bec3de9d986ad0e633c077e619d1caf0841d41516699686480477ba07636" },
+    RowDigest { .row = "a UNC root consumes", .digest = "03e109a01e16d2c2e4dc4d327a38913e33b79fd2d0230dc62219376b39abc290" },
+    RowDigest { .row = "a bare drive root consumes",
+                .digest = "c7e05ae06dae3bdf160a9e9b7009ce1ed4c33aef6ad5329079a1686b1e695860" },
+    RowDigest { .row = "a localized producer normalizes its marker, and an English consumer matches it",
+                .digest = "6905aef7656c0255847d49375a3254293fddaccd774d558d511b327b90a21876" },
+    RowDigest { .row = "an English producer's value replays under a localized consumer's marker",
+                .digest = "3f4ff145f238397208b97b3f53c436cd347ea5ee4484a38dcd5fcc4de12a2f15" },
+    RowDigest { .row = "a depth-indented note canonicalizes, and its depth survives",
+                .digest = "c72df84cfb122fbc1d118f96cd7a97371e6bf77140abe72ae75c5d13f464ede4" },
+    RowDigest { .row = "a line with blanks in front of the marker is not a note",
+                .digest = "17bc6f75b17c3a80564c610ae44b59ec63e985905af0cd6d2957c5756425dab2" },
+    RowDigest { .row = "a diagnostic quoting the marker mid-line is not a note",
+                .digest = "0448d993d699bde056c428f35383c5c23fb388d2f883ae949894f36799f84177" },
+    RowDigest { .row = "empty region", .digest = "b56b10aecaece14982b13e1aea0f558465a65c240537dd941fb9a0df907c3b49" },
+    RowDigest { .row = "gcc diagnostic under the source root",
+                .digest = "0797849b327719c830d4a4c5ec9252dd5fdf5f3b6ed2ff520f7df09fd89a32f7" },
+    RowDigest { .row = "gcc include chain, header and continuation",
+                .digest = "565f4bcf41d6e0f39fa19fe3d13963faff3f98a9da73c61c6e88af1e6415281b" },
+    RowDigest { .row = "gcc diagnostic in a toolchain header is untouched",
+                .digest = "3fced87a48497c1f5f1412a990a2928994935fd2979fdae329ca26579d049a79" },
+    RowDigest { .row = "msvc stream: notes, warnings, an error and its note",
+                .digest = "28424cc80f3b71a5d64716896d91cca4d816313b56d51e13018ba89e1ada4cc0" },
+    RowDigest { .row = "msvc stream: clang-cl's diagnostic shape",
+                .digest = "362e1d39075ab111f67c8cfda5c3c94ce5c39a08f31c8db73e69d3c0eed8bc6d" },
+    RowDigest { .row = "msvc stream: a caret source echo is left alone",
+                .digest = "62f44203065fb0c76827bdf9d4f2d466b66bb9ea6e6a339eadf0390c0d2596b7" },
+    RowDigest { .row = "a dot-dot span canonicalizes under the root it collapses into",
+                .digest = "a654b28562ce120494e8c563cbda114e5bbcebdfed30335b40db9fa8bdcf9c86" },
+    RowDigest { .row = "a depfile dot-dot dependency canonicalizes collapsed",
+                .digest = "8f0ecac311a33f5ee546852ff693d81aaa7a6a88c7ddd7c2ed00642c8b82b227" },
+    RowDigest { .row = "a dot-dot span that leaves every root is stored collapsed and absolute",
+                .digest = "3e0335e71cb1c986f37de0c54a2fc085e9bf5c09b7f2169c6b8c48601b1b40bf" },
+    RowDigest { .row = "a dot-dot span on a UNC share is never ascended past the share",
+                .digest = "b5be50838a553274b9fa740779d5cff85d65f9b2b2f75570b4a5eca0a70b2374" },
+    RowDigest { .row = "msvc stream: the pragma-message head and clang-cl's GCC-format head",
+                .digest = "a641fd8defae50d892f3b1c39f6b6196c63420fc60d3ecee8be4255676dda1bc" },
+    RowDigest { .row = "msvc stream under a posix layout",
+                .digest = "e039ed74fc6a2ec1eee911c3ba40c42f8fa862a01084d53f29b23be294b400e5" },
+};
+
 /// Every generation frozen per row, oldest first.
 constexpr std::array FrozenGenerations {
     FrozenGeneration { .rows = Generation4Rows, .generation = 4 },
     FrozenGeneration { .rows = Generation5Rows, .generation = 5 },
     FrozenGeneration { .rows = Generation6Rows, .generation = 6 },
     FrozenGeneration { .rows = Generation7Rows, .generation = 7 },
+    FrozenGeneration { .rows = Generation8Rows, .generation = 8 },
 };
 
 /// What a bump CLAIMS it changed.
@@ -1581,11 +1821,51 @@ constexpr std::array ChangedBy6To7 = std::to_array<std::string_view>({
     "msvc stream under a posix layout",
 });
 
+/// The 7-to-8 row: the leading byte moves every row the two generations share, so the claim is
+/// all of them -- and the framing moved under every one of them too, since each row's value now
+/// carries an extra-output count and one file of every kind the decoder accepts. No row arrives
+/// or leaves: the bump moved no text rewrite, which is what the per-row comparison confirms.
+constexpr std::array ChangedBy7To8 = std::to_array<std::string_view>({
+    "posix showIncludes under both roots",
+    "windows showIncludes, mixed case, CRLF",
+    "showIncludes final line with no newline",
+    "showIncludes already carrying tokens is left alone",
+    "msvc diagnostics, line and column",
+    "gcc depfile, target, continuations and escaped space",
+    "depfile under a drive-relative root",
+    "showIncludes under a UNC root",
+    "a bare root produces, and a bare root consumes",
+    "a bare drive root produces, and a bare drive root consumes",
+    "an untrimmed root produces, and an untrimmed root consumes",
+    "a drive-relative root consumes",
+    "a UNC root consumes",
+    "a bare drive root consumes",
+    "a localized producer normalizes its marker, and an English consumer matches it",
+    "an English producer's value replays under a localized consumer's marker",
+    "a depth-indented note canonicalizes, and its depth survives",
+    "a line with blanks in front of the marker is not a note",
+    "a diagnostic quoting the marker mid-line is not a note",
+    "empty region",
+    "gcc diagnostic under the source root",
+    "gcc include chain, header and continuation",
+    "gcc diagnostic in a toolchain header is untouched",
+    "msvc stream: notes, warnings, an error and its note",
+    "msvc stream: clang-cl's diagnostic shape",
+    "msvc stream: a caret source echo is left alone",
+    "a dot-dot span canonicalizes under the root it collapses into",
+    "a depfile dot-dot dependency canonicalizes collapsed",
+    "a dot-dot span that leaves every root is stored collapsed and absolute",
+    "a dot-dot span on a UNC share is never ascended past the share",
+    "msvc stream: the pragma-message head and clang-cl's GCC-format head",
+    "msvc stream under a posix layout",
+});
+
 /// Every bump between adjacent frozen generations.
 constexpr std::array GenerationBumps {
     GenerationBump { .changedRows = ChangedBy4To5, .from = 4, .to = 5 },
     GenerationBump { .changedRows = ChangedBy5To6, .from = 5, .to = 6 },
     GenerationBump { .changedRows = ChangedBy6To7, .from = 6, .to = 7 },
+    GenerationBump { .changedRows = ChangedBy7To8, .from = 7, .to = 8 },
 };
 
 static_assert(GenerationBumps.size() + 1 == FrozenGenerations.size(),
@@ -1992,6 +2272,17 @@ TEST_CASE("Every conformance row does what it says on each side")
                       << (trace.replayed != trace.localized ? "CHANGED" : "did not change") << " the localized text.");
         CHECK(observed(trace.replayed != trace.localized) == row.replayMarkerEffect);
     }
+}
+
+TEST_CASE("The conformance pipeline carries every extra-output kind the decoder accepts", "[compilevalue][1796]")
+{
+    // The pipeline derives its kinds from the decoder, so it cannot miss one; what can go
+    // wrong is the probe stopping producing decodable frames, which would carry NONE and
+    // read exactly like a decoder with no kinds to cover. The positive control.
+    auto const accepted = AcceptedExtraOutputKinds();
+    REQUIRE_FALSE(accepted.empty());
+    CHECK(std::ranges::contains(accepted, static_cast<std::uint8_t>(ExtraOutputKind::GcovNotes)));
+    CHECK_FALSE(std::ranges::contains(accepted, std::uint8_t { 0 }));
 }
 
 TEST_CASE("The conformance corpus covers every grammar the decoder accepts")

@@ -199,6 +199,9 @@ class CheckoutParts
     /// @param part A part. @return This set with @p part added.
     [[nodiscard]] CheckoutParts With(CheckoutPart part) const noexcept;
 
+    /// @param other Another set. @return Every part in either set.
+    [[nodiscard]] CheckoutParts With(CheckoutParts other) const noexcept;
+
     /// @param part A part. @return Whether the set holds it.
     [[nodiscard]] bool Contains(CheckoutPart part) const noexcept;
 
@@ -406,9 +409,24 @@ struct StorePlan
     RootBindingScan scan;
 };
 
-/// Decide where @p object is stored.
+/// Decide which parts of @p checkout a value names, in its object OR in any file it carries
+/// beside it: the UNION of `ScanCheckout` over the object and every extra output.
+///
+/// A file restored with the object is served into exactly the checkouts the object is, so
+/// a path either names binds the pair. gcov's notes are the reason (#1796): gcc writes the
+/// working directory and the source path into the `.gcno` as plain strings, and a hit
+/// replaying one checkout's notes into another points gcov at the first one's sources --
+/// while the object beside it may name nothing at all. A notes file is no format the scan
+/// lays out, so it is scanned whole.
+/// @param value The value about to be stored.
+/// @param checkout This compile's checkout.
+/// @return Bound when any of them names a part, with every part any of them names.
+[[nodiscard]] RootBindingScan ScanStoredValue(CompileValue const& value, CheckoutRoots const& checkout);
+
+/// Decide where @p value is stored, from what `ScanStoredValue` finds in it.
 /// @param portableKey The object key, as `ComputeKey` derived it.
-/// @param object The object the compile produced -- locally or on a worker.
+/// @param value The value the compile produced -- locally or on a worker: its object and
+///        every file it carries beside it.
 /// @param checkout This compile's checkout: what is scanned for, and what a bound key folds.
 /// @param metMarker The parts of the marker this compile's own fetch met at @p portableKey,
 ///        if it met one -- `FetchedObject::markerParts`, whatever the bound key then held:
@@ -419,7 +437,7 @@ struct StorePlan
 ///        measured reaches it.
 /// @return The plan; a bound plan's `scan.parts` is what its marker must carry.
 [[nodiscard]] StorePlan PlanStore(std::string const& portableKey,
-                                  std::span<std::byte const> object,
+                                  CompileValue const& value,
                                   CheckoutRoots const& checkout,
                                   std::optional<CheckoutParts> metMarker);
 
