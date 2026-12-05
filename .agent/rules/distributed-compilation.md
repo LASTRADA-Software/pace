@@ -77,7 +77,10 @@ is the reproducible lesson, since no unit test can reach either:
     started replaying objects whose BMI nobody reproduced. They are now recognised,
     refused by name with the reason said out loud, and the same reason refuses an
     ordinary source promoted by a flag (`cl /interface`, `-fmodule-output`,
-    `--precompile`, and `/Yc` for the precompiled-header case).
+    `--precompile`, and `/Yc` for the precompiled-header case). The CACHE gate has
+    since admitted a clang interface unit whose BMI it places exactly, carried in the
+    value (#1796); the dispatch gate refuses it still, since a worker returns the
+    object alone.
 
 - **A MACRO SWITCH leaves the dispatched line and nothing else.** `-D`, `-U` and their
   MSVC spellings are dropped from what the worker is sent, and kept by the preprocess line

@@ -118,6 +118,30 @@ are not cached at all: clang-cl writes the notes too, and where it names them is
 measured for every `/Fo` spelling. `-fprofile-arcs` alone writes no notes, and is
 cached as any compile is. A hit's `valueBytes` in the stats counts the notes with the object.
 
+**A clang C++20 module interface unit is the second exception** ([#1796](https://github.com/LASTRADA-Software/pace/issues/1796)).
+Its BMI (`.pcm`) is stored with the object and a hit restores both, the BMI first,
+so a consumer compiled afterwards imports the very interface the object was compiled
+from. That holds for a unit compiled by **clang** -- by the driver's name and its
+`--version` banner -- that says where the BMI goes: `-fmodule-output=<path>` (the
+last one wins, over a bare `-fmodule-output` wherever either stands), or a bare
+`-fmodule-output`, which puts it beside the object with the object's last extension
+replaced (`obj/m.cppm.o` writes `obj/m.cppm.pcm`). A unit is one by its extension
+(`.cppm`, `.ccm`, `.cxxm`, `.c++m`, case-sensitive, as clang reads them) or by the
+last `-x c++-module` before the source; CMake passes both flags in the `@modmap`
+response file, which the launcher expands first. The BMI names the interface's
+absolute source path, so the entry is bound to its checkout like the coverage notes
+are: a second checkout compiles its own. Before the compile the launcher removes any
+file at the BMI path, a value lacking the BMI is a stale hit, and such a compile is
+**never distributed**. **Still not cached**: an interface unit with no
+`-fmodule-output` at all (clang 22 writes the BMI then only under its reduced-BMI
+default, which the command line does not state), an empty `-fmodule-output=`, an
+object named as a dotfile, `--precompile` (a BMI and no object), a unit that also
+reads another module's BMI (below), and every interface unit compiled by **gcc**
+(`-fmodules-ts`, its module mapper and `gcm.cache/`) or by **cl** or **clang-cl**
+(`/interface`, `/ifcOutput`) -- none of those is placed by the launcher. A build
+configured through `cmake/portable/CompileCache.cmake` still turns CMake's module
+scanning off, so it produces no interface-unit lines to cache.
+
 Nor is a compile that reads a file the key cannot see: a profile
 (`-fprofile-use`, `-fprofile-sample-use`, `-fauto-profile`, clang's
 `-fprofile-instr-use`), a plugin (`-fplugin`, `-fpass-plugin`), a specs file
@@ -133,6 +157,8 @@ handed one through `-fmodule-file=` or `-fprebuilt-module-path=` (clang),
 `@response-file` too, which is how CMake passes it. An `import` survives
 preprocessing verbatim and no depfile names the `.pcm`, so a changed interface
 would otherwise be answered with the object built against the old one (#1802).
+An interface unit that imports another module carries `-fmodule-file=` too, and is
+refused for the BMI it reads although the one it writes could be stored.
 
 `-march=native` (and `-mcpu=`/`-mtune=native`) is keyed by the CPU the compiler
 resolves it to on the machine that compiles, read from its `-###` listing, so a
@@ -577,9 +603,10 @@ and a stored path's `..` segments are collapsed
 ([#1593](https://github.com/LASTRADA-Software/pace/issues/1593)), to 7, which
 finished that work: a collapsed path under no root is stored as its collapsed absolute
 spelling, the MSVC diagnostic head reads `(<line>) : ` and clang-cl's GCC-format head,
-and a UNC share is the anchor `..` cannot climb past; and to **8**, where a value
-carries the files a compile writes beside its object -- so far gcov's `.gcno`
-([#1796](https://github.com/LASTRADA-Software/pace/issues/1796)). Each of those is
+and a UNC share is the anchor `..` cannot climb past; to **8**, where a value
+carries the files a compile writes beside its object -- gcov's `.gcno`
+([#1796](https://github.com/LASTRADA-Software/pace/issues/1796)); and to **9**, where
+a clang module interface unit's BMI joined it. Each of those is
 its own cold cache, and the
 paragraph below applies to every one of them unchanged. **Expect one cold cache on the
 upgrade** — one, because a refused generation now falls through to the miss path and the
@@ -1276,7 +1303,9 @@ Two things this is **not**:
   (BMI) the compile reads (`-fmodule-file=`, `-fprebuilt-module-path=`,
   `-fmodule-mapper=`, `-fmodules`, `-fmodules-ts`, `/reference`, `/headerUnit`,
   `/ifcSearchDir`, `/ifcMap`), so a translation unit that `import`s a module is
-  compiled every time until consumers are keyed on their BMIs; or a compiler whose
+  compiled every time until consumers are keyed on their BMIs; a module interface
+  unit whose BMI the launcher cannot place (no `-fmodule-output`, an empty one, a
+  dotfile object) or that gcc, `cl` or clang-cl compiles; or a compiler whose
   version probe answered nothing.
 - A compile is **not cached** while an environment variable that adds compiler
   arguments or picks the programs a driver runs is set: `CL`, `_CL_`

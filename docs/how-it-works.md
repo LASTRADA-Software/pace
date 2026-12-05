@@ -583,8 +583,9 @@ than for steady load.
 **Some compiles never distribute, by design.** A C++ module interface unit and
 anything writing a precompiled header or `cl`'s shared `/Zi` PDB produce a second
 artefact beside the object, and only the object travels — so they are compiled
-locally and not cached either. So is a `cl` compile that uses a precompiled
-header (`/Yu`): its object names the `pch.obj` it was compiled against by
+locally, and not cached either except where the stored value carries the second
+file: gcov's notes, and a clang interface unit's BMI. So is a `cl` compile that
+uses a precompiled header (`/Yu`): its object names the `pch.obj` it was compiled against by
 absolute path, and with `cl` 19.51 a hit in another checkout failed to link while
 one after a PCH rebuild silently lost its debug info. clang-cl's `/Yu` object
 carries no such tie and is cached. So is a command line whose language selector

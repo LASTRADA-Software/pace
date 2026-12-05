@@ -120,6 +120,11 @@ collapse or a mis-serve and is now covered by regression tests:
   too** (`/clang:-fmodule-output=x.pcm`, #1680): `ProducesSideArtefact` judges the
   argument a pass-through carries, by the driver it is handed to, where it used to read
   the whole spelling, match no row, and cache a compile whose hit came back without its BMI.
+  **Since #1796 a CLANG interface unit is cached WITH its BMI** where the launcher places
+  it exactly (below), so both halves now route a clang unit to `ResolveModuleInterface`
+  first and refuse only what it does not admit. `-x c++-module` is the third way in and
+  was the hole: it matched no row, so `clang++ -x c++-module -c m.cpp` was CACHED while
+  clang 22 wrote `m.pcm` beside the object that no hit reproduced.
 
   **`cl /Yu` is refused as well although it writes nothing**: its object is
   tied to the one `pch.obj` it was compiled against, and the key sees neither tie.
@@ -149,7 +154,9 @@ collapse or a mis-serve and is now covered by regression tests:
   second artefact" they do not write; the row moved to the new table, which also
   holds `-fmodules`/`-fmodules-ts` (gcc reads `gcm.cache/` with no mapper at all).
   The worker refuses every row by `DeniedArguments` as well. Keying a consumer on its
-  BMIs is #1796's later step; until then a module consumer is never cached.
+  BMIs is #1796's later step; until then a module consumer is never cached -- an
+  interface unit that imports another module included, though the BMI it WRITES is
+  one the value could carry: the read decides.
 
 The first two break cross-checkout sharing while every unit test still passes,
 the third breaks it the moment two machines differ, the fourth breaks it the
@@ -174,6 +181,8 @@ object without a file it was compiled with, which is the hazard the field exists
 a node's tier stores a malformed value verbatim, so a server that did not know the kind would
 store a value no reader of its generation decodes. The conformance pipeline carries one extra
 of every kind the decoder accepts, so adding a kind without the bump fails the generation pin.
+Generation 9 is that procedure's second run: `ExtraOutputKind::ClangModuleInterface`, a
+clang interface unit's `.pcm`, with a new frozen row table and a bump row naming every row.
 
 ## Root binding is a UNION over the object and every extra output
 <!-- agent-tripwire: The root-binding scan is a UNION over the object AND every extra output -->
@@ -197,6 +206,19 @@ and clang `.gcno`. WHETHER the compile writes notes is read as the compilers rea
 `-ftest-coverage`/`-fno-test-coverage` are last-wins, `--coverage`/`-coverage` write notes
 regardless (`GcovNotesSwitches`).
 
+**A clang interface unit's BMI follows the same rule** (`PlaceModuleInterface`): the last
+`-fmodule-output=<path>` names it, a bare `-fmodule-output` puts it at
+`ModuleInterfacePathFor(obj)` (the notes' rule with `.pcm`), measured with clang 22. What
+the launcher cannot place is uncacheable WITH ITS REASON, not guessed: NO `-fmodule-output`
+(clang 22 then writes the BMI only under reduced BMIs -- `-fno-modules-reduced-bmi` writes
+none -- a default the command line does not state), an empty one, a dotfile object. The unit
+is one by clang's own reading: `.cppm`/`.ccm`/`.cxxm`/`.c++m` case-SENSITIVELY (clang 22
+does not compile `.ixx`, `.mxx` or `.CPPM` as one), or the last `-x` before the source.
+The driver must be clang by NAME at parse time and by BANNER before the lookup
+(`IsClangBanner`); gcc (`-fmodules-ts`, a mapper, `gcm.cache/`) and MSVC (`/interface`,
+`/ifcOutput`, unmeasured) stay side-artefact compiles. The pcm embeds `<cwd>/<source as
+given>`, so the union scan binds such an entry to its checkout.
+
 **The value carries exactly the kinds the compile writes, or the hit is STALE**
 (`PlaceExtraOutputs`): missing notes or notes the compile does not write recompile and
 re-store, and never restore the object alone. **And the store reads back only what THIS
@@ -208,8 +230,10 @@ puts back every served file, not the object alone.
 ## A compile that writes an extra output is never dispatched
 <!-- agent-tripwire: A coverage compile is never dispatched: a worker returns the object alone -->
 
-A worker returns the object, nothing else, so a compile with a `gcnoPath` would come back
-without its notes. `RemoteCompileArgs` refuses it before a lease, and the worker refuses
+A worker returns the object, nothing else, so a compile with a `gcnoPath` or a `bmiPath`
+would come back without its file. `RemoteCompileArgs` refuses it before a lease, off one
+table (`UndispatchedSideFiles`) beside the cache's own; the worker refuses `-fmodule-output`
+and `--precompile` off its side-artefact table before the operator's list, and
 `--coverage`, `-coverage` and `-ftest-coverage` by `DeniedArguments` ROW -- not by absence --
 so `--allow-compile-arg` cannot re-admit them. Carrying extras on the wire is a protocol
 change, not a launcher one.

@@ -1969,6 +1969,100 @@ STUB
     echo "   gcov ${cc}: a=${oa} b=${ob} a-again=${oa2}, notes restored and bound; verified pair served=${object_served}; put back whole"
 done
 
+# A clang C++20 module interface unit is cached WITH its BMI (#1796): the value carries the
+# `.pcm` beside the object, and a hit restores both, byte-identical to the pair the first
+# compile wrote. The line is CMake 4.3's, run from the build tree: `-x c++-module` and
+# `-fmodule-output="<pcm>"` arrive in an `@modmap` response file, which the launcher expands
+# before it parses. A consumer then compiles WITHOUT the launcher against the RESTORED pcm and
+# runs -- clang validates nothing about an explicitly named BMI, so the restored bytes are what
+# it imports. The pcm embeds the interface's absolute source path, so the scan binds the entry
+# to its checkout: a second checkout is a BOUND-MISS and compiles its own pair, never handed
+# the first one's interface. The interface includes a project header so a direct-mode manifest
+# is recorded and the "direct on" leg reaches direct mode. Clang only: GCC's interface units
+# go through a module mapper and stay refused.
+echo "== a clang module interface unit is cached with its BMI, bound to its checkout =="
+if [[ "$compiler_banner" == *[Cc]lang* ]]; then
+    write_interface_tree() {
+        local root="$1" tag="$2"
+        mkdir -p "${root}/src/inc" "${root}/build/CMakeFiles/app.dir"
+        printf '#pragma once\ninline int one() { return 1; }\n' > "${root}/src/inc/h1.hpp"
+        printf 'module;\n#include "inc/h1.hpp"\nexport module m;\nexport char const* Tag() { return "%s"; }\nexport int answer() { return one() + 41; }\n' \
+            "$tag" > "${root}/src/m.cppm"
+        printf 'import m;\nint main() { return answer() == 42 ? 0 : 1; }\n' > "${root}/src/main.cpp"
+        printf -- '-x c++-module\n-fmodule-output="CMakeFiles/app.dir/m.pcm"\n' \
+            > "${root}/build/CMakeFiles/app.dir/m.cppm.o.modmap"
+    }
+    # The environment assignments come first and there is always at least one, so `"$@"` is
+    # never empty under `set -u`.
+    interface_compile() {
+        local root="$1" log="$2"
+        shift 2
+        (cd "${root}/build" && env "$@" PACE_SOURCE_DIR="$root" PACE_BINARY_DIR="${root}/build" \
+            "$launcher" "$compiler" -std=c++20 -MD -MT CMakeFiles/app.dir/m.cppm.o \
+            -MF CMakeFiles/app.dir/m.cppm.o.d @CMakeFiles/app.dir/m.cppm.o.modmap \
+            -o CMakeFiles/app.dir/m.cppm.o -c "${root}/src/m.cppm") 2> "$log"
+    }
+    for direct in on off; do
+        dir="${workdir}/bmi/${direct}"
+        a="${dir}/checkout-a"
+        b="${dir}/checkout-b"
+        obj="build/CMakeFiles/app.dir/m.cppm.o"
+        pcm="build/CMakeFiles/app.dir/m.pcm"
+        write_interface_tree "$a" "bmi-${direct}"
+        write_interface_tree "$b" "bmi-${direct}"
+        no_direct="PACE_E2E_CASE=bmi"
+        [[ "$direct" == off ]] && no_direct="PACE_NO_DIRECT=1"
+
+        interface_compile "$a" "${dir}/a.log" "$no_direct" \
+            || { cat "${dir}/a.log"; fail "bmi/direct ${direct}: checkout a's interface failed to compile"; }
+        grep -q "STORED" "${dir}/a.log" || { cat "${dir}/a.log"; fail "bmi/direct ${direct}: the interface was not stored"; }
+        [[ -f "${a}/${obj}" && -f "${a}/${pcm}" ]] || fail "bmi/direct ${direct}: checkout a wrote no object or no BMI"
+        grep -q "carries a module interface (BMI) file that names" "${dir}/a.log" \
+            || { cat "${dir}/a.log"; fail "bmi/direct ${direct}: the stored BMI was not scanned for the checkout"; }
+        if [[ "$direct" == on ]]; then
+            grep -q "pace-cc: MANIFEST stored" "${dir}/a.log" \
+                || { cat "${dir}/a.log"; fail "bmi/direct on: checkout a recorded no manifest"; }
+        fi
+        cp "${a}/${obj}" "${dir}/a.o"
+        cp "${a}/${pcm}" "${dir}/a.pcm"
+
+        rm -f "${a}/${obj}" "${a}/${pcm}"
+        interface_compile "$a" "${dir}/a2.log" "$no_direct" \
+            || { cat "${dir}/a2.log"; fail "bmi/direct ${direct}: checkout a's rebuild failed"; }
+        cmp -s "${dir}/a.o" "${a}/${obj}" || fail "bmi/direct ${direct}: the hit did not restore the object it stored"
+        cmp -s "${dir}/a.pcm" "${a}/${pcm}" || fail "bmi/direct ${direct}: the hit did not restore the BMI it stored"
+
+        # The consumer, without the launcher, against the restored BMI and object.
+        (cd "${a}/build" && "$compiler" -std=c++20 -fmodule-file=m=CMakeFiles/app.dir/m.pcm \
+            "${a}/src/main.cpp" CMakeFiles/app.dir/m.cppm.o -o app) \
+            || fail "bmi/direct ${direct}: a consumer did not compile against the restored BMI"
+        "${a}/build/app" || fail "bmi/direct ${direct}: the consumer built against the restored BMI returned non-zero"
+
+        interface_compile "$b" "${dir}/b.log" "$no_direct" \
+            || { cat "${dir}/b.log"; fail "bmi/direct ${direct}: checkout b's interface failed to compile"; }
+        oa="$(bound_outcome "${dir}/a.log")"
+        oa2="$(bound_outcome "${dir}/a2.log")"
+        ob="$(bound_outcome "${dir}/b.log")"
+        if [[ "$oa" != MISS || "$oa2" != BOUND-HIT || "$ob" != BOUND-MISS ]]; then
+            cat "${dir}/a.log" "${dir}/a2.log" "${dir}/b.log"
+            fail "bmi/direct ${direct}: a=${oa} a-again=${oa2} (want BOUND-HIT) b=${ob} (want BOUND-MISS)"
+        fi
+        if [[ "$direct" == on ]]; then
+            grep -q "the direct-mode object is root-bound and this checkout has no copy" "${dir}/b.log" \
+                || { cat "${dir}/b.log"; fail "bmi/direct on: checkout b did not follow a's manifest"; }
+        fi
+        [[ -f "${b}/${pcm}" ]] || fail "bmi/direct ${direct}: checkout b wrote no BMI"
+        # `if` rather than `grep && fail`, and from the file rather than through a pipe, for the
+        # reasons the root-bound cases give.
+        if LC_ALL=C grep -aqF "$a" "${b}/${pcm}"; then
+            fail "bmi/direct ${direct}: checkout b was handed a BMI naming checkout a"
+        fi
+        echo "   direct ${direct}: a=${oa} a-again=${oa2} (object and BMI restored, consumer ran) b=${ob}"
+    done
+else
+    echo "   skipped: ${compiler} is not clang, whose module interface units alone are cached with their BMI"
+fi
+
 # --- 11: a save DURING a compile records nothing unsound (#1650) -------------
 # The launcher used to hash its manifest AFTER the compile, so a save landing during it
 # paired the new content with the old object: every later build of the new content was a
