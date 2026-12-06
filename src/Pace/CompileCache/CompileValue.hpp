@@ -203,7 +203,19 @@ namespace Pace
 /// both lookups fail CLOSED: a generation-7 value under an unchanged key, reached directly or
 /// through a direct-mode manifest, decodes through `DecodeCompileValue`, is refused as
 /// `ForeignGeneration`, and costs one miss that re-stores it.
-inline constexpr std::uint8_t CompileValueVersion = 8;
+///
+/// **Generation 9 retires generation 8 for a second extra-output KIND, and nothing else
+/// moves** ([#1796](https://github.com/LASTRADA-Software/pace/issues/1796)): a clang C++20
+/// module interface unit's BMI (`ExtraOutputKind::ClangModuleInterface`), the `.pcm` a consumer
+/// imports, stored beside the object it was compiled with. A kind is part of this byte, for
+/// the reason the generation-8 paragraph gives -- a generation-8 server meets the new tag as a
+/// malformed frame and would store it verbatim -- so the kind is a bump and never a skip. The
+/// framing, the text rewrites and the key construction are generation 8's. No `objkey-v*` or
+/// `manifest-v*` moves, by generation 8's argument: no interface unit was stored with its BMI
+/// before, and a generation-8 value under an unchanged key -- the object-only value of a
+/// `-x c++-module` line that generation-8 launchers cached without its BMI -- is refused as
+/// `ForeignGeneration` and re-stored by the miss, BMI and all.
+inline constexpr std::uint8_t CompileValueVersion = 9;
 
 /// Where the generation sits in an encoded value: its leading byte.
 ///
@@ -285,6 +297,10 @@ enum class ExtraOutputKind : std::uint8_t
     /// It shares a random stamp with the object, so it is only usable beside the object it
     /// was compiled with.
     GcovNotes = 1,
+    /// clang's binary module interface (`.pcm`) of a C++20 module interface unit, written by
+    /// `-fmodule-output` or implicitly beside the object (#1796, generation 9). Its importers
+    /// read it by the path the build names, so it is restored there with the object.
+    ClangModuleInterface = 2,
 };
 
 /// What a diagnostic calls an extra output of @p kind.

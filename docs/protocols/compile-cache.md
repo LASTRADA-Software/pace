@@ -978,26 +978,27 @@ text regions, each tagged with the grammar that identifies path spans inside it:
 ```
 CompileValue {
     objectBlob:    bytes          // the .o / .obj, stored untouched
-    extraOutputs:  [ { kind, bytes } ]   // files written beside the object (generation 8)
+    extraOutputs:  [ { kind, bytes } ]   // files written beside the object (generation 8+)
     textRegions:   [ { grammar, bytes } ]
 }
 ```
 
-On the wire, generation 8, every integer big-endian, as everywhere on this wire:
+On the wire, generation 9, every integer big-endian, as everywhere on this wire:
 
 ```
-[u8 generation = 8]
+[u8 generation = 9]
 [u32 objLen][objLen bytes]
 [u32 extraCount] { [u8 kind][u32 len][len bytes] } * extraCount
 [u32 regionCount] { region } * regionCount
 ```
 
 An **extra output** is a file the compile writes beside its object that a hit must
-restore WITH it, from the same compile. The only kind is `1`, gcov's notes file
+restore WITH it, from the same compile. Kind `1` is gcov's notes file
 (`.gcno`, [#1796](https://github.com/LASTRADA-Software/pace/issues/1796)): gcc writes
 one random stamp into the notes and into the object, so notes from any other compile
 make the counters unreadable, and one value rather than a second entry is what keeps
-the pair from being evicted or raced apart. A kind appears at most once. A reader
+the pair from being evicted or raced apart. Kind `2` (generation 9) is a clang C++20
+module interface unit's BMI (`.pcm`), which its importers read by path. A kind appears at most once. A reader
 refuses a whole value whose kind it does not know, or that repeats one, as
 `malformed-value` -- there is no skipping a kind, because restoring the object
 without a file it was compiled with is the hazard the field exists to close; a new

@@ -972,6 +972,28 @@ TEST_CASE("Coverage notes naming the checkout bind an object that names none", "
     CHECK(PlanStore(std::string { Portable }, portableNotes, checkout, std::nullopt).scan.binding == RootBinding::Portable);
 }
 
+TEST_CASE("A module interface's BMI naming the checkout binds an object that names none", "[launcher][rootbinding][1796]")
+{
+    // clang writes the interface's absolute source path into its `.pcm` (measured, clang 22:
+    // `<cwd>/<source as given>`), so a BMI is never portable across checkouts even where the
+    // object beside it is -- the union scan binds the pair by what the BMI names, and a second
+    // checkout is a BOUND-MISS rather than handed the first one's interface.
+    constexpr std::string_view Portable = "0123456789abcdef0123456789abcdef";
+    auto const checkout = CheckoutAt(RootA);
+    auto value = Stored(BuildCoff(ClSections("CODE"), 1));
+    REQUIRE(PlanStore(std::string { Portable }, value, checkout, std::nullopt).scan.binding == RootBinding::Portable);
+
+    value.extraOutputs.push_back(
+        ExtraOutput { .kind = ExtraOutputKind::ClangModuleInterface,
+                      .bytes = BytesOf(std::string { "CPCH\x01" } + std::string { RootA } + R"(\src\m.cppm)") });
+    auto const plan = PlanStore(std::string { Portable }, value, checkout, std::nullopt);
+    CHECK(plan.scan.binding == RootBinding::Bound);
+    CHECK(plan.scan.parts.Contains(CheckoutPart::SourceRoot));
+    CHECK(plan.scan.evidence.contains("module interface (BMI)"));
+    CHECK(plan.objectKey == ComputeRootBoundKey(Portable, checkout, plan.scan.parts));
+    CHECK(plan.markerKey == std::optional<std::string> { Portable });
+}
+
 TEST_CASE("The parts a value is bound to are the union of its object's and its notes'", "[launcher][rootbinding][1796]")
 {
     // The object names the source root, the notes the build tree: a key folding either one

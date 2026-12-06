@@ -44,6 +44,7 @@ namespace
     /// reason `CompileValueVersion`'s generation-8 paragraph gives.
     constexpr std::array ExtraOutputKinds {
         ExtraOutputKindRow { .kind = ExtraOutputKind::GcovNotes, .name = "coverage notes" },
+        ExtraOutputKindRow { .kind = ExtraOutputKind::ClangModuleInterface, .name = "module interface (BMI)" },
     };
 
     /// @param tag A kind byte as read off the wire.

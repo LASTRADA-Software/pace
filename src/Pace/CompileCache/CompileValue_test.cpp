@@ -73,6 +73,7 @@ TEST_CASE("EncodeCompileValue writes the layout its header documents, byte for b
     CHECK(static_cast<std::uint8_t>(Grammar::ShowIncludes) == 0);
     CHECK(static_cast<std::uint8_t>(Grammar::GccDepfile) == 2);
     CHECK(static_cast<std::uint8_t>(ExtraOutputKind::GcovNotes) == 1);
+    CHECK(static_cast<std::uint8_t>(ExtraOutputKind::ClangModuleInterface) == 2);
 }
 
 TEST_CASE("CompileValue encode/decode round-trips object blob and regions")
@@ -199,11 +200,11 @@ TEST_CASE("The generation byte is pinned by value, not only by name")
     // like, and it is expected to be edited by a deliberate generation bump -- which
     // is exactly the moment somebody should have to think about it.
     //
-    // Generation 8 since a value carries the files a compile writes beside its object
-    // (`extraOutputs`, gcov's notes first), framed between the object and the regions.
+    // Generation 9 since a value may carry a clang module interface unit's BMI beside its
+    // object (`ExtraOutputKind::ClangModuleInterface`), the second extra-output kind.
     auto const encoded = EncodeCompileValue(CompileValue {});
     REQUIRE_FALSE(encoded.empty());
-    CHECK(encoded.front() == std::byte { 8 });
+    CHECK(encoded.front() == std::byte { 9 });
 }
 
 TEST_CASE("DecodeCompileValue refuses a region count the frame cannot supply")
@@ -326,7 +327,7 @@ TEST_CASE("A value carrying a file this build does not know is refused whole", "
     REQUIRE(bytes.size() > KindOffset);
     REQUIRE(bytes[KindOffset] == static_cast<std::byte>(ExtraOutputKind::GcovNotes));
 
-    for (auto const tag: { 0, 2, 0x7F, 0xFF })
+    for (auto const tag: { 0, 3, 0x7F, 0xFF })
     {
         CAPTURE(tag);
         bytes[KindOffset] = static_cast<std::byte>(tag);
@@ -337,6 +338,37 @@ TEST_CASE("A value carrying a file this build does not know is refused whole", "
         CHECK(CanonicalStoredValue(bytes, "/home/dev/proj", "/home/dev/proj/build").outcome
               == CanonicalizationOutcome::NotACompileValue);
     }
+}
+
+TEST_CASE("A module interface's BMI round-trips beside its object and the notes", "[compilevalue][1796]")
+{
+    // The second kind (generation 9): a clang `.pcm` that embeds the producer's absolute
+    // source path, beside gcov's notes -- both kinds in one value, each at most once, in
+    // the order they were carried.
+    auto value = ValueWithNotes();
+    constexpr std::string_view pcm = "CPCH\x01/home/dev/proj/src/m.cppm";
+    ExtraOutput bmi { .kind = ExtraOutputKind::ClangModuleInterface, .bytes = {} };
+    for (char const c: pcm)
+        bmi.bytes.push_back(static_cast<std::byte>(c));
+    value.extraOutputs.push_back(bmi);
+
+    auto const back = DecodeCompileValue(EncodeCompileValue(value));
+    REQUIRE(back.has_value());
+    CHECK(back->extraOutputs == value.extraOutputs);
+    CHECK(ExtraOutputKindName(ExtraOutputKind::ClangModuleInterface) == "module interface (BMI)");
+
+    // And canonicalizing never rewrites it, though it spells the producer's source root.
+    auto const canonical = CanonicalStoredValue(EncodeCompileValue(value), "/home/dev/proj", "/home/dev/proj/build");
+    REQUIRE(canonical.outcome == CanonicalizationOutcome::Canonicalized);
+    auto const stored = DecodeCompileValue(canonical.bytes);
+    REQUIRE(stored.has_value());
+    CHECK(stored->extraOutputs == value.extraOutputs);
+
+    // A BMI twice is refused like notes twice: a restore writes it to one path.
+    value.extraOutputs.push_back(bmi);
+    auto const twice = DecodeCompileValue(EncodeCompileValue(value));
+    REQUIRE_FALSE(twice.has_value());
+    CHECK(twice.error().context.contains("twice"));
 }
 
 TEST_CASE("A value carrying one kind of extra output twice is refused", "[compilevalue][1796]")
@@ -1349,7 +1381,11 @@ constexpr std::array StoredValueGenerations {
     // writes gcov's notes beside it could not be cached. Generation 8 frames `extraOutputs`
     // between the object and the regions; no text rewrites differently.
     StoredValueGeneration { .key = 7, .digest = "d0d9b6a4bd49f2578c3bc23d12cb5c0355c441a54b4b740f013be91e71cf87ae" },
+    // Generation 8 is RETIRED (#1796): its decoder knew gcov's notes as the only extra-output
+    // kind. Generation 9 adds a clang module interface unit's BMI; the framing and every text
+    // rewrite are generation 8's.
     StoredValueGeneration { .key = 8, .digest = "70e75a542ece16a334af4cc2f7db35312499ad52a0936463ee1a2de0c6acea7a" },
+    StoredValueGeneration { .key = 9, .digest = "9f1be3234c70b6d626a814166e0e0abcb3e02940233cfb156fe76fed5bec0da5" },
 };
 
 /// One corpus row's own contribution to a generation's conformance digest.
@@ -1694,6 +1730,72 @@ constexpr std::array Generation8Rows {
                 .digest = "e039ed74fc6a2ec1eee911c3ba40c42f8fa862a01084d53f29b23be294b400e5" },
 };
 
+/// Generation 9's rows, frozen as this build produces them.
+constexpr std::array Generation9Rows {
+    RowDigest { .row = "posix showIncludes under both roots",
+                .digest = "002ffcfa45f9a538b74df010abd56677bba63ba941783fbe7427a07e8da21539" },
+    RowDigest { .row = "windows showIncludes, mixed case, CRLF",
+                .digest = "79869a799d04c96d767a269f646fea72c1d66870436a1713119782f58eea7671" },
+    RowDigest { .row = "showIncludes final line with no newline",
+                .digest = "ea7e627a95e333ce001fb68727d37661fb75e8c46d49a33bdd776743aa8e9449" },
+    RowDigest { .row = "showIncludes already carrying tokens is left alone",
+                .digest = "9183facc1715e63b6a7ca017686be96375e7b0c9a477e8cf5df4bae6cefc9227" },
+    RowDigest { .row = "msvc diagnostics, line and column",
+                .digest = "4f2d83ce61c75d601bd601590d29fa8c4aae60bd2ff3b5785f16e385ced89450" },
+    RowDigest { .row = "gcc depfile, target, continuations and escaped space",
+                .digest = "287e99f738705a1a027a3f3347ed4820f191b39ccb17e98956035cb86cf81ac2" },
+    RowDigest { .row = "depfile under a drive-relative root",
+                .digest = "360a99705f6cb1e9b346be97be05a7e30ba6a271fba8095eb102283e2606c76d" },
+    RowDigest { .row = "showIncludes under a UNC root",
+                .digest = "59064a4783dc20c428a54c71e240eb5123484ce210820c3175ce5a80384e92b3" },
+    RowDigest { .row = "a bare root produces, and a bare root consumes",
+                .digest = "78079235e6cce58c3b7e06c440b6c38c1ccf28cfdcf04bb768b924e3c67925d5" },
+    RowDigest { .row = "a bare drive root produces, and a bare drive root consumes",
+                .digest = "9e152ab5ec6523d8d5c6f1ac035cd7bb5d329e64f8c72eea2fde174d9dd80c05" },
+    RowDigest { .row = "an untrimmed root produces, and an untrimmed root consumes",
+                .digest = "fd16c2ae3fcb463794405f90fb8aea626d0793909ca42270221797ba30b80b62" },
+    RowDigest { .row = "a drive-relative root consumes",
+                .digest = "fc6ea1a32ca088b9c3220401437fb4ec8ca3323a3c9dd96f3a8d2b75c4c29e82" },
+    RowDigest { .row = "a UNC root consumes", .digest = "8b3c1a1cdc02857891c2f754271dc596844fceef1ef9e29fda509f2c4e2fa08a" },
+    RowDigest { .row = "a bare drive root consumes",
+                .digest = "ba21deab051eaf60f26d38c63ef08ecbc0e087d1499fe977368bd85ba24e6a73" },
+    RowDigest { .row = "a localized producer normalizes its marker, and an English consumer matches it",
+                .digest = "66d9fd609eb608ccc5c79ae00eb9674911bfcd80104cb94e82290e4ecf701db5" },
+    RowDigest { .row = "an English producer's value replays under a localized consumer's marker",
+                .digest = "c92de6d0e9d11c2abcaa9df7e9ee0c1781f5c2341d37b2d3e1db16b4278a15a2" },
+    RowDigest { .row = "a depth-indented note canonicalizes, and its depth survives",
+                .digest = "7ea79accc1f3ba40f60c5defcd06227770475508e6817bab40731ca97edc8f1e" },
+    RowDigest { .row = "a line with blanks in front of the marker is not a note",
+                .digest = "23f4113565bc9df29fa0127204a1829daaa4baa85fd597e33bd93749cbffa771" },
+    RowDigest { .row = "a diagnostic quoting the marker mid-line is not a note",
+                .digest = "f03886bdac797940438c60d9dc0bfbbfdf6036fb601acbe5cf182402555cd160" },
+    RowDigest { .row = "empty region", .digest = "56de5f0051d80bb17bb0caa058bbf0137d93f990053909f04ccb5c5b5fbea99a" },
+    RowDigest { .row = "gcc diagnostic under the source root",
+                .digest = "8e3fe4b8d20b3b245973573e92dbd52878e4182dd33e18efd7e8efa7b652429f" },
+    RowDigest { .row = "gcc include chain, header and continuation",
+                .digest = "2ea3e5f63f54511b4ee3621c117af0105d6d966d5ebd58fea0dc0a9e8631eb3c" },
+    RowDigest { .row = "gcc diagnostic in a toolchain header is untouched",
+                .digest = "fd166853a60c35de29e799029eb5092b512ded25fba71b4a7579a172fe467cc3" },
+    RowDigest { .row = "msvc stream: notes, warnings, an error and its note",
+                .digest = "f5c9ff8d4c201c2d8a22bfc5a79f87f699449b6899b645da53d8f5d57d4a1f89" },
+    RowDigest { .row = "msvc stream: clang-cl's diagnostic shape",
+                .digest = "93628b75e7303c21def83674536228b32139ab073bda8f146c1534cac1ca8caa" },
+    RowDigest { .row = "msvc stream: a caret source echo is left alone",
+                .digest = "8a7d8b6689c740d0eab6affeeed447bcd26ae57a0055a4b8555555ed36c8630b" },
+    RowDigest { .row = "a dot-dot span canonicalizes under the root it collapses into",
+                .digest = "3f0c38f236dc45bad4ebea97070480c4af59354d6e2c554067796db7f4fe22c6" },
+    RowDigest { .row = "a depfile dot-dot dependency canonicalizes collapsed",
+                .digest = "e797f5a40edb9f92fcd1ab4dc4373845180880af8af2bd541dab43053ee336bf" },
+    RowDigest { .row = "a dot-dot span that leaves every root is stored collapsed and absolute",
+                .digest = "fc37791052490ffee9ab51fce6c869de2e99995767ed3c8a243cbdfc265eab48" },
+    RowDigest { .row = "a dot-dot span on a UNC share is never ascended past the share",
+                .digest = "f7f41c65a2895b3086aa29f73352142240e5498ad37b1970ef5badc29fa7c435" },
+    RowDigest { .row = "msvc stream: the pragma-message head and clang-cl's GCC-format head",
+                .digest = "4f60e9543ba2b38b1f6ad46f76c6dd709c31b8cb267364e9c3ae6851bf78a644" },
+    RowDigest { .row = "msvc stream under a posix layout",
+                .digest = "c743cf37669c9acb04b4b499572cedd7784350ba0d9ae7d877e6dfe10ee6fbb5" },
+};
+
 /// Every generation frozen per row, oldest first.
 constexpr std::array FrozenGenerations {
     FrozenGeneration { .rows = Generation4Rows, .generation = 4 },
@@ -1701,6 +1803,7 @@ constexpr std::array FrozenGenerations {
     FrozenGeneration { .rows = Generation6Rows, .generation = 6 },
     FrozenGeneration { .rows = Generation7Rows, .generation = 7 },
     FrozenGeneration { .rows = Generation8Rows, .generation = 8 },
+    FrozenGeneration { .rows = Generation9Rows, .generation = 9 },
 };
 
 /// What a bump CLAIMS it changed.
@@ -1860,12 +1963,51 @@ constexpr std::array ChangedBy7To8 = std::to_array<std::string_view>({
     "msvc stream under a posix layout",
 });
 
+/// The 8-to-9 row: every row the two share, for the reason the 7-to-8 row gives -- the leading
+/// byte moves them all -- and each row's value also carries one file more, the BMI of the kind
+/// the decoder now accepts. No row arrives or leaves, and no text rewrites differently.
+constexpr std::array ChangedBy8To9 = std::to_array<std::string_view>({
+    "posix showIncludes under both roots",
+    "windows showIncludes, mixed case, CRLF",
+    "showIncludes final line with no newline",
+    "showIncludes already carrying tokens is left alone",
+    "msvc diagnostics, line and column",
+    "gcc depfile, target, continuations and escaped space",
+    "depfile under a drive-relative root",
+    "showIncludes under a UNC root",
+    "a bare root produces, and a bare root consumes",
+    "a bare drive root produces, and a bare drive root consumes",
+    "an untrimmed root produces, and an untrimmed root consumes",
+    "a drive-relative root consumes",
+    "a UNC root consumes",
+    "a bare drive root consumes",
+    "a localized producer normalizes its marker, and an English consumer matches it",
+    "an English producer's value replays under a localized consumer's marker",
+    "a depth-indented note canonicalizes, and its depth survives",
+    "a line with blanks in front of the marker is not a note",
+    "a diagnostic quoting the marker mid-line is not a note",
+    "empty region",
+    "gcc diagnostic under the source root",
+    "gcc include chain, header and continuation",
+    "gcc diagnostic in a toolchain header is untouched",
+    "msvc stream: notes, warnings, an error and its note",
+    "msvc stream: clang-cl's diagnostic shape",
+    "msvc stream: a caret source echo is left alone",
+    "a dot-dot span canonicalizes under the root it collapses into",
+    "a depfile dot-dot dependency canonicalizes collapsed",
+    "a dot-dot span that leaves every root is stored collapsed and absolute",
+    "a dot-dot span on a UNC share is never ascended past the share",
+    "msvc stream: the pragma-message head and clang-cl's GCC-format head",
+    "msvc stream under a posix layout",
+});
+
 /// Every bump between adjacent frozen generations.
 constexpr std::array GenerationBumps {
     GenerationBump { .changedRows = ChangedBy4To5, .from = 4, .to = 5 },
     GenerationBump { .changedRows = ChangedBy5To6, .from = 5, .to = 6 },
     GenerationBump { .changedRows = ChangedBy6To7, .from = 6, .to = 7 },
     GenerationBump { .changedRows = ChangedBy7To8, .from = 7, .to = 8 },
+    GenerationBump { .changedRows = ChangedBy8To9, .from = 8, .to = 9 },
 };
 
 static_assert(GenerationBumps.size() + 1 == FrozenGenerations.size(),
@@ -2282,6 +2424,7 @@ TEST_CASE("The conformance pipeline carries every extra-output kind the decoder 
     auto const accepted = AcceptedExtraOutputKinds();
     REQUIRE_FALSE(accepted.empty());
     CHECK(std::ranges::contains(accepted, static_cast<std::uint8_t>(ExtraOutputKind::GcovNotes)));
+    CHECK(std::ranges::contains(accepted, static_cast<std::uint8_t>(ExtraOutputKind::ClangModuleInterface)));
     CHECK_FALSE(std::ranges::contains(accepted, std::uint8_t { 0 }));
 }
 

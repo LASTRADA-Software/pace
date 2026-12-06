@@ -808,6 +808,22 @@ TEST_CASE("A worker refuses every gcov coverage spelling by row", "[compile-job]
     CHECK(FindDeniedArgument("-O2", DriverFamily::Gnu) == nullptr);
 }
 
+TEST_CASE("A worker refuses every clang module-output spelling, whatever an operator lists", "[compile-job][1796]")
+{
+    // The launcher caches a clang interface unit WITH its BMI, which a worker does not return,
+    // so it never asks for a lease for one. The worker's own answer is the side-artefact table
+    // (`ProducesSideArtefact`), asked before the operator's list -- so naming the flag admits
+    // nothing.
+    for (auto const* flag: { "-fmodule-output", "-fmodule-output=m.pcm", "--precompile" })
+    {
+        INFO("argument " << flag);
+        std::vector<std::string> const naming { std::string { flag } };
+        CHECK(ProducesSideArtefact(flag, DriverOf(Flavor::Clang)));
+        CHECK_FALSE(IsAcceptableJobArgument(flag, DriverOf(Flavor::Clang), naming));
+        CHECK_FALSE(IsAcceptableJobArgument(flag, DriverOf(Flavor::Gcc), naming));
+    }
+}
+
 TEST_CASE("IsAcceptableJobArgument admits the code-generation flags a compile carries", "[compile-job]")
 {
     // The accepted set is an allowlist keyed on the worker's own driver family. These

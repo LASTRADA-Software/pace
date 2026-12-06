@@ -28,7 +28,8 @@ namespace Pace::Cc
 ///
 /// A file kind is a row of one table here: the kind a stored value tags it with, the role
 /// a restore names it by, and the `ParsedCommand` field that says where this compile
-/// writes it. A `.dwo` or a module interface is one more row, and one more kind.
+/// writes it. gcov's notes are one row and a clang module interface unit's BMI another; a
+/// `.dwo` would be one more row, and one more kind.
 
 /// One file this compile writes beside its object, which a stored value must carry.
 struct ExtraOutputFile

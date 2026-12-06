@@ -137,6 +137,7 @@ enum class OutputRole : std::uint8_t
 {
     DependencyRecord, ///< The depfile the build names.
     CoverageNotes,    ///< gcov's notes file, written beside the object (#1796).
+    ModuleInterface,  ///< A clang module interface unit's BMI, written beside the object (#1796).
     Object,           ///< The object file.
     Last
 };

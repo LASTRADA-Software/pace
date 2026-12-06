@@ -120,6 +120,7 @@ namespace
     constexpr EnumTable<OutputRole, OutputRoleRow> OutputRoleTable { {
         { .role = OutputRole::DependencyRecord, .name = "depfile" },
         { .role = OutputRole::CoverageNotes, .name = "coverage notes" },
+        { .role = OutputRole::ModuleInterface, .name = "module interface (BMI)" },
         { .role = OutputRole::Object, .name = "object" },
     } };
     static_assert(RowsInEnumeratorOrder(OutputRoleTable, &OutputRoleRow::role));

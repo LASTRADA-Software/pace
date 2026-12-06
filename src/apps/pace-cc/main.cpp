@@ -2205,12 +2205,14 @@ struct MaterializedHit
         auto const role = restored.error().role;
         auto const disposition =
             role == Cc::OutputRole::Object ? HitDisposition::ObjectUnwritable : HitDisposition::DepFileUnwritable;
-        // The disposition's reason names the depfile, the file it was first written for; the
-        // notes share its meaning and say so in their own words.
+        // The disposition's reason names the depfile, the file it was first written for; a file
+        // beside the object -- the coverage notes, a module's BMI -- shares its meaning and says
+        // so in its own words.
         std::string const meaning =
-            role == Cc::OutputRole::CoverageNotes
-                ? std::string { "the coverage notes this build writes could not be written here; the cached entry is "
-                                "fine and the object was left as it was, so this compiles as a miss would" }
+            role != Cc::OutputRole::Object && role != Cc::OutputRole::DependencyRecord
+                ? std::format("the {} this build writes could not be written here; the cached entry is fine and the "
+                              "object was left as it was, so this compiles as a miss would",
+                              Cc::OutputRoleName(role))
                 : std::string { Cc::CacheActionReason(
                       Cc::ObserveFetch(Cc::CacheOutcomeKind::Hit, true, true, disposition)) };
         Note(record.verbose,
@@ -4519,6 +4521,14 @@ std::optional<int> CachedCompile::AdmitAndCompile()
     // flavour.
     cmd.flavor = Cc::ClassifyCompilerFromBanner(cmd.flavor, compilerBanner);
     auto const& driver = Cc::DriverOf(cmd.flavor);
+
+    // A module interface unit's BMI is placed by clang's rules (#1796), on a line read as
+    // clang's by the driver's NAME. A driver that is merely named clang does not get its
+    // object cached beside a file placed by rules it may not follow: the banner says so too.
+    if (!cmd.bmiPath.empty() && !Cc::IsClangBanner(compilerBanner))
+        return Decline(record,
+                       "the module interface unit's BMI is placed by clang's rules, and the compiler's banner is not "
+                       "clang's; not caching");
 
     // The environment is compile input too (#1693, #1756), read once for the corrected flavour.
     // A variable that adds arguments or picks the programs that run is invisible to every check
