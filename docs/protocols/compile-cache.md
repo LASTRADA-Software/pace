@@ -24,7 +24,7 @@ declares:
 | Offset | Size | Field | Meaning |
 |--------|------|-------|---------|
 | 0 | 1 | magic | Always `0xFC`. |
-| 1 | 1 | version | Protocol version. Current: **15**, and the oldest accepted is also **15** — see [Versioning](#versioning). |
+| 1 | 1 | version | Protocol version. Current: **19**, and the oldest accepted is **18** — see [Versioning](#versioning). |
 | 2 | 1 | op | `0x01` STORE, `0x02` FETCH, `0x03` AUTH; the rest are [distributed execution](#distributed-execution) and [node identity](#node-identity-and-sealed-frames). |
 | 3 | 4 | payloadLength | Bytes of payload following the header. |
 
@@ -672,14 +672,19 @@ reply must be sealed under; and `dialHint` where the worker was last seen, at mo
 endpoint, dialled before `endpoint` and never signed -- the token signs `endpoint`, so a stale hint
 is refused `lease-endpoint-mismatch` by whatever answers there. `reason` is one byte saying why a
 request was granted the machine that asked: `0` it asked to (every other grant says this), `1` no
-worker serves its toolchain, `2` every worker that does was excluded, `3` none had room -- those
-three for a dispatchable request only -- and, for any request, local-only included, `4` *never fits*:
+worker serves its toolchain, `2` every worker that does was excluded, `3` none had room, `6` only
+workers on the machine that asked serve it -- a leader never places a compile there, since that is
+the local compile plus a transfer -- those four for a dispatchable request only -- and, for any
+request, local-only included, `4` *never fits*:
 a compile asked for after a kill whose estimate exceeds every reported machine's configured budget,
 run alone here and outside the compile ceiling; and `5` *runs alone*: its estimate exceeds this
 machine's whole budget, which some other machine's holds, so it runs here alone -- outside the
 ceiling once a kill taught that estimate. Neither `5` nor any reason but `4` moves
-`pace_admission_never_fits_total`. Every byte is pinned: an `AdmitKind`, `GrantKind`, `LocalGrantReason` or `SettleOutcome`
-past its last value is refused.
+`pace_admission_never_fits_total`. `6` exists from version 19: a version-18 launcher would refuse it
+as past its last value, compile **unadmitted** and close the connection that held its grant, so a
+request that arrived at version 18 is answered `1` instead, which compiles it on the machine that
+asked under its grant just the same. Every byte is pinned: an `AdmitKind`, `GrantKind`,
+`LocalGrantReason` or `SettleOutcome` past its last value is refused.
 
 Two machines that missed the same key are each granted a worker: the leader files a worker
 grant's lease under the admission, never under the cache key, so no admission is refused
@@ -904,7 +909,7 @@ through the daemon's connection logger, so a rejection is visible to the
 operator as well as to the client.
 
 An `unsupported-version` message names the offered version *and* the supported
-range (`unsupported wire version 14; this server speaks 16..16`). A rejection that
+range (`unsupported wire version 14; this server speaks 18..19`). A rejection that
 does not say what would have worked cannot be acted on, and this is the only
 message an operator with a mismatched install will ever see.
 
@@ -920,6 +925,12 @@ common case, one wasted round trip in the case that is already broken.
 
 Because both binaries ship in one package, version skew is an operator error — a
 mixed install — so the goal here is a loud diagnostic, not automatic interop.
+
+**Version 19 is the first that accepts its predecessor.** It changed one reply byte -- an ADMIT
+grant's `reason` may be `6` -- and a server answers a version-18 request in version 18's spelling
+(`1`), so every frame a version-18 peer sends still reads and every reply it gets back still decodes.
+The range is one-way: a version-19 node serves a version-18 `pace-cc`, while a version-18 node
+refuses a version-19 one by number. Upgrade the nodes first and the launchers can follow.
 
 The [node handshake](#node-identity-and-sealed-frames) is not an exception to this: it
 negotiates no version and no feature, it establishes WHICH machine is on the other end,

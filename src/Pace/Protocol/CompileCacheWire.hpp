@@ -254,11 +254,18 @@ using WireVersion = std::uint8_t;
 /// decoder refuses as a malformed frame rather than misreads. And `SettleOutcome::Killed`, with the peak the killed
 /// compile held, and `LocalGrantReason::RunsAlone`; a `worker-compile-killed` reply carries that peak as an error TRAILER
 /// after a `0x00` separator, which a version-17 reader would show as part of the message -- nothing it decides on.
-inline constexpr WireVersion CurrentVersion = 18;
+///
+/// **19 lets an ADMIT grant say `LocalGrantReason::OwnMachineOnly`** (#1745): the leader never places
+/// a compile on the machine that asked, and says so. A version-18 `DecodeAdmitGrant` refuses a reason
+/// past its `Last`, and a launcher that cannot read its grant compiles UNADMITTED and closes the
+/// connection that held it -- the memory bound bypassed and the leader's estimate raised to a kill.
+/// No other shape moved, so this is the first step that KEEPS its predecessor: a version-18 asker is
+/// answered `NoWorker` (`AdmitGrantAt`), which compiles it here under its grant exactly as
+/// `OwnMachineOnly` does, and `MinSupportedVersion` stays at 18.
+inline constexpr WireVersion CurrentVersion = 19;
 
-/// The oldest version this build still accepts. Equal to `CurrentVersion` while
-/// only one version exists; widen the range when a second one ships and this
-/// build can still decode the older shape.
+/// The oldest version this build still accepts. Equal to `CurrentVersion` until version 19, the
+/// first step this build can still answer the older shape across.
 ///
 /// **The consequence is a flag day, and it is now written down for operators**
 /// rather than left to be discovered during a rollout:
@@ -429,6 +436,11 @@ inline constexpr WireVersion CurrentVersion = 18;
 /// and a version-17 report, five fields where this build reads seven, would be refused as a malformed
 /// frame -- a confident wrong diagnosis for a version mismatch, on a verb whose refusal leaves the
 /// machine out of the queue. Refused by number, the mismatch names the range instead.
+///
+/// Version 19 does NOT move it: every request and reply a version-18 peer exchanges reads the same at
+/// 19, and the one byte that does not -- a grant's `OwnMachineOnly` -- is answered in the version-18
+/// spelling to a version-18 asker (`AdmitGrantAt`). So a 19 node serves an 18 launcher; a 19 client
+/// is still refused by an 18 node, which knows no 19.
 inline constexpr WireVersion MinSupportedVersion = 18;
 
 /// Size of the fixed request header: magic, version, op, payload length.
@@ -10321,7 +10333,11 @@ enum class LocalGrantReason : std::uint8_t
     /// that has been killed for memory runs it OUTSIDE the ceiling: the estimate a kill taught is a lower bound, and
     /// this machine's ceiling, its budget, is below it.
     RunsAlone = 5,
-    Last = 6
+    /// The only workers serving it are on the machine that asked: a compile placed there would only add a
+    /// second preprocess and a loopback transfer to the compile it already is (#1745). Since version 19;
+    /// an older asker reads `NoWorker` (`AdmitGrantAt`).
+    OwnMachineOnly = 6,
+    Last = 7
 };
 
 /// How a granted compile ended, as the admission queue is told. Explicit values: transmitted.
@@ -10651,6 +10667,20 @@ inline constexpr std::size_t AdmitGrantFieldCount = 10;
                                 AsBytes(grant.dialHint) });
 }
 
+/// The first version whose ADMIT grant may carry `LocalGrantReason::OwnMachineOnly`.
+inline constexpr WireVersion OwnMachineOnlyVersion = 19;
+
+/// The reason a client speaking @p version can read: `OwnMachineOnly` is `NoWorker` before
+/// `OwnMachineOnlyVersion` -- no OTHER machine serves the toolchain, and both compile here under the grant.
+/// @param reason What the leader decided.
+/// @param version The asking request's header version.
+/// @return @p reason, or its older spelling.
+[[nodiscard]] constexpr LocalGrantReason LocalGrantReasonAt(LocalGrantReason reason, WireVersion version) noexcept
+{
+    return reason == LocalGrantReason::OwnMachineOnly && version < OwnMachineOnlyVersion ? LocalGrantReason::NoWorker
+                                                                                         : reason;
+}
+
 /// Split an ADMIT reply payload.
 ///
 /// Exactly `AdmitGrantFieldCount` fields: a reply is not stepped over the way a request is. The
@@ -10684,6 +10714,27 @@ inline constexpr std::size_t AdmitGrantFieldCount = 10;
                               .workerKey = { workerKey.begin(), workerKey.end() },
                               .reason = *reason,
                               .dialHint = std::string { AsStringView((*fields)[9]) } };
+}
+
+/// An encoded ADMIT grant as a client speaking @p version reads it (`LocalGrantReasonAt`).
+/// @param grant The payload `EncodeAdmitGrant` produced.
+/// @param version The asking request's header version.
+/// @return @p grant unchanged when that client reads it as it is, else re-encoded in its spelling.
+[[nodiscard]] inline std::vector<std::byte> AdmitGrantAt(std::vector<std::byte> grant, WireVersion version)
+{
+    auto const fields = DecodeAdmitGrant(grant);
+    if (!fields.has_value() || LocalGrantReasonAt(fields->reason, version) == fields->reason)
+        return grant;
+    return EncodeAdmitGrant(AdmitGrant { .kind = fields->kind,
+                                         .endpoint = fields->endpoint,
+                                         .leaseToken = fields->leaseToken,
+                                         .workerCodecs = fields->workerCodecs,
+                                         .chargedBytes = fields->chargedBytes,
+                                         .queuedMs = fields->queuedMs,
+                                         .lifetime = fields->lifetime,
+                                         .workerKey = fields->workerKey,
+                                         .reason = LocalGrantReasonAt(fields->reason, version),
+                                         .dialHint = fields->dialHint });
 }
 
 /// Frame a SETTLE request.
