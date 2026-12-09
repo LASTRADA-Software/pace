@@ -1853,13 +1853,15 @@ if(_pace_cache_chosen)
     #   g++         identical        differs, 143 B   -> identical
     #   clang++     identical        differs,   6 B   -> identical
     #   clang-cl    identical        differs,  23 B   -> STILL 23 B
-    #   cl          differs, 11 B    differs, 28-31 B  no such switch exists
+    #   cl          differs, 11 B    differs, 28-31 B  /pathmap: only beside
+    #                                                  /experimental:deterministic
     #
     # Hence GNU spellings only, and hence the honest gap: on COFF a replayed
-    # object's debug records name the producing checkout and no flag closes it.
-    # `-ffile-prefix-map` does not help clang-cl -- CodeView's `S_OBJNAME` and the
-    # embedded `-cc1` line are not remapped -- and `cl` has no path-map switch at
-    # all. `.agent/rules/compile-cache.md` records that as an accepted cost.
+    # object's debug records name the producing checkout unless the BUILD maps them.
+    # clang-cl ignores the bare `-ffile-prefix-map`, and `cl`'s `/pathmap:` needs
+    # `/experimental:deterministic`, which also rewrites `__FILE__` -- the program's
+    # text, which this module does not change (below). `.agent/rules/compile-cache.md`
+    # records that as an accepted cost; a build passing either itself is keyed portably.
     #
     # `-fdebug-prefix-map` and not `-ffile-prefix-map`, which also implies
     # `-fmacro-prefix-map` and would rewrite `__FILE__` -- the program's own text,

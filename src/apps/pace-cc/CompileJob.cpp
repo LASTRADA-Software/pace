@@ -951,24 +951,6 @@ namespace
     /// platform's argument limit.
     constexpr std::size_t MaxRuleValue = 4096;
 
-    /// The path-mapping row @p family accepts, if it has one.
-    ///
-    /// Read off the table BEFORE anything is validated against it, so which families
-    /// accept the flag, how it is spelled and what separates `<from>` from `<to>` stay
-    /// one fact -- and so the separator check below can ask the ROW rather than rely on
-    /// an alphabet that happens to omit today's separator. A family with no row is a
-    /// worker that cannot express a mapping at all: `cl` has no path-map switch, and
-    /// clang-cl's CodeView records are not remapped by one.
-    /// @param family This worker's own driver family.
-    /// @return The row, or null.
-    [[nodiscard]] PathValueFlag const* PrefixMapRowFor(DriverFamily family)
-    {
-        auto const row = std::ranges::find_if(PathValueFlags(), [family](PathValueFlag const& candidate) {
-            return candidate.role == PathValueRole::PrefixMap && Overlaps(candidate.families, family);
-        });
-        return row == PathValueFlags().end() ? nullptr : &*row;
-    }
-
     /// Whether @p value can be spelled inside a rule built from @p row.
     ///
     /// **Length as well as shape**, and both callers rely on that -- the ceiling used to
@@ -1039,7 +1021,7 @@ std::optional<std::string> WorkerSourceNameRule(std::string_view scratchSourcePa
     if (clientSourceName.empty() || scratchSourcePath.empty())
         return std::nullopt;
 
-    auto const* row = PrefixMapRowFor(family);
+    auto const* row = WorkerDebugMapRow(family);
     if (row == nullptr)
         return std::nullopt;
 
@@ -1129,7 +1111,7 @@ std::expected<std::optional<std::string>, JobError> WorkerSourcePathRule(std::st
     // nondeterministic `job-N` #660 was about. Neither operand is a property of THIS
     // machine, so there is nothing here for a startup warning to report, which is what
     // #810 pairs with the scratch root.
-    auto const* row = PrefixMapRowFor(family);
+    auto const* row = WorkerDebugMapRow(family);
     if (row == nullptr)
         return std::optional<std::string> {};
     if (!SpellableInRule(clientSourcePath, *row) || !SpellableInRule(replacement, *row))
@@ -1187,9 +1169,9 @@ namespace
             return rows;
 
         auto const longest = LongestScratchSourcePath(scratchRoot);
-        for (PathValueFlag const& row: PathValueFlags())
-            if (row.role == PathValueRole::PrefixMap && !SpellableInRule(longest, row))
-                rows.push_back(&row);
+        for (PathValueFlag const* row: WorkerDebugMapRows())
+            if (!SpellableInRule(longest, *row))
+                rows.push_back(row);
         return rows;
     }
 } // namespace
@@ -1254,7 +1236,7 @@ std::expected<std::vector<std::string>, JobError> WorkerPrefixMapRules(std::stri
     // rather than skipped, unlike the source-name rule: a mapping the client ASKED for
     // and did not get is #506, an object whose compilation directory disagrees with a
     // locally built one under the same key.
-    auto const* row = PrefixMapRowFor(family);
+    auto const* row = WorkerDebugMapRow(family);
     if (row == nullptr)
         return std::unexpected(
             JobError { .reason = JobRefusal::SpawnFailed,

@@ -1820,8 +1820,12 @@ same character count, against a same-root baseline of 0 differing bytes:**
 | --- | --- | --- | --- |
 | `g++` (ELF) | identical | **differs, 143 B** — `DW_AT_comp_dir` | `-fdebug-prefix-map` → identical |
 | `clang++` (ELF) | identical | **differs, 6 B** | `-fdebug-prefix-map` → identical |
-| `clang-cl` (COFF) | identical | **differs, 23 B** | `-ffile-prefix-map` → **still 23 B** |
-| `cl` (COFF) | **differs, 11 B** | **differs, 28–31 B** | none exists |
+| `clang-cl` (COFF) | identical | **differs, 23 B** | `-ffile-prefix-map` → **still 23 B**; `/clang:-ffile-prefix-map` + `/clang:-fdebug-compilation-dir=.` + `-gno-codeview-command-line`, relative `/Fo` → identical (†) |
+| `cl` (COFF) | **differs, 11 B** | **differs, 28–31 B** | `/experimental:deterministic /pathmap:<root>=<to>` → identical (†) |
+
+(†) Measured by #1757's reporter on cl 19.51 and clang-cl 22.1.3, `/O2 /Z7 /FC`, roots of different
+length; not re-measured here. The launcher keys both spellings' root portably (`PathValueFlags()`
+rows, #1757); a line carrying one still compiles locally, since no worker maps its own paths on COFF.
 
 The baseline is not a formality. Write each compile to a *different* `/Fo` name
 and every command line differs, `/Z7` embeds the command line, and the baseline
@@ -2926,10 +2930,11 @@ without reopening the argument:
   alternative is the one that cannot work: an entry storing the producer's code
   page is an entry no other machine can canonicalize, which is the whole of what
   this cache is for. `chcp 65001` makes the two identical.
-- **On COFF a replayed object's debug records name the producing checkout, and no
-  flag closes it.** `-ffile-prefix-map` does not remap CodeView's `S_OBJNAME` or
-  clang-cl's embedded `-cc1` line — measured, still 23 bytes apart with the flag —
-  and `cl` has no path-map switch at all. The alternative is #489's shape, which
+- **On COFF a replayed object's debug records name the producing checkout unless the
+  BUILD maps them.** The bare `-ffile-prefix-map` is ignored by clang-cl (unknown argument)
+  — measured, still 23 bytes apart with it — and the launcher adds no `cl` `/pathmap:`, which
+  works only beside `/experimental:deterministic` and so rewrites `__FILE__` too. A build
+  passing either driver's own mapping is keyed portably (#1757); such a line compiles locally (#1819). The alternative is #489's shape, which
   gives up cross-checkout sharing on **every** `cl` compile, debug info or not,
   and that sharing is what the launcher exists to provide on that platform. So the
   residue is accepted and stated rather than closed. Coverage, which has the same
@@ -3197,6 +3202,8 @@ nobody can account for.
 
 - **[#1792](https://github.com/LASTRADA-Software/pace/issues/1792)** — the shadow and probe census checks a candidate by NAME in a listing and resolves `..` by
   spelling, so a dangling link counts as present and a `..` after a link names the wrong file.
+- **[#1819](https://github.com/LASTRADA-Software/pace/issues/1819)** — a line carrying `cl`'s `/pathmap:` or a clang-cl `/clang:` prefix map is keyed
+  portably but never dispatched: no MSVC-family worker maps the paths it records itself.
 - **[#1699](https://github.com/LASTRADA-Software/pace/issues/1699)** — `PathCanon`'s comparison case-folds on POSIX layouts, and a prefix-map head's trailing separator
   is lost in the key.
 - **[#1707](https://github.com/LASTRADA-Software/pace/issues/1707)** — the verifier compares only the object, not the depfile or the replayed streams, and the servers

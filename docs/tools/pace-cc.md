@@ -1200,6 +1200,14 @@ come from their rewriting `__FILE__` in the preprocessed text:
   carrying `-ffile-prefix-map` **compiles locally**, because that flag also rewrites
   debug records, which a worker maps by rules of its own.
 
+The Windows drivers' spellings are recognised the same way (#1757): `cl`'s
+`/pathmap:<from>=<to>` (which rewrites `__FILE__` only together with
+`/experimental:deterministic`), and clang-cl's `/clang:` and `-clang:` pass-through
+spellings of all three GNU flags (clang-cl rejects the bare GNU spellings). The key
+relativizes the root they name and keeps the replacement literal. A line carrying one
+of them **compiles locally** for now: a Windows worker has no way to map the paths it
+records itself.
+
 The key also records where the build tree sits under the source root whenever one
 is present, since the mapping rewrites a build-tree path through the source root's
 rule; two checkouts share when their build trees sit in the same place.
@@ -1266,11 +1274,11 @@ and already match a local compile's, and on clang the compilation unit's own nam
 is the worker's scratch file
 ([#660](https://github.com/LASTRADA-Software/pace/issues/660)).
 
-**On Windows there is no equivalent and the paths stay.** `cl` has no path-map
-switch, and `-ffile-prefix-map` does not reach the records that matter for
-`clang-cl` — CodeView's `S_OBJNAME` and the embedded `-cc1` line are not remapped,
-measured. So a replayed object on Windows names the checkout that produced it in
-its debug records. That is an accepted cost of cross-checkout sharing, which on
+**On Windows the launcher adds no mapping, and the paths stay.** `cl`'s `/pathmap:`
+works only beside `/experimental:deterministic`, which also rewrites `__FILE__`, the
+program's own text; and clang-cl ignores the bare `-ffile-prefix-map`. A build can pass
+either driver's mapping itself (above), and it is keyed portably; otherwise a replayed
+object on Windows names the checkout that produced it in its debug records. That is an accepted cost of cross-checkout sharing, which on
 that platform is most of the value: closing it means keying on the compile's
 location, and then no two checkouts ever share an entry. It affects debug
 information only — `.text`, `.data`, `.xdata`, `.pdata`, the relocations and the

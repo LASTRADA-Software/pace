@@ -458,12 +458,8 @@ namespace
     // the producing machine's object path into every Windows key and two checkouts
     // at different roots could never share an entry.
 
-    constexpr std::array<PathValueFlag, 31> PathValues { {
-        // The prefix-map rows first, being the longest spellings. GNU-only: `cl` has
-        // no path-map switch at all, and clang-cl accepts `-ffile-prefix-map`
-        // while ignoring it for the records that matter -- measured, an object
-        // built with it still differs cross-root by the same 23 bytes in
-        // `S_OBJNAME` and the embedded `-cc1` line.
+    constexpr std::array<PathValueFlag, 39> PathValues { {
+        // The prefix-map rows first, being the longest spellings.
         //
         // Two roles, because the three spellings differ in whether they reach the
         // preprocessed text. Measured on gcc 14 and clang 20, source named
@@ -487,6 +483,59 @@ namespace
         { .spelling = "-ffile-prefix-map",
           .role = PathValueRole::SourcePrefixMap,
           .families = DriverFamily::Gnu,
+          .valueTailSeparator = '=' },
+        // The Windows drivers' spellings of the same rewrites (#1757), which keyed verbatim,
+        // root included, until they were rows: 0 % hits from a second checkout with a map on.
+        // clang-cl ignores the bare GNU spellings ("unknown argument ignored", 22.1.3) and
+        // takes them through its `/clang:` and `-clang:` pass-through, fused only, as the
+        // `-clang:-MF` rows below; on a POSIX layout only `-clang:` is an option to the key,
+        // `/` starting a path there. `cl` honours `/pathmap:<from>=<to>` fused with its colon
+        // only: separated, or without the colon, it is an unknown option, so the colon is
+        // part of the spelling. Measured with cl 19.51.36260 and clang-cl 22.1.3, `/E` over
+        // a TU and a sibling header each returning `__FILE__`: `/pathmap` rewrites it only
+        // beside `/experimental:deterministic`, the clang-cl file and macro maps rewrite it,
+        // and the clang-cl debug map does not -- so each takes its GNU sibling's role.
+        //
+        // None of them is dispatched (#1819). The source maps are refused by their role, as
+        // `-ffile-prefix-map` is; the debug map because no MSVC-family worker writes a rule
+        // mapping its OWN recorded paths (`WorkerDebugMapRow`).
+        { .spelling = "/clang:-fdebug-prefix-map",
+          .role = PathValueRole::PrefixMap,
+          .families = DriverFamily::Msvc,
+          .valueTailSeparator = '=',
+          .joinedOnly = true },
+        { .spelling = "-clang:-fdebug-prefix-map",
+          .role = PathValueRole::PrefixMap,
+          .families = DriverFamily::Msvc,
+          .valueTailSeparator = '=',
+          .joinedOnly = true },
+        { .spelling = "/clang:-fmacro-prefix-map",
+          .role = PathValueRole::SourcePrefixMap,
+          .families = DriverFamily::Msvc,
+          .valueTailSeparator = '=',
+          .joinedOnly = true },
+        { .spelling = "-clang:-fmacro-prefix-map",
+          .role = PathValueRole::SourcePrefixMap,
+          .families = DriverFamily::Msvc,
+          .valueTailSeparator = '=',
+          .joinedOnly = true },
+        { .spelling = "/clang:-ffile-prefix-map",
+          .role = PathValueRole::SourcePrefixMap,
+          .families = DriverFamily::Msvc,
+          .valueTailSeparator = '=',
+          .joinedOnly = true },
+        { .spelling = "-clang:-ffile-prefix-map",
+          .role = PathValueRole::SourcePrefixMap,
+          .families = DriverFamily::Msvc,
+          .valueTailSeparator = '=',
+          .joinedOnly = true },
+        { .spelling = "/pathmap:",
+          .role = PathValueRole::SourcePrefixMap,
+          .families = DriverFamily::Msvc,
+          .valueTailSeparator = '=' },
+        { .spelling = "-pathmap:",
+          .role = PathValueRole::SourcePrefixMap,
+          .families = DriverFamily::Msvc,
           .valueTailSeparator = '=' },
         { .spelling = "/external:I", .role = PathValueRole::IncludeDir, .families = DriverFamily::Msvc },
         { .spelling = "-external:I", .role = PathValueRole::IncludeDir, .families = DriverFamily::Msvc },
@@ -1840,6 +1889,51 @@ std::span<PathValueFlag const> PathValueFlags()
     return PathValues;
 }
 
+namespace
+{
+    /// Which `PathValues` row each family's WORKER writes its own debug-path rules with. A
+    /// family absent here has none: no MSVC-family worker maps the paths it records itself
+    /// (#203, #1819) -- `cl`'s `/pathmap:` maps the CLIENT's rule, not a worker's scratch.
+    constexpr std::array<std::pair<DriverFamily, std::string_view>, 1> WorkerDebugMaps { {
+        { DriverFamily::Gnu, "-fdebug-prefix-map" },
+    } };
+
+    /// The `PathValues` row @p spelling names, as a `PrefixMap` row, or null.
+    /// @param spelling A flag spelling.
+    /// @return The row, or null.
+    [[nodiscard]] constexpr PathValueFlag const* DebugMapRowSpelled(std::string_view spelling)
+    {
+        for (PathValueFlag const& row: PathValues)
+            if (row.spelling == spelling && row.role == PathValueRole::PrefixMap)
+                return &row;
+        return nullptr;
+    }
+
+    static_assert(std::ranges::all_of(WorkerDebugMaps,
+                                      [](auto const& entry) {
+                                          auto const* row = DebugMapRowSpelled(entry.second);
+                                          return row != nullptr && Overlaps(row->families, entry.first);
+                                      }),
+                  "every worker debug map names a PrefixMap row its family accepts");
+} // namespace
+
+PathValueFlag const* WorkerDebugMapRow(DriverFamily family)
+{
+    for (auto const& [owner, spelling]: WorkerDebugMaps)
+        if (Overlaps(owner, family))
+            return DebugMapRowSpelled(spelling);
+    return nullptr;
+}
+
+std::vector<PathValueFlag const*> WorkerDebugMapRows()
+{
+    std::vector<PathValueFlag const*> rows;
+    rows.reserve(WorkerDebugMaps.size());
+    for (auto const& [owner, spelling]: WorkerDebugMaps)
+        rows.push_back(DebugMapRowSpelled(spelling));
+    return rows;
+}
+
 std::string_view TargetPinPrefixFor(TargetDiscovery discovery) noexcept
 {
     // No `default:`, so a mechanism added to the table fails to compile here rather
@@ -2429,6 +2523,33 @@ namespace
         return std::format("argument {} names this machine's CPU, which a worker would resolve to its own", *host);
     }
 
+    /// Why a debug map keeps this line local, or nothing: the driver's workers map no paths they
+    /// record themselves (`WorkerDebugMapRow`), so dropped from a worker's line -- what its role
+    /// asks -- it would become a compile directory the client sends and no such worker can
+    /// record (#1757, #1819).
+    ///
+    /// Over the whole line, before the per-argument walk, because that walk DROPS a debug map
+    /// by its role.
+    /// @param argv The compile line.
+    /// @param driver The driver's spec.
+    /// @return The refusal, or nullopt.
+    [[nodiscard]] std::optional<std::string> UnmappableDebugMapRefusal(std::span<std::string const> argv,
+                                                                       DriverSpec const& driver)
+    {
+        if (WorkerDebugMapRow(driver.family) != nullptr)
+            return std::nullopt;
+        for (auto const& arg: argv)
+        {
+            auto const match = MatchPathValueFlag(arg, IntroducersOf(driver.family), driver.family);
+            if (!match.has_value() || match->flag.role != PathValueRole::PrefixMap)
+                continue;
+            return std::format("{} maps paths this compile records, and no worker of this driver family maps the paths "
+                               "it records itself to match (#1819)",
+                               match->flag.spelling);
+        }
+        return std::nullopt;
+    }
+
     /// The language a dispatched compile states for its input, or why it can state none.
     ///
     /// The extension, overridden by a driver that compiles everything as C++, overridden in turn
@@ -2564,8 +2685,9 @@ std::expected<std::vector<std::string>, std::string> RemoteCompileArgs(ParsedCom
     auto const& driver = DriverOf(cmd.flavor);
 
     // A worker resolves `native` to ITS CPU and the client would store that object under a
-    // key folding the CLIENT's (#1688), so such a line compiles here.
-    if (auto const refusal = HostCpuRefusal(argv))
+    // key folding the CLIENT's (#1688), and no MSVC-family worker can record a debug map's
+    // compile directory (#1819), so such a line compiles here.
+    if (auto const refusal = HostCpuRefusal(argv).or_else([&] { return UnmappableDebugMapRefusal(argv, driver); }))
         return std::unexpected(*refusal);
 
     // A compiler that reopens the original source by path (`ExternalInputArguments`) would find
