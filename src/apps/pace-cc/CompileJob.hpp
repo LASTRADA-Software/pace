@@ -714,9 +714,9 @@ class CompileJobRunner final: public ICompileJobRunner
 ///     closes, so the job is refused instead.
 ///   - **A driver with no such flag.** Read off `PathValueFlags()`'s prefix-map row
 ///     rather than tested by name, so the spelling, the separator and which families
-///     accept it stay in the one table. `cl` has no path-map switch and clang-cl's
-///     CodeView records are not remapped by one, which is why the row is GNU-only and
-///     why an MSVC worker refuses rather than pretending.
+///     accept it stay in the one table. No MSVC-family worker maps the paths it records
+///     itself (`WorkerDebugMapRow`, #1819), which is why an MSVC worker refuses rather
+///     than pretending.
 ///
 /// @param workerDirectory The directory this worker's compiler will run in.
 /// @param clientDirectory The directory the CLIENT's compile ran in; empty when the

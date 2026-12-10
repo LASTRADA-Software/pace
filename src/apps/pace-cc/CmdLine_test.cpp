@@ -277,6 +277,115 @@ TEST_CASE("A source prefix map stays on the preprocess line; the macro map trave
     }
 }
 
+TEST_CASE("The MSVC-family path maps are path-valued rows with the roles of their GNU siblings (#1757)")
+{
+    // `cl` spells its map `/pathmap:<from>=<to>` and clang-cl hands the GNU three to its clang
+    // driver through `/clang:` or `-clang:`. Unrecognised, each reached the key verbatim, root
+    // included, so no second checkout of a build passing one ever hit.
+    struct Row
+    {
+        std::string_view arg;
+        PathValueRole role;
+    };
+    for (auto const& [arg, role]:
+         { Row { .arg = R"(/pathmap:C:\w\src=X:\src)", .role = PathValueRole::SourcePrefixMap },
+           Row { .arg = R"(-pathmap:C:\w\src=X:\src)", .role = PathValueRole::SourcePrefixMap },
+           Row { .arg = R"(/clang:-ffile-prefix-map=C:\w\src=X:\src)", .role = PathValueRole::SourcePrefixMap },
+           Row { .arg = R"(-clang:-ffile-prefix-map=C:\w\src=X:\src)", .role = PathValueRole::SourcePrefixMap },
+           Row { .arg = R"(/clang:-fmacro-prefix-map=C:\w\src=X:\src)", .role = PathValueRole::SourcePrefixMap },
+           Row { .arg = R"(-clang:-fmacro-prefix-map=C:\w\src=X:\src)", .role = PathValueRole::SourcePrefixMap },
+           Row { .arg = R"(/clang:-fdebug-prefix-map=C:\w\src=X:\src)", .role = PathValueRole::PrefixMap },
+           Row { .arg = R"(-clang:-fdebug-prefix-map=C:\w\src=X:\src)", .role = PathValueRole::PrefixMap } })
+    {
+        INFO("arg " << arg);
+        auto const match = MatchPathValueFlag(arg, IntroducersOf(DriverFamily::Msvc), DriverFamily::Msvc);
+        REQUIRE(match.has_value());
+        auto const& matched = Unwrap(match);
+        CHECK(matched.flag.role == role);
+        CHECK(matched.value == R"(C:\w\src)");
+        CHECK(matched.valueTail == R"(=X:\src)");
+    }
+    // `cl` honours only the fused, colon-spelled form; the others are unknown options to it.
+    for (std::string_view const ignored: { "/pathmap", R"(/pathmapC:\w\src=X:\src)" })
+    {
+        INFO("ignored " << ignored);
+        CHECK_FALSE(MatchPathValueFlag(ignored, IntroducersOf(DriverFamily::Msvc), DriverFamily::Msvc).has_value());
+    }
+    // A GNU driver has no `/pathmap`, and under a POSIX layout `/pathmap:...` is a path.
+    CHECK_FALSE(MatchPathValueFlag("-pathmap:/w=/x", IntroducersOf(DriverFamily::Gnu), DriverFamily::Gnu).has_value());
+
+    // The pass-through spellings are fused-only, like `-clang:-MF`: a separated value is wrapped
+    // in a pass-through of its own, which nothing here unwraps.
+    auto const separated =
+        Parse({ "clang-cl.exe", "/c", "-clang:-ffile-prefix-map", R"(-clang:C:\w\src=X:\src)", "/Foa.obj", "a.cpp" });
+    CHECK(separated.separatedPassThrough);
+}
+
+TEST_CASE("The MSVC-family path maps stay on the preprocess line by role, and keep the line local (#1757)")
+{
+    // The source maps rewrite `__FILE__` in the text and the debug map does not; the measurement
+    // is on the `PathValues` rows.
+    struct Case
+    {
+        std::string_view driver;
+        std::string_view map;
+        bool onPreprocessLine;
+        std::string_view refusal;
+    };
+    for (auto const& [driver, map, onPreprocessLine, refusal]:
+         { Case { .driver = "cl.exe",
+                  .map = R"(/pathmap:C:\w\src=X:\src)",
+                  .onPreprocessLine = true,
+                  .refusal = "rewrites the source paths" },
+           Case { .driver = "cl.exe",
+                  .map = R"(-pathmap:C:\w\src=X:\src)",
+                  .onPreprocessLine = true,
+                  .refusal = "rewrites the source paths" },
+           Case { .driver = "clang-cl.exe",
+                  .map = R"(/clang:-ffile-prefix-map=C:\w\src=X:\src)",
+                  .onPreprocessLine = true,
+                  .refusal = "rewrites the source paths" },
+           Case { .driver = "clang-cl.exe",
+                  .map = R"(-clang:-fmacro-prefix-map=C:\w\src=X:\src)",
+                  .onPreprocessLine = true,
+                  .refusal = "rewrites the source paths" },
+           Case { .driver = "clang-cl.exe",
+                  .map = R"(/clang:-fdebug-prefix-map=C:\w\src=X:\src)",
+                  .onPreprocessLine = false,
+                  .refusal = "maps the paths it records itself" } })
+    {
+        INFO("driver " << driver << ", map " << map);
+        std::vector<std::string> const argv {
+            std::string { driver }, "/nologo", "/O2",         "/experimental:deterministic",
+            std::string { map },    "/c",      R"(/Foa.obj)", R"(C:\w\src\tu.cpp)",
+        };
+        auto const cmd = Parse(argv);
+        REQUIRE(cmd.ParsedOk());
+        CHECK(std::ranges::contains(PreprocessCommand(cmd, argv), map) == onPreprocessLine);
+
+        // Not dispatched, as before these were rows -- now for the reason that is true: a worker
+        // has no way to map the paths it records itself (#1757's follow-up), where before the
+        // line was refused as naming a file it does not.
+        auto const remote = RemoteCompileArgs(cmd, argv, {});
+        REQUIRE_FALSE(remote.has_value());
+        CHECK(remote.error().contains(refusal));
+        CHECK_FALSE(remote.error().contains("could name a file"));
+    }
+
+    // Which family's workers write a debug map of their own is declared, never inferred from
+    // the first `PrefixMap` row a family accepts -- which is clang-cl's now, and `cl` rejects it.
+    CHECK(WorkerDebugMapRow(DriverFamily::Msvc) == nullptr);
+    auto const* const gnuMap = WorkerDebugMapRow(DriverFamily::Gnu);
+    REQUIRE(gnuMap != nullptr);
+    CHECK(gnuMap->spelling == "-fdebug-prefix-map");
+    // The control: the GNU debug map still leaves a dispatched line, dropped, not refused.
+    std::vector<std::string> const gnu { "g++", "-fdebug-prefix-map=/w/src=.", "-O2", "-c", "/w/src/tu.cpp", "-o", "tu.o" };
+    auto const remote = RemoteCompileArgs(Parse(gnu), gnu, {});
+    INFO("refused: " << remote.error_or(""));
+    REQUIRE(remote.has_value());
+    CHECK_FALSE(std::ranges::contains(*remote, "-fdebug-prefix-map=/w/src=."));
+}
+
 TEST_CASE("A clang worker is handed the macro map through -Xclang= since its driver drops it on preprocessed input")
 {
     // clang's DRIVER discards `-fmacro-prefix-map` when its input is preprocessed text -- it

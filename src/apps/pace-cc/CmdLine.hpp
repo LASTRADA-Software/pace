@@ -423,6 +423,22 @@ struct PathValueFlag
 /// @return The table, in match order.
 [[nodiscard]] std::span<PathValueFlag const> PathValueFlags();
 
+/// The `PathValueFlags()` row a worker of @p family writes its OWN debug-path rules with
+/// (`WorkerPrefixMapRules`), or null for a family whose workers have none.
+///
+/// Declared per family rather than inferred as "the family's first `PrefixMap` row": `Msvc`
+/// is `cl` and clang-cl both, and a row clang-cl alone accepts (`/clang:-fdebug-prefix-map`,
+/// keyed since #1757) is no switch a `cl` worker can write. A line carrying a debug map for
+/// a family with none is not dispatched (`RemoteCompileArgs`), since its compile directory
+/// is one no such worker could record as the client would.
+/// @param family The driver family.
+/// @return The row, or null.
+[[nodiscard]] PathValueFlag const* WorkerDebugMapRow(DriverFamily family);
+
+/// Every row `WorkerDebugMapRow` answers with, one per family that has one.
+/// @return The rows, in declaration order.
+[[nodiscard]] std::vector<PathValueFlag const*> WorkerDebugMapRows();
+
 /// How `family` spells "write the object here", as a prefix to fuse a path onto.
 ///
 /// Read out of `PathValueFlags()` rather than restated, so the flag a worker

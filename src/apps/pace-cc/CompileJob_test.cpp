@@ -2403,10 +2403,9 @@ TEST_CASE("Every prefix-map row is spelled with its own separator, both times", 
     // that one character stands for two different things: the join between the flag and
     // its value, and the split inside that value. They are the same character for every
     // row the table can hold today, and that is an assumption rather than a fact.
-    for (PathValueFlag const& row: PathValueFlags())
+    for (PathValueFlag const* const mapping: WorkerDebugMapRows())
     {
-        if (row.role != PathValueRole::PrefixMap)
-            continue;
+        PathValueFlag const& row = *mapping;
         INFO("row: " << row.spelling);
         auto const rules = WorkerPrefixMapRules("/scratch/dir", "/client/dir", "TOKEN", row.families);
         REQUIRE(rules.has_value());
@@ -2445,10 +2444,9 @@ TEST_CASE("A worker refuses a value carrying the ROW's own separator", "[compile
     //
     // Driven off the table for the same reason the production code is: this stays
     // meaningful when a second row arrives.
-    for (PathValueFlag const& row: PathValueFlags())
+    for (PathValueFlag const* const mapping: WorkerDebugMapRows())
     {
-        if (row.role != PathValueRole::PrefixMap)
-            continue;
+        PathValueFlag const& row = *mapping;
         INFO("row: " << row.spelling);
         auto const carrying = std::string { "/home/ci/a" } + row.valueTailSeparator + "b";
 
@@ -2622,10 +2620,9 @@ TEST_CASE("A run asked for no mapping gets no DIRECTORY rule on the line", "[com
 
     REQUIRE(jobs.Run(Job()).has_value());
     auto const root = std::filesystem::weakly_canonical(scratch.Path()).generic_string();
-    for (PathValueFlag const& row: PathValueFlags())
+    for (PathValueFlag const* const mapping: WorkerDebugMapRows())
     {
-        if (row.role != PathValueRole::PrefixMap)
-            continue;
+        PathValueFlag const& row = *mapping;
         INFO("row: " << row.spelling);
         for (auto const& arg: runner.Argv())
         {

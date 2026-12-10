@@ -960,6 +960,56 @@ TEST_CASE("A source prefix map's root is relativized, and the build tree's place
     CHECK(Relativize(plain, RootA, std::format("{}/build", RootA)).size() == plain.size());
 }
 
+TEST_CASE("The MSVC-family path maps key their root portably, and their replacement literally (#1757)")
+{
+    // `/pathmap:<root>=X:\src` (cl) and the clang-cl pass-through maps keyed verbatim, root
+    // included: measured by the reporter on pace-cc 0.6.0 and 0.8.0, 0 % hits from a second
+    // checkout with the map on, against ~53 % without it.
+    constexpr std::string_view RootA = R"(C:\Users\alice\work\proj)";
+    constexpr std::string_view RootB = R"(D:\ci\agent-7\deeper\proj-copy)";
+    // The build tree sits at `<root>\build` unless a case says otherwise.
+    auto const keyFor = [](std::string_view map,
+                           std::string_view root,
+                           std::string_view to,
+                           std::string_view buildUnderRoot = "build") {
+        auto const build = std::format(R"({}\{})", root, buildUnderRoot);
+        std::vector<std::string> const args { "/O2",
+                                              "/experimental:deterministic",
+                                              std::format("{}{}={}", map, root, to),
+                                              "/c",
+                                              std::format(R"({}\src\tu.cpp)", root) };
+        return ComputeKey(KeyInputs { .compilerId = "Microsoft (R) C/C++ Optimizing Compiler Version 19.51.36260 for x64",
+                                      .preprocessed = R"(const char* f(){return "X:\\src\\src\\tu.cpp";})",
+                                      .relativizedArgs = Relativize(args, root, build),
+                                      .dependencyPaths = {} });
+    };
+    for (std::string_view const map: { "/pathmap:",
+                                       "-pathmap:",
+                                       "/clang:-ffile-prefix-map=",
+                                       "-clang:-ffile-prefix-map=",
+                                       "/clang:-fmacro-prefix-map=",
+                                       "-clang:-fmacro-prefix-map=",
+                                       "/clang:-fdebug-prefix-map=",
+                                       "-clang:-fdebug-prefix-map=" })
+    {
+        INFO("map " << map);
+        auto const relativized = Relativize({ std::format(R"({}{}\src=X:\src)", map, RootA) }, RootA);
+        // A source map also appends the build tree's position, so the argument is the FIRST item.
+        REQUIRE_FALSE(relativized.empty());
+        CHECK(relativized.front() == std::format(R"({}<SRCROOT>/src=X:\src)", map));
+
+        // Two checkouts, one mapping, the build tree in the same place: one key. Red without the rows.
+        auto const a = keyFor(map, RootA, R"(X:\src)");
+        CHECK(a == keyFor(map, RootB, R"(X:\src)"));
+        // The replacement stays literal: two machines mapping to different places key apart.
+        CHECK(a != keyFor(map, RootB, R"(Y:\elsewhere)"));
+    }
+
+    // A SOURCE map makes where the build tree sits under the root part of the key, as the GNU
+    // rows do; `/pathmap` rewrites `__FILE__` (under `/experimental:deterministic`), so it is one.
+    CHECK(keyFor("/pathmap:", RootA, R"(X:\src)") != keyFor("/pathmap:", RootB, R"(X:\src)", R"(out\build\x)"));
+}
+
 TEST_CASE("A prefix-map value with no replacement is relativized rather than refused")
 {
     // `-fdebug-prefix-map=/abs` is malformed and the driver will say so. The

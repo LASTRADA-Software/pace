@@ -444,9 +444,9 @@ fleet](upgrading-a-fleet.md) has the step.
 
 ## 9. Costs this setup accepts
 
-- **Debug paths name the checkout that built the object.** `cl` has no path-map switch, so a
-  hit replayed from another checkout or another PC names that checkout's paths in its debug
-  records. Point the debugger's source path at your own tree. Code, data and symbols are
+- **Debug paths name the checkout that built the object.** Nothing maps them unless your build
+  passes `/experimental:deterministic /pathmap:<checkout>=<to>` itself, so a hit replayed from
+  another checkout or another PC names that checkout's paths in its debug records. Point the debugger's source path at your own tree. Code, data and symbols are
   byte-identical; only the debug records differ, and keying on the location would end sharing
   between checkouts, which on Windows is most of the value.
 - **`/Z7` objects are larger** than `/Zi` ones, since each carries its own debug information,
