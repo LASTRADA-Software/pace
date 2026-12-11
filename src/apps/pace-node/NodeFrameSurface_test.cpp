@@ -20,6 +20,7 @@
 #include "NodeFormation.hpp"
 #include "NodeFrameSurface.hpp"
 #include "NodeIoLoop.hpp"
+#include "NodeKey.hpp"
 #include "NodeMembership.hpp"
 #include "NodeProofResponder.hpp"
 #include "NodeStatusResponder.hpp"
@@ -1403,7 +1404,7 @@ struct EveryNodeResponders
         live { sources, membership, AdminCredential {}, io.Reactor(), metrics },
         fleet { sources, membership, AdminCredential {}, metrics },
         session { verifier, SessionKeys {}, random, wallClock, metrics },
-        sharedCache { cfg, membership, clock, metrics, logger, nullptr, ReconcileOn::Caller }
+        sharedCache { cfg, membership, stateGuard, clock, metrics, logger, nullptr, ReconcileOn::Caller }
     {
     }
 
@@ -1428,6 +1429,7 @@ struct EveryNodeResponders
     // The fleet's shared cache every node builds, dormant: nothing names this machine, so nothing
     // opens, and a routing case needs no more of it.
     NullLogger logger;
+    FileTrustNodeKeyGuard stateGuard;
     SharedCacheService sharedCache;
 };
 } // namespace

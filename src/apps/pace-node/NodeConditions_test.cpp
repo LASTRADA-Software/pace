@@ -12,6 +12,7 @@
 #include "NodeConditions.hpp"
 #include "NodeConfig.hpp"
 #include "NodeDefaults.hpp"
+#include "NodeKey.hpp"
 #include "NodeMembership.hpp"
 #include "NodePresenceTier.hpp"
 #include "NodeProofClient.hpp"
@@ -484,7 +485,8 @@ TEST_CASE("Every condition row is evaluated on a fully configured node", "[node]
     // The consensus scope's shared cache, built the way `main` builds it on a consensus node: it
     // answers `shared-cache-unavailable` from the start, before any state has named this machine.
     core::platform::ManualClock sharedCacheClock;
-    SharedCacheService sharedCache { clusteredNode, membership.Oracle(), sharedCacheClock,   metrics,
+    FileTrustNodeKeyGuard sharedCacheGuard;
+    SharedCacheService sharedCache { clusteredNode, membership.Oracle(), sharedCacheGuard,   sharedCacheClock, metrics,
                                      logger,        &conditions,         ReconcileOn::Caller };
 
     // And its reading side, the upstream a node the setting does not name reads through: it answers

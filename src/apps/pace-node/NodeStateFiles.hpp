@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 
 /// @file NodeStateFiles.hpp
@@ -75,8 +76,9 @@ enum class ForeignStateFileAnswer : std::uint8_t
     /// The node acts on what the file holds, so it refuses to start while the file is there.
     RefuseStart,
     /// The file is a convenience the node may start without -- no state of a history file may
-    /// keep a node from starting -- so it is set aside where it is read: not read, never written
-    /// over, and named in a warning (`SetAsideForeignHistory`).
+    /// keep a node from starting, and a cache costs objects rather than correctness -- so it is set
+    /// aside where it is read: not read, never written over, and named (`SetAsideForeignHistory`,
+    /// `SetAsideForeignSharedCache`).
     StartWithout,
 };
 
@@ -185,5 +187,19 @@ struct NodeStateFileRow
 /// @param logger Where each set-aside file is named.
 /// @return @p paths, without the files another account owns.
 [[nodiscard]] HistoryPaths SetAsideForeignHistory(HistoryPaths paths, INodeKeyFileGuard& guard, ILogger& logger);
+
+/// Why the shared tier's store is set aside where it is opened, or nothing when it is this node's to
+/// open.
+///
+/// The shared tier's answer (`ForeignStateFileAnswer::StartWithout`): the start's walk passes the
+/// directory and its store whoever owns them, so it is HERE that another account's copy, or one
+/// other accounts may write, is kept from being served to the fleet. Its directory is asked first,
+/// then the store, each only when it exists; "cannot tell" sets it aside as well, since the tier is
+/// a cache and the safe outcome is not serving it. Nothing is read, moved or removed.
+/// @param store The store file (`SharedCacheStorePath`).
+/// @param guard Who owns each entry and who may write it.
+/// @return The sentence the tier's condition reports, or nothing when the store may be opened.
+[[nodiscard]] std::optional<std::string> SetAsideForeignSharedCache(std::filesystem::path const& store,
+                                                                    INodeKeyFileGuard& guard);
 
 } // namespace Pace::Node

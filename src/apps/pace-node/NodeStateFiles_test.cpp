@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "AdminEndpoint.hpp"
+#include "CacheTier.hpp"
 #include "EnrollClient.hpp"
 #include "NodeConfig.hpp"
 #include "NodeCredential.hpp"
@@ -9,6 +10,7 @@
 #include "NodeStateFiles.hpp"
 #include "NodeSurfaces.hpp"
 #include "RaftStoreArchiver.hpp"
+#include "SharedCacheTier.hpp"
 
 #include <Pace/Cluster/FleetEndpoints.hpp>
 #include <Pace/Cluster/FleetPin.hpp>
@@ -28,6 +30,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <format>
@@ -49,6 +52,8 @@
 #endif
 
 #include <core/Ranges.hpp>
+#include <core/async/SyncRun.hpp>
+#include <core/platform/Clock.hpp>
 #include <tests/AccessList.hpp>
 #include <tests/FleetHistoryFakes.hpp>
 #include <tests/FollowableLink.hpp>
@@ -492,9 +497,11 @@ TEST_CASE("Every file the node's writers leave in its state directory has a row,
 #endif
             return;
         }
-        // The archive is a directory only the node lists: a protected list of its own, as
-        // `CreateOwnerOnlyDirectory` makes one -- nobody else reads the stores of clusters it left.
-        if (file.filename() == ArchiveDirectoryName)
+        // The archive and the shared tier are directories only the node lists: a protected list of
+        // their own, as `CreateOwnerOnlyDirectory` makes one -- nobody else reads the stores of
+        // clusters it left, nor the objects it serves the fleet.
+        if (auto const* const row = NodeStateFileRowOf(file.filename().string());
+            row != nullptr && StateFileAccessOf(row->file) == StateFileAccess::OwnerOnlyDirectory)
         {
             CHECK(std::filesystem::is_directory(file));
 #if defined(_WIN32)
@@ -556,6 +563,14 @@ TEST_CASE("Every file the node's writers leave in its state directory has a row,
     }
     auto cfg = NodeConfig {};
     cfg.clusterDir = dir;
+    // The shared tier, opened by the opener every node's shared-cache service holds, and closed
+    // again before the walk below: its directory and its store are what serving it leaves (#1822).
+    {
+        core::platform::ManualClock tierClock;
+        AtomicMetricsSink metrics;
+        NullLogger logger;
+        REQUIRE(DiskSharedTierOpener { cfg, realGuard, tierClock, metrics, logger }.Open().has_value());
+    }
     Testing::PlacedWallClock clock;
     // Each history under the state file it is: the name its path ends in.
     for (auto const which: Enumerators<HistoryFile>())
@@ -829,6 +844,135 @@ TEST_CASE("Below the top level the walk accepts the archive's layout and nothing
         REQUIRE_FALSE(walked.has_value());
         CHECK(walked.error().fault == NodeKeyFault::ForeignOwner);
         CHECK(walked.error().message.contains("consensus log"));
+    }
+}
+
+TEST_CASE("A state directory holding the shared tier's store, as serving it leaves one, is accepted",
+          "[node][state][shared-cache]")
+{
+    // #1822: a node that had served the fleet's shared cache refused its next start, because the
+    // directory the tier wrote had no row and the walk refuses what no row names. Laid out by the
+    // production opener over a state directory, never by a hand-typed path, so a writer that moved
+    // the store is what this case follows.
+    ScratchDirectory const scratch { "node-state-shared-cache" };
+    auto cfg = NodeConfig {};
+    cfg.clusterDir = scratch.Path();
+    FileTrustNodeKeyGuard guard;
+    {
+        core::platform::ManualClock clock;
+        AtomicMetricsSink metrics;
+        NullLogger logger;
+        auto tier = DiskSharedTierOpener { cfg, guard, clock, metrics, logger }.Open();
+        REQUIRE(tier.has_value());
+        REQUIRE(core::async::syncRun((*tier)->Store("k", std::vector<std::byte>(64, std::byte { 7 }))));
+    }
+    // The control that the walk had something to judge: the store is where the row says.
+    auto const store = SharedCacheStorePath(cfg);
+    REQUIRE(std::filesystem::is_regular_file(store));
+    CHECK(store.parent_path() == scratch.Path() / StateFileName(StateFile::SharedCache));
+    CHECK(NamesIn(store.parent_path()) == std::set<std::string> { std::string { DiskStoreFileName } });
+
+    auto const walked = RefuseForeignStateFiles(scratch.Path(), guard);
+    CAPTURE(walked.has_value() ? std::string {} : walked.error().message);
+    CHECK(walked.has_value());
+}
+
+TEST_CASE("Inside the shared tier's directory the walk accepts its store and nothing else", "[node][state][shared-cache]")
+{
+    struct Case
+    {
+        std::string_view planted; // What is planted, relative to the shared tier's directory.
+        std::string_view refused; // The entry the refusal names, relative to the same.
+    };
+    for (auto const& [planted, refused]:
+         { Case { .planted = "notes.txt", .refused = "notes.txt" },
+           // A temporary of the store is no file the tier writes: it locks the store itself.
+           Case { .planted = "objects.cow.tmp", .refused = "objects.cow.tmp" },
+           // Its name one level further down is not its store: the directory is refused first.
+           Case { .planted = "nested/objects.cow", .refused = "nested" } })
+    {
+        CAPTURE(planted);
+        ScratchDirectory const scratch { "node-state-shared-cache-stray" };
+        auto const directory = scratch.Path() / StateFileName(StateFile::SharedCache);
+        std::filesystem::create_directories(directory);
+        WriteText(directory / DiskStoreFileName, "store");
+        auto const file = (directory / std::filesystem::path { planted }).make_preferred();
+        std::filesystem::create_directories(file.parent_path());
+        WriteText(file, "planted");
+        auto guard = ScriptedNodeKeyGuard::OwnerOnly();
+
+        auto const walked = RefuseForeignStateFiles(scratch.Path(), guard);
+        REQUIRE_FALSE(walked.has_value());
+        CHECK(walked.error().fault == NodeKeyFault::UnknownEntry);
+        CHECK(walked.error().message.contains((directory / std::filesystem::path { refused }).make_preferred().string()));
+        CHECK(TextOf(file) == "planted");
+    }
+}
+
+TEST_CASE("A shared tier another account wrote is started without and set aside where it is opened, and named",
+          "[node][state][shared-cache]")
+{
+    // The row's answer is `StartWithout`: the tier is a cache, so another account's copy costs
+    // objects rather than the start -- but it is never SERVED, since what it holds would reach every
+    // machine of the fleet. Each way a copy is not this node's to read, on the directory and on the
+    // store, beside the control that this node's own opens.
+    enum class Fault : std::uint8_t
+    {
+        Foreign,
+        Writable,
+        Unanswered,
+    };
+    struct Case
+    {
+        std::string_view entry; // The entry the fault is planted on: the directory, or the store.
+        Fault fault;            // What is wrong with it.
+        std::string_view says;  // What the sentence says about it.
+    };
+    for (auto const& [entry, fault, says]:
+         { Case { .entry = StateFileName(StateFile::SharedCache), .fault = Fault::Foreign, .says = "scripted-owner" },
+           Case { .entry = DiskStoreFileName, .fault = Fault::Foreign, .says = "scripted-owner" },
+           Case { .entry = DiskStoreFileName, .fault = Fault::Writable, .says = "can be written by accounts other" },
+           Case { .entry = DiskStoreFileName, .fault = Fault::Unanswered, .says = "could not be determined" } })
+    {
+        CAPTURE(entry, says);
+        ScratchDirectory const scratch { "node-state-shared-cache-foreign" };
+        auto cfg = NodeConfig {};
+        cfg.clusterDir = scratch.Path();
+        // A store the tier opens -- written by the opener itself, under a guard that answers this
+        // node's own -- so the only thing wrong with it below is the fault planted on it.
+        core::platform::ManualClock clock;
+        AtomicMetricsSink metrics;
+        NullLogger logger;
+        {
+            auto own = ScriptedNodeKeyGuard::OwnerOnly();
+            REQUIRE(DiskSharedTierOpener { cfg, own, clock, metrics, logger }.Open().has_value());
+        }
+        auto const store = SharedCacheStorePath(cfg);
+        auto const bytes = TextOf(store);
+        REQUIRE_FALSE(bytes.empty());
+        auto guard = ScriptedNodeKeyGuard::OwnerOnly();
+        auto const name = std::filesystem::path { entry };
+        if (fault == Fault::Foreign)
+            guard.OwnedByAnother(name);
+        if (fault == Fault::Writable)
+            guard.WritableByOthers(name);
+        if (fault == Fault::Unanswered)
+            guard.WritersUnanswered(name, std::make_error_code(std::errc::permission_denied));
+
+        // The start passes it ...
+        CHECK(RefuseForeignStateFiles(scratch.Path(), guard).has_value());
+        // ... and the opener refuses it, saying who could have written it and what to do.
+        auto const opened = DiskSharedTierOpener { cfg, guard, clock, metrics, logger }.Open();
+        REQUIRE_FALSE(opened.has_value());
+        CHECK(opened.error().contains(says));
+        CHECK(opened.error().contains("does not serve"));
+        CHECK(opened.error().contains(NodeStateFileRowOf(StateFileName(StateFile::SharedCache))->remedy));
+        CHECK(TextOf(store) == bytes);
+        // And with the fault lifted the same store opens: the refusal was the guard's answer, not a
+        // store the tier could not read.
+        auto own = ScriptedNodeKeyGuard::OwnerOnly();
+        CHECK_FALSE(SetAsideForeignSharedCache(store, own).has_value());
+        CHECK(DiskSharedTierOpener { cfg, own, clock, metrics, logger }.Open().has_value());
     }
 }
 

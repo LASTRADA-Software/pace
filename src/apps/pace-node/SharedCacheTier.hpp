@@ -4,6 +4,7 @@
 #include "CacheProxy.hpp"
 #include "LocalCache.hpp"
 #include "NodeConfig.hpp"
+#include "NodeKey.hpp"
 
 #include <Pace/Cache/IStorage.hpp>
 #include <Pace/Core/Logger.hpp>
@@ -112,16 +113,23 @@ class ISharedTierOpener
 /// `NodeConfig::sharedCacheDiskBytes`.
 ///
 /// Through `OpenDiskStore` and `ShareStorage`, the private tier's own two steps, so both tiers
-/// create their directory, refuse a store another process holds and report a filesystem that
-/// cannot lock in one way.
+/// refuse a store another process holds and report a filesystem that cannot lock in one way.
+///
+/// **Its directory is a state file** (`StateFile::SharedCache`): created with that row's access
+/// before the store is opened, and set aside rather than opened when another account owns it or
+/// its store, or other accounts may write either (`SetAsideForeignSharedCache`) -- the row's
+/// `StartWithout`, applied here because the start's walk passes it (#1822).
 class DiskSharedTierOpener final: public ISharedTierOpener
 {
   public:
     /// @param cfg The configuration; must outlive this.
+    /// @param guard Who owns the store and who may write it, as the start judges the state
+    ///        directory; must outlive this, and is asked from the thread that opens the tier.
     /// @param clock Handed to every tier this opens; must outlive this.
     /// @param metrics Handed to every tier this opens; must outlive this.
     /// @param logger Where an unenforceable claim on the store is reported; must outlive this.
     DiskSharedTierOpener(NodeConfig const& cfg,
+                         INodeKeyFileGuard& guard,
                          core::platform::IClock& clock,
                          IMetricsSink& metrics,
                          ILogger& logger) noexcept;
@@ -131,6 +139,7 @@ class DiskSharedTierOpener final: public ISharedTierOpener
 
   private:
     NodeConfig const& _cfg;
+    INodeKeyFileGuard& _guard;
     core::platform::IClock& _clock;
     IMetricsSink& _metrics;
     ILogger& _logger;

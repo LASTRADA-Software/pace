@@ -2339,7 +2339,13 @@ right, because the wire now trusts it.
     header-only because four layers write these files) names every one, every writer's constant
     is a lookup into it, and the node's table is an `EnumTable` keyed by the same enum -- so a new
     file cannot be named without a row. A real-filesystem case runs the writers besides, and
-    requires a row per entry AND an entry per row.
+    requires a row per entry AND an entry per row. **Both tables are complete over the
+    ENUMERATORS only**: `NodeStateDirectory(cfg) / "shared-cache"` went around the enum, built,
+    passed every test, and every node that had served the shared tier refused its next start
+    (#1822). `ctest -R state-file-literals` refuses a literal joined onto the state directory; a
+    directory the node writes is a `NestedLayouts` row saying what may be below it; and the shared
+    tier answers `StartWithout`, set aside where it is OPENED (`SetAsideForeignSharedCache`), since
+    a cache costs objects rather than the start -- but another account's copy is never SERVED.
     **Who may read a state file is a COLUMN of that table too** (`StateFileAccess`, in
     `Core/StateFiles.hpp`), and every writer creates through ONE call that takes the file,
     never a mode (`CreateStateFile`). The protected owner-only list, POSIX 0600, is the KEY's

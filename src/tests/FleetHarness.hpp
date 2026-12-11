@@ -1259,7 +1259,7 @@ class FleetHarness final: public Cc::IEndpointExchange, public Pace::Node::IEndp
             loop { clock },
             liveStats { liveSources, fold, AdminCredential {}, loop, metrics },
             session { verifier, Pace::Node::SessionKeys {}, random, wallClock, metrics },
-            sharedCache { cfg, fold, clock, metrics, logger, nullptr, Pace::Node::ReconcileOn::Caller },
+            sharedCache { cfg, fold, stateGuard, clock, metrics, logger, nullptr, Pace::Node::ReconcileOn::Caller },
             nodeProof { cfg.nodeId, identity, fold, consensusStanding, random, metrics, logger },
             surface { Pace::Node::ComposeSurfaceComponents(
                 nullptr,
@@ -1337,6 +1337,7 @@ class FleetHarness final: public Cc::IEndpointExchange, public Pace::Node::IEndp
         Distributed::TicketVerifier verifier { nullptr, audience, spent };
         ScriptedSecureRandom random;
         Pace::Node::SessionResponder session;
+        Pace::Node::FileTrustNodeKeyGuard stateGuard; ///< Who owns its shared tier's store, were it opened.
         /// The fleet's shared cache every node builds, dormant: nothing names this machine.
         Pace::Node::SharedCacheService sharedCache;
         /// The identity prover a node running consensus serves, over a standing slot nothing attaches.

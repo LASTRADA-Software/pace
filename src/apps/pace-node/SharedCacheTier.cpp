@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "CacheTier.hpp"
+#include "NodeStateFiles.hpp"
 #include "SharedCacheTier.hpp"
 #include "SharedTierProfile.hpp"
 
 #include <Pace/Core/Compression.hpp>
+#include <Pace/Platform/FileTrust.hpp>
 
 #include <cstddef>
 #include <expected>
+#include <format>
 #include <memory>
 #include <optional>
 #include <span>
@@ -46,10 +49,12 @@ TieredStorageStats SharedCacheTier::SnapshotTiers() const noexcept
 }
 
 DiskSharedTierOpener::DiskSharedTierOpener(NodeConfig const& cfg,
+                                           INodeKeyFileGuard& guard,
                                            core::platform::IClock& clock,
                                            IMetricsSink& metrics,
                                            ILogger& logger) noexcept:
     _cfg { cfg },
+    _guard { guard },
     _clock { clock },
     _metrics { metrics },
     _logger { logger }
@@ -58,9 +63,18 @@ DiskSharedTierOpener::DiskSharedTierOpener(NodeConfig const& cfg,
 
 std::expected<std::shared_ptr<SharedCacheTier>, std::string> DiskSharedTierOpener::Open()
 {
+    auto const store = SharedCacheStorePath(_cfg);
+    // Its directory as its row says, from its first instant -- `OpenDiskStore` below would create it
+    // as a plain directory, which is right for `--cache-dir` and not for a state file. One that is
+    // already there is left as it is, and judged next.
+    if (auto const created = CreateOwnerOnlyDirectory(store.parent_path()); !created.has_value())
+        return std::unexpected { std::format(
+            "cannot create {}: {}", store.parent_path().string(), created.error().message()) };
+    if (auto setAside = SetAsideForeignSharedCache(store, _guard); setAside.has_value())
+        return std::unexpected { std::move(*setAside) };
     auto opened = OpenDiskStore(
         DiskStoreSpec {
-            .path = SharedCacheStorePath(_cfg),
+            .path = store,
             .maxBytes = _cfg.sharedCacheDiskBytes,
             .codec = Compression::EffectiveCodec(_cfg.compression),
             .level = _cfg.compressionLevel,

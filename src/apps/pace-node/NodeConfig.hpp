@@ -2129,6 +2129,9 @@ inline constexpr OptionComponent<NodeConfig> OneShotVerbComponent {
 
 /// Where the shared tier's store lives: `<state directory>/shared-cache/objects.cow`.
 ///
+/// The directory's name is `StateFile::SharedCache`'s row, never a literal here: the state
+/// directory's walk refuses at the next start whatever no row names (#1822).
+///
 /// A directory of its own inside the node's state directory (`NodeStateDirectory`: the
 /// `--cluster-dir` typed, else the default resolved at startup), never `--cache-dir`: the
 /// private tier's store is claimed exclusively by this process already, and the two tiers
