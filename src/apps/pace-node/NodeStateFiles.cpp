@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "CacheTier.hpp"
 #include "NodeIdentity.hpp"
 #include "NodeStateFiles.hpp"
 #include "RaftStoreArchiver.hpp"
@@ -13,10 +14,13 @@
 #include <array>
 #include <format>
 #include <optional>
+#include <span>
 #include <string>
 #include <system_error>
 #include <utility>
 #include <vector>
+
+#include <core/Ranges.hpp>
 
 namespace Pace::Node
 {
@@ -209,6 +213,12 @@ namespace
                            .remedy = "Remove it: it holds only the stores of clusters this node has left, and this "
                                      "node never opens them again",
                            .answer = ForeignStateFileAnswer::RefuseStart },
+        NodeStateFileRow { .file = StateFile::SharedCache,
+                           .holds = "the fleet's shared cache this node serves",
+                           .trusting = "serve the fleet objects somebody else stored",
+                           .remedy = "Remove it, and the shared tier starts empty: it holds only cached objects, "
+                                     "which the fleet compiles again",
+                           .answer = ForeignStateFileAnswer::StartWithout },
     } };
 
     static_assert(RowsInEnumeratorOrder(Rows, &NodeStateFileRow::file),
@@ -252,12 +262,62 @@ NodeStateFileRow const* NodeStateFileRowOf(std::string_view name)
 
 namespace
 {
+    /// The row of @p file.
+    /// @param file A state file.
+    /// @return Its row.
+    [[nodiscard]] NodeStateFileRow const* RowFor(StateFile file) noexcept
+    {
+        return &Rows[static_cast<std::size_t>(file)];
+    }
+
+    /// The archive's layout: one directory per archived store, named as `IsArchiveDirectoryName`
+    /// allows -- the rule the archiver names them by -- holding nothing but that store, each file
+    /// answering as its own raft row.
+    /// @param below The entry's path components below the archive directory; never empty.
+    /// @return Its row, or nullptr for an entry the archiver never writes.
+    [[nodiscard]] NodeStateFileRow const* ArchiveEntryRowOf(std::span<std::string const> below)
+    {
+        if (below.size() > 2 || !IsArchiveDirectoryName(below[0]))
+            return nullptr;
+        if (below.size() == 1)
+            return RowFor(StateFile::Archive);
+        if (!std::ranges::contains(Consensus::FileRaftStorage::StoreFileNames(), std::string_view { below[1] }))
+            return nullptr;
+        return NodeStateFileRowOf(below[1]);
+    }
+
+    /// The shared tier's layout: its disk store (`SharedCacheStorePath`), answering as the directory's
+    /// own row, and nothing beside it -- `CowTreeStorage` locks the store file itself and writes no
+    /// sibling, no lock file, temporary or conversion artefact.
+    /// @param below The entry's path components below the shared tier's directory; never empty.
+    /// @return Its row, or nullptr for an entry the tier never writes.
+    [[nodiscard]] NodeStateFileRow const* SharedCacheEntryRowOf(std::span<std::string const> below)
+    {
+        if (below.size() != 1 || below[0] != DiskStoreFileName)
+            return nullptr;
+        return RowFor(StateFile::SharedCache);
+    }
+
+    /// A directory the node writes into its state directory, and how what is below it is named.
+    struct NestedLayoutRow
+    {
+        StateFile directory; ///< The directory; its NAME is `StateFileNames`'.
+        /// The row an entry below it answers as, from its path components below the directory, or
+        /// nullptr for one nothing this build writes there.
+        NodeStateFileRow const* (*entryRowOf)(std::span<std::string const> below);
+    };
+
+    /// Every directory the node writes into its state directory: a new one is a row here, or the
+    /// walk refuses what it holds at the next start.
+    constexpr auto NestedLayouts = std::array {
+        NestedLayoutRow { .directory = StateFile::Archive, .entryRowOf = &ArchiveEntryRowOf },
+        NestedLayoutRow { .directory = StateFile::SharedCache, .entryRowOf = &SharedCacheEntryRowOf },
+    };
+
     /// The row an entry BELOW the state directory's top level answers as, or nullptr.
     ///
-    /// The archive is the one directory the node writes, and its layout is fixed: one directory per
-    /// archived store, named as `IsArchiveDirectoryName` allows -- the rule the archiver names them
-    /// by -- holding nothing but that store, each file answering as its own raft row. Anything else
-    /// down there is nothing this build wrote.
+    /// Only the directories `NestedLayouts` names hold anything, each in its own fixed layout.
+    /// Anything else down there is nothing this build wrote.
     /// @param relative The entry's path relative to the state directory.
     /// @return Its row, or nullptr for an entry no row names.
     [[nodiscard]] NodeStateFileRow const* NestedEntryRowOf(std::filesystem::path const& relative)
@@ -265,13 +325,13 @@ namespace
         auto parts = std::vector<std::string> {};
         for (auto const& part: relative)
             parts.push_back(part.string());
-        if (parts.size() < 2 || parts.size() > 3 || parts[0] != ArchiveDirectoryName || !IsArchiveDirectoryName(parts[1]))
+        if (parts.size() < 2)
             return nullptr;
-        if (parts.size() == 2)
-            return &Rows[static_cast<std::size_t>(StateFile::Archive)];
-        if (!std::ranges::contains(Consensus::FileRaftStorage::StoreFileNames(), std::string_view { parts[2] }))
+        auto const* const layout = core::findIfOrNull(
+            NestedLayouts, [&parts](NestedLayoutRow const& row) { return parts[0] == StateFileName(row.directory); });
+        if (layout == nullptr)
             return nullptr;
-        return NodeStateFileRowOf(parts[2]);
+        return layout->entryRowOf(std::span<std::string const> { parts }.subspan(1));
     }
 } // namespace
 
@@ -379,41 +439,69 @@ std::string StateFileUnreadableHint(std::filesystem::path const& path)
 #endif
 }
 
+namespace
+{
+    /// Why @p path, a `StartWithout` entry, is set aside where it is read, or nothing when it is
+    /// this node's to read.
+    ///
+    /// "Cannot tell" sets it aside too, the opposite answer to the state files' and for the storage
+    /// rule's reason: no state of such a file may keep a node from starting, so the safe outcome is
+    /// starting without it rather than refusing. An absent entry is not asked about.
+    /// @param path The entry.
+    /// @param guard Who owns it and who may write it.
+    /// @return Who could have written it, as a clause with no full stop; nothing to read it.
+    [[nodiscard]] std::optional<std::string> WhyNotReadable(std::filesystem::path const& path, INodeKeyFileGuard& guard)
+    {
+        auto absent = std::error_code {};
+        if (path.empty() || !std::filesystem::exists(path, absent))
+            return std::nullopt;
+        auto const owner = guard.OwnerOf(path);
+        auto const writable = guard.OthersMayWrite(path);
+        if (owner.standing != FileOwnerStanding::Another && writable == std::expected<bool, std::error_code> { false })
+            return std::nullopt;
+        if (owner.standing == FileOwnerStanding::Another)
+            return OwnedByAnother(path, owner);
+        if (writable.has_value())
+            return std::format("{} can be written by accounts other than its owner and the administrators", path.string());
+        return std::format("whether accounts other than its owner and the administrators may write {} could not be "
+                           "determined ({})",
+                           path.string(),
+                           writable.error().message());
+    }
+} // namespace
+
 HistoryPaths SetAsideForeignHistory(HistoryPaths paths, INodeKeyFileGuard& guard, ILogger& logger)
 {
     for (auto* const path: { &paths.fleet, &paths.node, &paths.received, &paths.requesters, &paths.toolchains })
     {
-        auto absent = std::error_code {};
-        if (path->empty() || !std::filesystem::exists(*path, absent))
-            continue;
-        auto const owner = guard.OwnerOf(*path);
-        // "Cannot tell" sets it aside too, the opposite answer to the state files' and for the
-        // storage rule's reason: no state of a history file may keep a node from starting, so
-        // the safe outcome here is starting without it rather than refusing.
-        auto const writable = guard.OthersMayWrite(*path);
-        if (owner.standing != FileOwnerStanding::Another && writable == std::expected<bool, std::error_code> { false })
+        auto const who = WhyNotReadable(*path, guard);
+        if (!who.has_value())
             continue;
         auto const* row = NodeStateFileRowOf(path->filename().string());
-        auto const who = [&] {
-            if (owner.standing == FileOwnerStanding::Another)
-                return OwnedByAnother(*path, owner);
-            if (writable.has_value())
-                return std::format("{} can be written by accounts other than its owner and the administrators",
-                                   path->string());
-            return std::format("whether accounts other than its owner and the administrators may write {} could not "
-                               "be determined ({})",
-                               path->string(),
-                               writable.error().message());
-        }();
         logger.Logf(LogLevel::Warn,
                     "{}. It holds {}, which this node starts without: it is not read and not written over, and "
                     "this node keeps no history there until it is gone. {}",
-                    who,
+                    *who,
                     row != nullptr ? row->holds : std::string_view { "a history" },
                     row != nullptr ? row->remedy : HistoryRemedy);
         path->clear();
     }
     return paths;
+}
+
+std::optional<std::string> SetAsideForeignSharedCache(std::filesystem::path const& store, INodeKeyFileGuard& guard)
+{
+    auto const& row = *RowFor(StateFile::SharedCache);
+    // The directory before the store: another account's directory is one whose entries are theirs
+    // to plant or replace, whoever owns the store in it today.
+    for (auto const& entry: { store.parent_path(), store })
+        if (auto const who = WhyNotReadable(entry, guard); who.has_value())
+            return std::format("{}. It holds {}, which this node does not serve: the shared tier is not opened and "
+                               "nothing in it is read or written over until it is gone. {}",
+                               *who,
+                               row.holds,
+                               row.remedy);
+    return std::nullopt;
 }
 
 std::expected<KeptFormation, FormationUnread> ReadStateDirectoryFormation(std::filesystem::path const& stateDirectory,

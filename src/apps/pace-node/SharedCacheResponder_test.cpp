@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "NodeConfig.hpp"
+#include "NodeKey.hpp"
 #include "Responders.hpp"
 #include "SharedCacheHost.hpp"
 #include "SharedCacheResponder.hpp"
@@ -230,7 +231,8 @@ TEST_CASE("Every node's shared-cache service serves the fleet verbs from a disk 
     AtomicMetricsSink metrics;
     NullLogger logger;
     Testing::RosterFold roster { { "pc-7", "cache-c" } };
-    SharedCacheService service { cfg, roster.admitted, clock, metrics, logger, nullptr, ReconcileOn::Caller };
+    FileTrustNodeKeyGuard guard;
+    SharedCacheService service { cfg, roster.admitted, guard, clock, metrics, logger, nullptr, ReconcileOn::Caller };
     auto const peer = Proven("pc-7", "10.0.0.7");
 
     // Built dormant: an admitted caller is told this machine is not the shared cache.

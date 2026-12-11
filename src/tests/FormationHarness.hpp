@@ -813,8 +813,10 @@ class FormationHarness
             summary { controller, machine.identity },
             audience { machine.self.advertised.Current() },
             session { verifier, Node::SessionKeys {}, machine.random, machine.harness._wall, machine.metrics },
-            sharedCache { cfg,     machine.membership,       machine.harness._clock, machine.metrics, machine.logger,
-                          nullptr, Node::ReconcileOn::Caller },
+            sharedCache {
+                cfg,     machine.membership,       stateGuard, machine.harness._clock, machine.metrics, machine.logger,
+                nullptr, Node::ReconcileOn::Caller
+            },
             nextBeacon { machine.harness._clock.now() },
             nextTick { machine.harness._clock.now() }
         {
@@ -901,6 +903,7 @@ class FormationHarness
         Distributed::SpentTickets spent;                                         ///< What its verifier spent.
         Distributed::TicketVerifier const verifier { nullptr, audience, spent }; ///< Over no roster.
         Node::SessionResponder session;                                          ///< Ticket minting and AUTH.
+        Node::FileTrustNodeKeyGuard stateGuard; ///< Who owns its shared tier's store, were it opened.
         /// The fleet's shared cache every node builds, dormant: nothing names this machine.
         Node::SharedCacheService sharedCache;
         std::optional<Node::MergedResponder> merged; ///< What its node port answers with.

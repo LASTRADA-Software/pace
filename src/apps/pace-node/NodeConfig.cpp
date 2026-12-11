@@ -27,6 +27,7 @@
 #include <Pace/Core/EnumTable.hpp>
 #include <Pace/Core/Errors/ConfigError.hpp>
 #include <Pace/Core/HostPort.hpp>
+#include <Pace/Core/StateFiles.hpp>
 #include <Pace/Distributed/FleetKeyedHistory.hpp>
 #include <Pace/Platform/Firewall.hpp>
 #include <Pace/Protocol/CompileCacheWire.hpp>
@@ -3168,7 +3169,7 @@ bool ConfiguresCacheTier(NodeConfig const& cfg) noexcept
 
 std::filesystem::path SharedCacheStorePath(NodeConfig const& cfg)
 {
-    return NodeStateDirectory(cfg) / "shared-cache" / DiskStoreFileName;
+    return NodeStateDirectory(cfg) / StateFileName(StateFile::SharedCache) / DiskStoreFileName;
 }
 
 std::uint64_t DefaultSharedCacheDiskBytes() noexcept

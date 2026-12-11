@@ -6188,6 +6188,43 @@ set_tests_properties("crypto-seam-selftest" PROPERTIES
     TIMEOUT 180
 )
 
+# No first-party C++ joins a string LITERAL onto the node's state directory: every name in it is a
+# `StateFile` row, and a literal is an entry the start's walk refuses at the node's NEXT start --
+# which is how a node that had served the shared cache tier stopped starting (#1822). Both tables
+# are asserted complete over the enumerators only, so a path around the enum is invisible to them.
+# Every join onto the directory is counted, and a tree with none is refused as a pattern that
+# stopped matching.
+add_test(
+    NAME "state-file-literals"
+    COMMAND ${CMAKE_COMMAND}
+        "-DPACE_SOURCE_DIR=${CMAKE_SOURCE_DIR}"
+        "-DGIT_EXECUTABLE=${GIT_EXECUTABLE}"
+        -P "${CMAKE_SOURCE_DIR}/scripts/check-state-file-literals.cmake"
+)
+set_tests_properties("state-file-literals" PROPERTIES
+    FAIL_REGULAR_EXPRESSION "${PACE_SCRIPT_CHECK_FAILED}"
+    LABELS "hygiene"
+    TIMEOUT 120
+)
+
+# And that check must be SEEN to refuse each receiver a literal is joined onto, at its exact line
+# below list structure, seen to stay quiet over a comment and a unit test, and seen to refuse a
+# tree with no join and an empty one -- by directory walk and by a staged git index. It prints how
+# many cases ran.
+add_test(
+    NAME "state-file-literals-selftest"
+    COMMAND ${CMAKE_COMMAND}
+        "-DPACE_SOURCE_DIR=${CMAKE_SOURCE_DIR}"
+        "-DGIT_EXECUTABLE=${GIT_EXECUTABLE}"
+        "-DPACE_SCRATCH_DIR=${CMAKE_CURRENT_BINARY_DIR}/state-file-literals-selftest"
+        -P "${CMAKE_SOURCE_DIR}/scripts/check-state-file-literals-selftest.cmake"
+)
+set_tests_properties("state-file-literals-selftest" PROPERTIES
+    FAIL_REGULAR_EXPRESSION "${PACE_SCRIPT_CHECK_FAILED}"
+    LABELS "hygiene"
+    TIMEOUT 180
+)
+
 # Only the permitted first-party files open a UDP socket: `DiscoveryTier.cpp`, and the route
 # probe (`RouteProbe.cpp`), which only connects and never sends or receives. The compile node's
 # Windows firewall rule for a kernel-chosen discovery reply port admits EVERY local UDP port of

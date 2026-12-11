@@ -79,13 +79,14 @@ std::vector<std::byte> SharedCacheResponder::EndpointRefusalReply(EndpointRefusa
 
 SharedCacheService::SharedCacheService(NodeConfig const& cfg,
                                        Distributed::IMembershipOracle const& membership,
+                                       INodeKeyFileGuard& guard,
                                        core::platform::IClock& clock,
                                        IMetricsSink& metrics,
                                        ILogger& logger,
                                        NodeConditions* conditions,
                                        ReconcileOn on):
     _directory { cfg.nodeId, cfg.upstream },
-    _opener { cfg, clock, metrics, logger },
+    _opener { cfg, guard, clock, metrics, logger },
     _host { cfg.nodeId, _opener, conditions, logger, on },
     _responder { _host, membership, metrics }
 {

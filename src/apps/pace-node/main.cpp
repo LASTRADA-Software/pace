@@ -1321,9 +1321,13 @@ void StartAdmissionQueue(std::optional<Node::AdmissionResponder>& responder,
     // that routes to it and the consensus tier that feeds it, so it is destroyed after all three.
     // The first of those is enforced as well as ordered: an in-process upstream that outlived the
     // host would end the process by name (`SharedCacheHost::Borrow`). Its condition is this node's
-    // to answer only where cluster state reaches it.
+    // to answer only where cluster state reaches it. Its store is a state file, judged where it is
+    // opened through the same trusted-owner set the start judged the directory by.
+    Node::FileTrustNodeKeyGuard platformSharedCacheGuard;
+    Node::OwnStateAccountsGuard sharedCacheGuard { platformSharedCacheGuard, StateOwnIds(cfg) };
     Node::SharedCacheService sharedCache { cfg,
                                            membership.Oracle(),
+                                           sharedCacheGuard,
                                            cacheClock,
                                            metrics,
                                            logger,

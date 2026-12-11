@@ -45,6 +45,7 @@ enum class StateFile : std::uint8_t
     RequesterHistory, ///< Compiles granted per requesting machine, counted while leading.
     ToolchainHistory, ///< Compiles granted per toolchain fingerprint, counted while leading.
     Archive,          ///< A DIRECTORY: the consensus stores of clusters it left, one subdirectory each.
+    SharedCache,      ///< A DIRECTORY: the fleet's shared cache tier's store, while this node serves it.
     Last,             ///< Not a file: the length of a table keyed by one.
 };
 
@@ -111,6 +112,7 @@ inline constexpr EnumTable<StateFile, StateFileNameRow> StateFileNames { {
     { .file = StateFile::RequesterHistory, .name = "requester-history.bin", .access = StateFileAccess::OthersRead },
     { .file = StateFile::ToolchainHistory, .name = "toolchain-history.bin", .access = StateFileAccess::OthersRead },
     { .file = StateFile::Archive, .name = "archive", .access = StateFileAccess::OwnerOnlyDirectory },
+    { .file = StateFile::SharedCache, .name = "shared-cache", .access = StateFileAccess::OwnerOnlyDirectory },
 } };
 
 static_assert(RowsInEnumeratorOrder(StateFileNames, &StateFileNameRow::file),

@@ -4,6 +4,7 @@
 #include "FrameEndpoint.hpp"
 #include "NodeConditions.hpp"
 #include "NodeConfig.hpp"
+#include "NodeKey.hpp"
 #include "Responders.hpp"
 #include "SharedCacheDirectory.hpp"
 #include "SharedCacheHost.hpp"
@@ -307,6 +308,8 @@ class SharedCacheService
   public:
     /// @param cfg The configuration: this node's id, the store's place and its ceiling; must outlive this.
     /// @param membership The node's oracle, bound once; must outlive this.
+    /// @param guard Who owns the store and who may write it, judged before the host opens it
+    ///        (`SetAsideForeignSharedCache`); must outlive this.
     /// @param clock Handed to every tier the host opens; must outlive this.
     /// @param metrics Where the tier and the component count; must outlive this.
     /// @param logger Where a transition or an unenforceable claim is reported; must outlive this.
@@ -315,6 +318,7 @@ class SharedCacheService
     /// @param on Where the host reconciles: its own thread in production.
     SharedCacheService(NodeConfig const& cfg,
                        Distributed::IMembershipOracle const& membership,
+                       INodeKeyFileGuard& guard,
                        core::platform::IClock& clock,
                        IMetricsSink& metrics,
                        ILogger& logger,
