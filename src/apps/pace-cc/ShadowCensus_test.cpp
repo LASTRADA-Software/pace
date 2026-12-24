@@ -136,7 +136,8 @@ class FakeDisk final: public IDirectoryListing
 
 // The layout of #1754's reproduction: one checkout, two include directories, `inc0` in front.
 PathCanon::Layout const Windows { .sourceRoot = "c:/work/src", .buildTree = "c:/work/build" };
-Paths const SearchPath { "c:/work/src/inc0", "c:/work/src/inc" };
+// Not `SearchPath`: `windows.h`, which `ScratchPath.hpp` includes, defines that as a macro.
+Paths const IncludeDirs { "c:/work/src/inc0", "c:/work/src/inc" };
 Paths const Recorded { "c:/work/src/main.cpp", "c:/work/src/inc/a.hpp" };
 // What the #1754 cases probe with `__has_include`: nothing.
 Paths const NoProbes {};
@@ -151,10 +152,10 @@ Paths const NoProbes {};
 TEST_CASE("A header created in an earlier include directory changes the census", "[shadow-census][1754]")
 {
     auto disk = ReproDisk();
-    auto const recorded = ShadowCensus(Recorded, NoProbes, SearchPath, Windows, disk);
+    auto const recorded = ShadowCensus(Recorded, NoProbes, IncludeDirs, Windows, disk);
 
     disk.Add("c:/work/src/inc0/a.hpp");
-    auto const now = ShadowCensus(Recorded, NoProbes, SearchPath, Windows, disk);
+    auto const now = ShadowCensus(Recorded, NoProbes, IncludeDirs, Windows, disk);
 
     CHECK(now != recorded);
     CHECK(std::ranges::contains(now, std::string { "<SRCROOT>/inc0/a.hpp" }));
@@ -165,10 +166,10 @@ TEST_CASE("A header created beside the includer changes the census", "[shadow-ce
     // `#include "a.hpp"` searches the includer's own directory first, so `src/a.hpp` shadows
     // `src/inc/a.hpp` without being on any include path.
     auto disk = ReproDisk();
-    auto const recorded = ShadowCensus(Recorded, NoProbes, SearchPath, Windows, disk);
+    auto const recorded = ShadowCensus(Recorded, NoProbes, IncludeDirs, Windows, disk);
 
     disk.Add("c:/work/src/a.hpp");
-    CHECK(ShadowCensus(Recorded, NoProbes, SearchPath, Windows, disk) != recorded);
+    CHECK(ShadowCensus(Recorded, NoProbes, IncludeDirs, Windows, disk) != recorded);
 }
 
 TEST_CASE("An unrelated new file leaves the census unchanged", "[shadow-census][1754]")
@@ -176,11 +177,11 @@ TEST_CASE("An unrelated new file leaves the census unchanged", "[shadow-census][
     // The precision half: a census over every file name would refuse every manifest whose
     // directory gained a `.cpp`, which is most of them during active development.
     auto disk = ReproDisk();
-    auto const recorded = ShadowCensus(Recorded, NoProbes, SearchPath, Windows, disk);
+    auto const recorded = ShadowCensus(Recorded, NoProbes, IncludeDirs, Windows, disk);
 
     disk.Add("c:/work/src/inc0/b.hpp");
     disk.Add("c:/work/src/other.cpp");
-    CHECK(ShadowCensus(Recorded, NoProbes, SearchPath, Windows, disk) == recorded);
+    CHECK(ShadowCensus(Recorded, NoProbes, IncludeDirs, Windows, disk) == recorded);
 }
 
 TEST_CASE("A same-named file that already existed is recorded and does not refuse", "[shadow-census][1754]")
@@ -202,10 +203,10 @@ TEST_CASE("A shadow of a nested spelling is seen", "[shadow-census][1754]")
     // whole new subdirectory of `inc0`.
     Paths const recorded { "c:/work/src/main.cpp", "c:/work/src/inc/detail/x.hpp" };
     FakeDisk disk { { "c:/work/src/main.cpp", "c:/work/src/inc/detail/x.hpp", "c:/work/src/inc0/.keep" } };
-    auto const before = ShadowCensus(recorded, NoProbes, SearchPath, Windows, disk);
+    auto const before = ShadowCensus(recorded, NoProbes, IncludeDirs, Windows, disk);
 
     disk.Add("c:/work/src/inc0/detail/x.hpp");
-    CHECK(ShadowCensus(recorded, NoProbes, SearchPath, Windows, disk) != before);
+    CHECK(ShadowCensus(recorded, NoProbes, IncludeDirs, Windows, disk) != before);
 }
 
 TEST_CASE("A Windows layout compares case-insensitively", "[shadow-census][1754]")
@@ -214,11 +215,11 @@ TEST_CASE("A Windows layout compares case-insensitively", "[shadow-census][1754]
     // read that as a different header, or every hit would be refused.
     Paths const mixedCase { "C:/Work/Src/Main.cpp", "C:/Work/Src/Inc/A.hpp" };
     auto disk = ReproDisk();
-    CHECK(ShadowCensus(mixedCase, NoProbes, SearchPath, Windows, disk)
-          == ShadowCensus(Recorded, NoProbes, SearchPath, Windows, disk));
+    CHECK(ShadowCensus(mixedCase, NoProbes, IncludeDirs, Windows, disk)
+          == ShadowCensus(Recorded, NoProbes, IncludeDirs, Windows, disk));
 
     disk.Add("c:/work/src/inc0/a.hpp");
-    CHECK_FALSE(ShadowCensus(mixedCase, NoProbes, SearchPath, Windows, disk).empty());
+    CHECK_FALSE(ShadowCensus(mixedCase, NoProbes, IncludeDirs, Windows, disk).empty());
 }
 
 TEST_CASE("A compiler's own install is not searched for shadows", "[shadow-census][1754]")
@@ -240,7 +241,7 @@ TEST_CASE("Each directory is listed once however many tails it is asked about", 
     FakeDisk const disk {
         { "c:/work/src/main.cpp", "c:/work/src/inc/a.hpp", "c:/work/src/inc/b.hpp", "c:/work/src/inc/c.hpp" }
     };
-    (void) ShadowCensus(recorded, NoProbes, SearchPath, Windows, disk);
+    (void) ShadowCensus(recorded, NoProbes, IncludeDirs, Windows, disk);
     // src, src/inc, src/inc0 -- and nothing listed twice.
     CHECK(disk.Listings() <= 3);
 }
@@ -447,16 +448,16 @@ TEST_CASE("A probed header that appears changes the census", "[shadow-census][17
     // has that tail and the census without probes cannot move.
     Paths const probed { "opt.hpp" };
     auto disk = ReproDisk();
-    auto const recorded = ShadowCensus(Recorded, probed, SearchPath, Windows, disk);
-    auto const withoutProbes = ShadowCensus(Recorded, NoProbes, SearchPath, Windows, disk);
+    auto const recorded = ShadowCensus(Recorded, probed, IncludeDirs, Windows, disk);
+    auto const withoutProbes = ShadowCensus(Recorded, NoProbes, IncludeDirs, Windows, disk);
 
     disk.Add("c:/work/src/inc/opt.hpp");
-    auto const now = ShadowCensus(Recorded, probed, SearchPath, Windows, disk);
+    auto const now = ShadowCensus(Recorded, probed, IncludeDirs, Windows, disk);
 
     CHECK(now != recorded);
     CHECK(std::ranges::contains(now, std::string { "<SRCROOT>/inc/opt.hpp" }));
     // What distinguishes: the same new file is invisible to a census that was not told the probe.
-    CHECK(ShadowCensus(Recorded, NoProbes, SearchPath, Windows, disk) == withoutProbes);
+    CHECK(ShadowCensus(Recorded, NoProbes, IncludeDirs, Windows, disk) == withoutProbes);
 }
 
 TEST_CASE("A probed header appearing beside the includer changes the census", "[shadow-census][1755]")
@@ -464,10 +465,10 @@ TEST_CASE("A probed header appearing beside the includer changes the census", "[
     // A quoted probe looks beside the file that asks first, which is on no include path.
     Paths const probed { "opt.hpp" };
     auto disk = ReproDisk();
-    auto const recorded = ShadowCensus(Recorded, probed, SearchPath, Windows, disk);
+    auto const recorded = ShadowCensus(Recorded, probed, IncludeDirs, Windows, disk);
 
     disk.Add("c:/work/src/opt.hpp");
-    CHECK(ShadowCensus(Recorded, probed, SearchPath, Windows, disk) != recorded);
+    CHECK(ShadowCensus(Recorded, probed, IncludeDirs, Windows, disk) != recorded);
 }
 
 TEST_CASE("A probed header that goes away changes the census", "[shadow-census][1755]")
@@ -478,9 +479,9 @@ TEST_CASE("A probed header that goes away changes the census", "[shadow-census][
     FakeDisk const before { { "c:/work/src/main.cpp", "c:/work/src/inc/a.hpp", "c:/work/src/inc/opt.hpp" } };
     FakeDisk const after { { "c:/work/src/main.cpp", "c:/work/src/inc/a.hpp" } };
 
-    auto const recorded = ShadowCensus(Recorded, probed, SearchPath, Windows, before);
+    auto const recorded = ShadowCensus(Recorded, probed, IncludeDirs, Windows, before);
     CHECK(recorded == Paths { "<SRCROOT>/inc/opt.hpp" });
-    CHECK(ShadowCensus(Recorded, probed, SearchPath, Windows, after) != recorded);
+    CHECK(ShadowCensus(Recorded, probed, IncludeDirs, Windows, after) != recorded);
 }
 
 TEST_CASE("A probe with nothing changed leaves the census unchanged", "[shadow-census][1755]")
@@ -488,11 +489,11 @@ TEST_CASE("A probe with nothing changed leaves the census unchanged", "[shadow-c
     // The precision half: an unrelated new file must not cost the manifest.
     Paths const probed { "opt.hpp", "sys/feature.h" };
     auto disk = ReproDisk();
-    auto const recorded = ShadowCensus(Recorded, probed, SearchPath, Windows, disk);
+    auto const recorded = ShadowCensus(Recorded, probed, IncludeDirs, Windows, disk);
 
     disk.Add("c:/work/src/inc/other.hpp");
     disk.Add("c:/work/src/inc/sys/unrelated.h");
-    CHECK(ShadowCensus(Recorded, probed, SearchPath, Windows, disk) == recorded);
+    CHECK(ShadowCensus(Recorded, probed, IncludeDirs, Windows, disk) == recorded);
 }
 
 TEST_CASE("A probe that climbs out of its directory is resolved", "[shadow-census][1755]")
@@ -501,10 +502,10 @@ TEST_CASE("A probe that climbs out of its directory is resolved", "[shadow-censu
     // header's tail cannot say this (#1754's recorded gap); an operand can, because it was read.
     Paths const probed { "../config/opt.hpp" };
     auto disk = ReproDisk();
-    auto const recorded = ShadowCensus(Recorded, probed, SearchPath, Windows, disk);
+    auto const recorded = ShadowCensus(Recorded, probed, IncludeDirs, Windows, disk);
 
     disk.Add("c:/work/src/config/opt.hpp");
-    auto const now = ShadowCensus(Recorded, probed, SearchPath, Windows, disk);
+    auto const now = ShadowCensus(Recorded, probed, IncludeDirs, Windows, disk);
     CHECK(now != recorded);
     CHECK(std::ranges::contains(now, std::string { "<SRCROOT>/config/opt.hpp" }));
 }
@@ -514,16 +515,16 @@ TEST_CASE("A probed header that was included is an entry, not a census candidate
     // Probed AND included: the entry's hash already watches it, so the census does not name it.
     Paths const probed { "a.hpp" };
     auto const disk = ReproDisk();
-    CHECK(ShadowCensus(Recorded, probed, SearchPath, Windows, disk).empty());
+    CHECK(ShadowCensus(Recorded, probed, IncludeDirs, Windows, disk).empty());
 }
 
 TEST_CASE("A probe is compared without case on a Windows layout", "[shadow-census][1755]")
 {
     Paths const probed { "Opt.HPP" };
     auto disk = ReproDisk();
-    auto const recorded = ShadowCensus(Recorded, probed, SearchPath, Windows, disk);
+    auto const recorded = ShadowCensus(Recorded, probed, IncludeDirs, Windows, disk);
     disk.Add("c:/work/src/inc/opt.hpp");
-    CHECK(ShadowCensus(Recorded, probed, SearchPath, Windows, disk) != recorded);
+    CHECK(ShadowCensus(Recorded, probed, IncludeDirs, Windows, disk) != recorded);
 }
 
 // --- #1792: a candidate that goes through a symbolic link ------------------------------------------
@@ -532,7 +533,7 @@ namespace
 {
 PathCanon::Layout const Posix { .sourceRoot = "/work/src", .buildTree = "/work/build" };
 Paths const PosixRecorded { "/work/src/main.cpp", "/work/src/inc/a.hpp" };
-Paths const PosixSearchPath { "/work/src/inc0", "/work/src/inc" };
+Paths const PosixIncludeDirs { "/work/src/inc0", "/work/src/inc" };
 
 [[nodiscard]] FakeDisk PosixDisk()
 {
@@ -547,22 +548,22 @@ TEST_CASE("A probed header that is a link to nothing is absent until its target 
     Paths const probed { "opt.hpp" };
     auto disk = PosixDisk();
     disk.AddLink("/work/src/inc/opt.hpp", "/work/generated/opt.hpp");
-    auto const recorded = ShadowCensus(PosixRecorded, probed, PosixSearchPath, Posix, disk);
+    auto const recorded = ShadowCensus(PosixRecorded, probed, PosixIncludeDirs, Posix, disk);
     CHECK(recorded.empty());
 
     disk.Add("/work/generated/opt.hpp");
-    CHECK(ShadowCensus(PosixRecorded, probed, PosixSearchPath, Posix, disk) == Paths { "<SRCROOT>/inc/opt.hpp" });
+    CHECK(ShadowCensus(PosixRecorded, probed, PosixIncludeDirs, Posix, disk) == Paths { "<SRCROOT>/inc/opt.hpp" });
 }
 
 TEST_CASE("A shadow that is a link to nothing is absent until its target exists", "[shadow-census][1792]")
 {
     auto disk = ReproDisk();
     disk.AddLink("c:/work/src/inc0/a.hpp", "c:/work/generated/a.hpp");
-    auto const recorded = ShadowCensus(Recorded, NoProbes, SearchPath, Windows, disk);
+    auto const recorded = ShadowCensus(Recorded, NoProbes, IncludeDirs, Windows, disk);
     CHECK(recorded.empty());
 
     disk.Add("c:/work/generated/a.hpp");
-    CHECK(ShadowCensus(Recorded, NoProbes, SearchPath, Windows, disk) == Paths { "<SRCROOT>/inc0/a.hpp" });
+    CHECK(ShadowCensus(Recorded, NoProbes, IncludeDirs, Windows, disk) == Paths { "<SRCROOT>/inc0/a.hpp" });
 }
 
 TEST_CASE("A directory with a probed header's name is not the header", "[shadow-census][1792]")
@@ -574,7 +575,7 @@ TEST_CASE("A directory with a probed header's name is not the header", "[shadow-
     disk.Add("/work/src/inc0/opt.hpp/readme");
     disk.Add("/work/other/readme");
     disk.AddLink("/work/src/inc/opt.hpp", "/work/other");
-    CHECK(ShadowCensus(PosixRecorded, probed, PosixSearchPath, Posix, disk).empty());
+    CHECK(ShadowCensus(PosixRecorded, probed, PosixIncludeDirs, Posix, disk).empty());
 }
 
 TEST_CASE("A header reached through a linked directory is present", "[shadow-census][1792]")
@@ -584,7 +585,7 @@ TEST_CASE("A header reached through a linked directory is present", "[shadow-cen
     auto disk = PosixDisk();
     disk.Add("/work/other/opt.hpp");
     disk.AddLink("/work/src/inc/detail", "/work/other");
-    CHECK(ShadowCensus(PosixRecorded, probed, PosixSearchPath, Posix, disk) == Paths { "<SRCROOT>/inc/detail/opt.hpp" });
+    CHECK(ShadowCensus(PosixRecorded, probed, PosixIncludeDirs, Posix, disk) == Paths { "<SRCROOT>/inc/detail/opt.hpp" });
 }
 
 TEST_CASE("Only a link a candidate goes through is followed", "[shadow-census][1792]")
@@ -596,7 +597,7 @@ TEST_CASE("Only a link a candidate goes through is followed", "[shadow-census][1
     disk.AddLink("/work/src/inc/opt.hpp", "/work/nowhere");
     disk.AddLink("/work/src/inc/unasked1.hpp", "/work/nowhere");
     disk.AddLink("/work/src/inc/unasked2.hpp", "/work/nowhere");
-    (void) ShadowCensus(PosixRecorded, probed, PosixSearchPath, Posix, disk);
+    (void) ShadowCensus(PosixRecorded, probed, PosixIncludeDirs, Posix, disk);
     CHECK(disk.FollowedPaths() == 1);
 }
 
