@@ -20,6 +20,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <new>
 #include <numeric>
 #include <optional>
 #include <random>
@@ -102,6 +103,53 @@ bool LooksLikeOverflowPage(std::span<std::byte const> page, std::size_t pageSize
     return CowTree::Crc32c::Compute(region) == crc;
 }
 
+/// The two clocks a store samples, held still.
+///
+/// Every session opened on one of these agrees with the last to the tick, so a case may
+/// compare an expiry exactly across a reopen. `Reboot` is what a real machine does to the
+/// pair: the wall clock runs on and the steady clock starts again from nothing.
+struct MachineClocks
+{
+    core::platform::ManualClock steady;
+    core::platform::ManualWallClock wall { std::chrono::system_clock::time_point { 1'800'000'000s } };
+
+    /// Put a store on these clocks.
+    /// @param opts The options to change.
+    void Drive(Pace::CowTreeStorage::Options& opts) const
+    {
+        opts.steadyClock = &steady;
+        opts.wallClock = core::platform::WallClockRef { wall };
+    }
+
+    /// Let time pass on both.
+    /// @param elapsed How long.
+    void Advance(std::chrono::seconds elapsed)
+    {
+        steady.advance(elapsed);
+        wall.advance(elapsed);
+    }
+
+    /// Restart the machine.
+    /// @param down How long it was off.
+    void Reboot(std::chrono::seconds down)
+    {
+        wall.advance(down);
+        steady.setNow(core::platform::SteadyTimePoint {});
+    }
+};
+
+/// Store a value under @p key that never expires.
+/// @param storage The store.
+/// @param key     The key.
+/// @param value   The value.
+/// @return The CAS token it was given.
+Pace::CasToken Put(Pace::CowTreeStorage& storage, std::string_view key, std::string_view value = "v")
+{
+    auto const cas = storage.Set(key, MakeBytes(value), 0, core::platform::SteadyTimePoint::max());
+    REQUIRE(cas.has_value());
+    return *cas;
+}
+
 /// Open + drop helper: returns the result of a callable that takes a
 /// CowTreeStorage&, having opened the storage at `path` first and closed
 /// it on return. Lets tests express roundtrip-across-reopen as two
@@ -111,6 +159,8 @@ auto WithOpenStorage(std::filesystem::path const& path, F&& fn)
 {
     Pace::CowTreeStorage::Options opts;
     opts.path = path;
+    MachineClocks const clocks;
+    clocks.Drive(opts);
     auto storage = Pace::CowTreeStorage::Open(opts);
     REQUIRE(storage.has_value());
     return std::forward<F>(fn)(**storage);
@@ -1492,7 +1542,8 @@ void WriteWholeFile(std::filesystem::path const& path, std::span<std::byte const
     // a seeded store under another durability passes one explicitly; the seed
     // always uses this.
     //
-    // Measured, seeding two sessions of five `Set`s at each durability:
+    // Measured before a session's first write flushed on its own, seeding two sessions of
+    // five `Set`s at each durability (`SeedTwoCommitGenerations` now flushes by hand):
     //
     //   Batched  A: txn=11  B: txn=6   -- one slot per generation, parity broken
     //   Fsync    A: txn=10  B: txn=11  -- BOTH slots inside generation 2
@@ -1749,10 +1800,10 @@ namespace
 /// fixture wanting damage a decoder cannot see would otherwise aim at the CRC.
 constexpr std::size_t MetaDamageOffset = CowTree::MetaEncodedSize / 2;
 
-/// Commit generations the meta-damage fixture writes, one per session.
+/// Commit generations the meta-damage fixture writes, one per flush.
 ///
-/// Two, and not one: a single session leaves the OTHER slot holding the blank
-/// `txnId == 0` meta that `BootstrapNewFile` wrote, so damaging the live slot
+/// Two, and not one: with a single generation the OTHER slot holds a commit from part-way
+/// through it, or the blank `txnId == 0` meta that `BootstrapNewFile` wrote, so damaging the live slot
 /// would fall back to an EMPTY store and "serves the previous commit" could not
 /// be told from "serves nothing".
 constexpr int MetaDamageGenerations = 2;
@@ -1805,13 +1856,13 @@ constexpr int MetaDamageKeysPerGeneration = 5;
 }
 
 /// Build a real store file at `path` carrying `MetaDamageGenerations` durable
-/// commit generations, one per session, prove both meta slots ended up holding
+/// commit generations, one per flush, prove both meta slots ended up holding
 /// a real and DIFFERENT commit, and say which of them holds the newest.
 ///
-/// One session per generation because the default `Batched` durability buffers
-/// the meta until a flush boundary, and closing the store is the boundary this
-/// reaches: each session therefore contributes exactly one durable meta, to the
-/// slot the previous one did not use.
+/// Over a page store of its own, so that the FLUSH is what ends a generation: each
+/// contributes exactly one durable meta, to the slot the previous one did not use. The
+/// store flushes once by itself, at the session's first write (the CAS reservation), and
+/// generation 1's own flush supersedes that.
 ///
 /// It RETURNS the live slot rather than leaving the caller to work it out. Both
 /// callers want it immediately, and the precondition check below has already
@@ -1828,14 +1879,20 @@ constexpr int MetaDamageKeysPerGeneration = 5;
 /// @return The slot holding the newest commit.
 [[nodiscard]] CowTree::MetaSlot SeedTwoCommitGenerations(std::filesystem::path const& path)
 {
-    for (auto const gen: std::views::iota(1, MetaDamageGenerations + 1))
     {
-        auto storage = OpenDamaged(path);
+        auto pages = CowTree::FilePageStore::Open(CowTree::FilePageStore::Options {
+            .path = path, .pageSize = DamagePageSize, .durability = CowTree::FilePageStore::Durability::Batched });
+        REQUIRE(pages.has_value());
+        auto storage = Pace::CowTreeStorage::OpenBorrowing({}, **pages);
         REQUIRE(storage.has_value());
-        for (auto const i: std::views::iota(0, MetaDamageKeysPerGeneration))
-            REQUIRE((*storage)
-                        ->Set(GenerationKey(gen, i), MakeBytes("value"), 0, core::platform::SteadyTimePoint::max())
-                        .has_value());
+        for (auto const gen: std::views::iota(1, MetaDamageGenerations + 1))
+        {
+            for (auto const i: std::views::iota(0, MetaDamageKeysPerGeneration))
+                REQUIRE((*storage)
+                            ->Set(GenerationKey(gen, i), MakeBytes("value"), 0, core::platform::SteadyTimePoint::max())
+                            .has_value());
+            REQUIRE((*pages)->Flush().has_value());
+        }
     }
 
     // The fixture's own precondition, asserted rather than assumed: two slots,
@@ -2290,12 +2347,20 @@ void AppendLe(std::vector<std::byte>& out, std::uint64_t value)
 /// generation, lastAccess, stale.
 constexpr std::size_t CommonHeaderBytes = 4 + 8 + 8 + 8 + 8 + 1;
 
+/// `CowTreeStorage::StoreStateKey` as tree-key bytes.
+/// @return A view over the reserved key.
+[[nodiscard]] CowTree::BytesView StoreStateKeyView() noexcept
+{
+    auto const key = Pace::CowTreeStorage::StoreStateKey;
+    return CowTree::BytesView { reinterpret_cast<std::byte const*>(key.data()), key.size() };
+}
+
 /// Rewrite one current-format leaf record as the v3 layout it would have had.
 ///
-/// v3 is v4 minus the codec byte and minus every original-length field. The
-/// test only reverses THAT, and never touches the overflow page format — which
-/// v3 and v4 share — so the chains a downgraded store points at are the ones
-/// the production writer laid down rather than a second implementation of them.
+/// The layout is v4's byte for byte, and every caller stores entries that never expire, whose
+/// timestamps are sentinels both formats spell alike. v3 is v4 minus the codec byte and minus every original-length field.
+/// The test only reverses THAT, and never touches the overflow page format — which v3 and v4 share — so the chains a
+/// downgraded store points at are the ones the production writer laid down rather than a second implementation of them.
 ///
 /// Only meaningful for an uncompressed record, which is why the callers open
 /// with `CompressionCodec::Identity`: v3 had no codec field because it never
@@ -2339,7 +2404,8 @@ constexpr std::size_t CommonHeaderBytes = 4 + 8 + 8 + 8 + 8 + 1;
 /// @param store The store to rewrite in place.
 void DowngradeStoreToV3(CowTree::IPageStore& store,
                         std::size_t leaveConverted = 0,
-                        std::uint32_t targetVersion = Pace::CowTreeStorage::CurrentFormatVersion)
+                        std::uint32_t targetVersion = Pace::CowTreeStorage::CurrentFormatVersion,
+                        std::uint64_t convertedCas = 0)
 {
     CowTree::CowTree tree { store };
     REQUIRE(tree.Open().has_value());
@@ -2350,7 +2416,7 @@ void DowngradeStoreToV3(CowTree::IPageStore& store,
         auto const reader = tree.BeginRead();
         REQUIRE(reader
                     .ForEach([&](CowTree::BytesView key, CowTree::BytesView value) {
-                        if (std::ranges::equal(key, FormatMarkerKeyView()))
+                        if (std::ranges::equal(key, FormatMarkerKeyView()) || std::ranges::equal(key, StoreStateKeyView()))
                             return true;
                         keys.emplace_back(key.begin(), key.end());
                         // The first `leaveConverted` keys stay in the current
@@ -2373,6 +2439,9 @@ void DowngradeStoreToV3(CowTree::IPageStore& store,
     auto const erased = txn.Erase(FormatMarkerKeyView());
     REQUIRE(erased.has_value());
     REQUIRE(*erased);
+    auto const stateErased = txn.Erase(StoreStateKeyView());
+    REQUIRE(stateErased.has_value());
+    REQUIRE(*stateErased);
     REQUIRE(txn.Commit().has_value());
 
     if (leaveConverted != 0)
@@ -2381,6 +2450,7 @@ void DowngradeStoreToV3(CowTree::IPageStore& store,
         std::vector<std::byte> value;
         AppendLe<4>(value, 3);             // fromVersion
         AppendLe<4>(value, targetVersion); // toVersion
+        AppendLe<8>(value, convertedCas);  // highest CAS token among the converted
         auto const& lastConverted = keys[leaveConverted - 1];
         value.insert(value.end(), lastConverted.begin(), lastConverted.end());
 
@@ -2791,7 +2861,8 @@ TEST_CASE("Converting a store costs a slice of headroom, not a multiple of the s
             }
         }
         {
-            auto pageStore = CowTree::FilePageStore::Open(CowTree::FilePageStore::Options { .path = tmp.path });
+            auto pageStore = CowTree::FilePageStore::Open(CowTree::FilePageStore::Options {
+                .path = tmp.path, .pageSize = opts.pageSize }); // or it reads slot B at the wrong offset
             REQUIRE(pageStore.has_value());
             DowngradeStoreToV3(**pageStore);
         }
@@ -3068,6 +3139,8 @@ TEST_CASE("Touch refreshes expiry and bumps CAS, persists across reopen", "[cows
     core::platform::ManualClock clock;
     Pace::CowTreeStorage::Options opts;
     opts.path = tmp.path;
+    MachineClocks const clocks;
+    clocks.Drive(opts);
 
     auto firstCas = Pace::CasToken { 0 };
     auto extendedExpiry = clock.now() + 60s;
@@ -3120,6 +3193,8 @@ TEST_CASE("CowTree v2 trailer round-trips lastAccess and stale across reopen", "
     core::platform::ManualClock clock;
     Pace::CowTreeStorage::Options opts;
     opts.path = tmp.path;
+    MachineClocks const clocks;
+    clocks.Drive(opts);
     clock.advance(7s);
     auto const t = clock.now();
 
@@ -4265,8 +4340,7 @@ TEST_CASE("The store's byte total follows deletes and replaces, not just writes"
 {
     // The footprint is pages in use, so this asserts it page by page: a Set adds its leaf
     // and its overflow pages, a replace swaps the old chain for the new one once the new
-    // value is durable, and deleting everything returns to the empty store's two meta
-    // pages and the leaf that holds the store's own format marker. A total that only ever
+    // value is durable, and deleting everything returns to the empty store's own pages. A total that only ever
     // grew would pass a bound check and still evict a store it believed was full.
     TempFile tmp;
     auto store = Pace::CowTreeStorage::Open(FootprintOptions(tmp.path, 0));
@@ -4275,10 +4349,15 @@ TEST_CASE("The store's byte total follows deletes and replaces, not just writes"
 
     // A value three overflow pages long, and one a single page long.
     constexpr std::size_t ThreePageValueLen = (2 * OverflowPayload) + 100;
+    // A session's first write also records its CAS reservation and flushes, which writes the
+    // free list. Done before anything is measured, so no step below pays for it.
+    Put(**store, "first");
+    REQUIRE((*store)->Delete("first", clock.now()).has_value());
     auto const empty = (*store)->Snapshot().bytesUsed;
-    // The two meta slots and the one leaf holding the format marker `Open` writes. Every
-    // entry below shares that leaf, so what each step moves is its overflow chain alone.
-    CHECK(empty == Pages(3));
+    // The two meta slots, the free list's page and the one leaf holding the store's own
+    // records. Every entry below shares that leaf, so what each step moves is its overflow
+    // chain alone.
+    CHECK(empty == Pages(4));
 
     REQUIRE((*store)->Set("a", RandomBytes(ThreePageValueLen, 1), 0, core::platform::SteadyTimePoint::max()).has_value());
     CHECK((*store)->Snapshot().bytesUsed == empty + Pages(3));
@@ -4412,4 +4491,412 @@ TEST_CASE("A reopened store reports the items it HOLDS rather than the ones this
     auto const touched = (*second)->Snapshot();
     CHECK(touched.itemCount == Objects);
     CHECK(touched.indexBytes > 0);
+}
+
+// ============================================================================
+// What a restart must not undo (issues #1690, #1703, #1704), and what a failed
+// allocation must not leave behind (#1749)
+// ============================================================================
+
+namespace
+{
+
+/// Whether @p key is served by @p storage at @p now.
+/// @param storage The store.
+/// @param key     The key.
+/// @param now     The instant to read at.
+/// @return True on a hit.
+[[nodiscard]] bool Serves(Pace::CowTreeStorage& storage, std::string_view key, core::platform::SteadyTimePoint now = {})
+{
+    auto const got = storage.Get(key, now);
+    REQUIRE(got.has_value());
+    return got->found;
+}
+
+/// Turn a current store into the v4 one a build before #1690 would have left: the version
+/// marker says 4, no state record, and each record's generation as the caller names it.
+///
+/// The timestamps are NOT rewritten, so the store must have been written on clocks whose
+/// offset is zero -- there, a wall-clock count and v4's steady count are the same number.
+/// @param store       The store to rewrite in place.
+/// @param generations Generation to give a key; keys not named keep theirs.
+void DowngradeStoreToV4(CowTree::IPageStore& store, std::map<std::string, std::uint64_t> const& generations = {})
+{
+    // kind(1) + codec(1) + flags(4) + cas(8) + expiry(8).
+    constexpr std::size_t GenerationOffset = 1 + 1 + 4 + 8 + 8;
+    StampFormatVersion(store, 4);
+
+    CowTree::CowTree tree { store };
+    REQUIRE(tree.Open().has_value());
+    auto txn = tree.BeginWrite();
+    auto const erased = txn.Erase(StoreStateKeyView());
+    REQUIRE(erased.has_value());
+    REQUIRE(*erased);
+    for (auto const& [key, generation]: generations)
+    {
+        auto const got = tree.BeginRead().Get(CowTree::AsBytes(key));
+        REQUIRE(got.has_value());
+        auto record = Unwrap(*got);
+        StoreLeU64(record, GenerationOffset, generation);
+        REQUIRE(txn.Put(CowTree::AsBytes(key), CowTree::BytesView { record.data(), record.size() }).has_value());
+    }
+    REQUIRE(txn.Commit().has_value());
+}
+
+/// An in-memory page store that can run out of memory in `Free`, which is where a real one
+/// allocates: `FilePageStore::Free` grows its list of pending pages.
+class ExhaustibleStore final: public CowTree::IPageStore
+{
+  public:
+    /// @param pageSize Page size of the store underneath.
+    explicit ExhaustibleStore(std::size_t pageSize):
+        _inner { pageSize }
+    {
+    }
+
+    /// Make one coming `Free` throw.
+    /// @param after How many succeed first.
+    void ExhaustFree(std::size_t after)
+    {
+        _freesLeft = after;
+    }
+
+    /// @return Whether the armed throw has happened.
+    [[nodiscard]] bool Threw() const noexcept
+    {
+        return _threw;
+    }
+
+    [[nodiscard]] auto Read(CowTree::PageId id) const -> std::expected<CowTree::BytesView, CowTree::CowTreeError> override
+    {
+        return _inner.Read(id);
+    }
+    [[nodiscard]] auto Allocate() -> std::expected<CowTree::PageId, CowTree::CowTreeError> override
+    {
+        return _inner.Allocate();
+    }
+    [[nodiscard]] auto Write(CowTree::PageId id, CowTree::BytesView data)
+        -> std::expected<void, CowTree::CowTreeError> override
+    {
+        return _inner.Write(id, data);
+    }
+    [[nodiscard]] auto Free(CowTree::PageId id) -> std::expected<void, CowTree::CowTreeError> override
+    {
+        if (_freesLeft.has_value() && (*_freesLeft)-- == 0)
+        {
+            _freesLeft.reset();
+            _threw = true;
+            throw std::bad_alloc {};
+        }
+        return _inner.Free(id);
+    }
+    [[nodiscard]] auto SyncData() -> std::expected<void, CowTree::CowTreeError> override
+    {
+        return _inner.SyncData();
+    }
+    [[nodiscard]] auto ReadMeta(CowTree::MetaSlot slot) const -> std::expected<CowTree::Meta, CowTree::CowTreeError> override
+    {
+        return _inner.ReadMeta(slot);
+    }
+    [[nodiscard]] auto WriteMeta(CowTree::Meta const& meta) -> std::expected<void, CowTree::CowTreeError> override
+    {
+        return _inner.WriteMeta(meta);
+    }
+    [[nodiscard]] auto LastDurableSlot() const noexcept -> CowTree::MetaSlot override
+    {
+        return _inner.LastDurableSlot();
+    }
+    [[nodiscard]] auto PageSize() const noexcept -> std::size_t override
+    {
+        return _inner.PageSize();
+    }
+    [[nodiscard]] auto Flush() -> std::expected<void, CowTree::CowTreeError> override
+    {
+        return _inner.Flush();
+    }
+    [[nodiscard]] auto PageCount() const noexcept -> std::size_t override
+    {
+        return _inner.PageCount();
+    }
+    [[nodiscard]] auto PagesInUse() const noexcept -> std::size_t override
+    {
+        return _inner.PagesInUse();
+    }
+
+  private:
+    CowTree::InMemoryPageStore _inner;
+    std::optional<std::size_t> _freesLeft;
+    bool _threw { false };
+};
+
+} // namespace
+
+TEST_CASE("A flush survives a restart", "[cowstorage][persist][flush]")
+{
+    // #1690. The generation a flush raises lived in memory only, so the next start served
+    // everything the flush had purged -- and a flush is how a poisoned cache is purged.
+    TempFile tmp;
+    WithOpenStorage(tmp.path, [](Pace::CowTreeStorage& storage) {
+        Put(storage, "purged");
+        storage.FlushWithGeneration({});
+        CHECK_FALSE(Serves(storage, "purged"));
+        Put(storage, "after");
+    });
+    WithOpenStorage(tmp.path, [](Pace::CowTreeStorage& storage) {
+        CHECK_FALSE(Serves(storage, "purged"));
+        // The other direction: a build that purged everything at each start passes the line above.
+        CHECK(Serves(storage, "after"));
+        storage.FlushWithGeneration({});
+    });
+    WithOpenStorage(tmp.path, [](Pace::CowTreeStorage& storage) { CHECK_FALSE(Serves(storage, "after")); });
+}
+
+TEST_CASE("A flush is on disk when it returns, not at the next group commit", "[cowstorage][persist][flush][crash]")
+{
+    // The store file is copied while the store is still open: what a crash would have left.
+    TempFile tmp;
+    TempFile crashed;
+    Pace::CowTreeStorage::Options opts;
+    opts.path = tmp.path;
+    {
+        auto storage = Pace::CowTreeStorage::Open(opts);
+        REQUIRE(storage.has_value());
+        Put(**storage, "purged");
+        (*storage)->FlushWithGeneration({});
+        std::filesystem::copy_file(tmp.path, crashed.path);
+    }
+    WithOpenStorage(crashed.path, [](Pace::CowTreeStorage& storage) {
+        // On disk at all, or the miss below would be the entry's own absence.
+        CHECK(storage.Snapshot().itemCount == 1);
+        CHECK_FALSE(Serves(storage, "purged"));
+    });
+}
+
+TEST_CASE("A flush the disk refused is recorded by the next write or sweep", "[cowstorage][persist][flush]")
+{
+    CowTree::InMemoryPageStore store { 4096 };
+    auto const viaSweep = GENERATE(false, true);
+    CAPTURE(viaSweep);
+    {
+        auto storage = Pace::CowTreeStorage::OpenBorrowing({}, store);
+        REQUIRE(storage.has_value());
+        Put(**storage, "purged");
+        // Newest, so it is the one entry the sweep below erases, and "purged" stays on disk.
+        Put(**storage, "swept");
+
+        CowTree::InMemoryPageStore::FaultPlan plan;
+        plan.failNthWrite = 1;
+        store.ResetCounters();
+        store.SetFaultPlan(plan);
+        (*storage)->FlushWithGeneration({});
+        store.SetFaultPlan({});
+        CHECK_FALSE(Serves(**storage, "purged"));
+
+        if (viaSweep)
+            std::ignore = (*storage)->PurgeExpired({}, Pace::PurgeBudget { .maxScanned = 1, .maxPurged = 1 });
+        else
+            Put(**storage, "after");
+    }
+    auto storage = Pace::CowTreeStorage::OpenBorrowing({}, store);
+    REQUIRE(storage.has_value());
+    CHECK((*storage)->Snapshot().itemCount == (viaSweep ? 1 : 3));
+    CHECK_FALSE(Serves(**storage, "purged"));
+}
+
+TEST_CASE("A restart never hands out a CAS token twice", "[cowstorage][persist][cas]")
+{
+    // #1703. Tokens restarted at 1, so a client holding one from the last session could
+    // overwrite a value it never read.
+    TempFile tmp;
+    auto held = Pace::CasToken { 0 };
+    WithOpenStorage(tmp.path, [&](Pace::CowTreeStorage& storage) {
+        for ([[maybe_unused]] auto const i: std::views::iota(0, 7))
+            held = Put(storage, "k", "seen");
+    });
+    WithOpenStorage(tmp.path, [&](Pace::CowTreeStorage& storage) {
+        // The token of a value that is still there stays good across the restart.
+        auto const untouched = storage.CompareAndSwap(
+            "k", held, MakeBytes("mine"), 0, core::platform::SteadyTimePoint::max(), core::platform::SteadyTimePoint {});
+        REQUIRE(untouched.has_value());
+        CHECK(*untouched > held);
+
+        // As many writes as the first session made, which is what used to reach its token again.
+        for ([[maybe_unused]] auto const i: std::views::iota(0, 7))
+        {
+            CHECK(Put(storage, "k", "unseen") > held);
+            auto const stale = storage.CompareAndSwap(
+                "k", held, MakeBytes("lost"), 0, core::platform::SteadyTimePoint::max(), core::platform::SteadyTimePoint {});
+            REQUIRE_FALSE(stale.has_value());
+            CHECK(stale.error().code == Pace::StorageErrorCode::CasMismatch);
+        }
+        // `Touch` takes its token on a path of its own.
+        auto const touched = storage.Touch("k", core::platform::SteadyTimePoint::max(), core::platform::SteadyTimePoint {});
+        REQUIRE(touched.has_value());
+        held = *touched;
+    });
+    WithOpenStorage(tmp.path, [&](Pace::CowTreeStorage& storage) {
+        auto const touched = storage.Touch("k", core::platform::SteadyTimePoint::max(), core::platform::SteadyTimePoint {});
+        REQUIRE(touched.has_value());
+        CHECK(*touched > held);
+    });
+}
+
+TEST_CASE("A crash that loses a write does not free its CAS token for another", "[cowstorage][persist][cas][crash]")
+{
+    TempFile tmp;
+    TempFile crashed;
+    Pace::CowTreeStorage::Options opts;
+    opts.path = tmp.path;
+    auto held = Pace::CasToken { 0 };
+    {
+        auto storage = Pace::CowTreeStorage::Open(opts);
+        REQUIRE(storage.has_value());
+        Put(**storage, "k", "first");
+        held = Put(**storage, "k", "lost with the group commit");
+        std::filesystem::copy_file(tmp.path, crashed.path);
+    }
+    WithOpenStorage(crashed.path, [&](Pace::CowTreeStorage& storage) { CHECK(Put(storage, "k") > held); });
+}
+
+TEST_CASE("An expiry survives a reboot at the instant it was set for", "[cowstorage][persist][expiry]")
+{
+    // #1704. Written as a steady-clock count, a TTL was extended by however long the machine
+    // had been up when it was written.
+    TempFile tmp;
+    MachineClocks clocks;
+    Pace::CowTreeStorage::Options opts;
+    opts.path = tmp.path;
+    clocks.Drive(opts);
+    clocks.Advance(24h * 30);
+    {
+        auto storage = Pace::CowTreeStorage::Open(opts);
+        REQUIRE(storage.has_value());
+        REQUIRE((*storage)->Set("minute", MakeBytes("v"), 0, clocks.steady.now() + 60s).has_value());
+        REQUIRE((*storage)->Set("hour", MakeBytes("v"), 0, clocks.steady.now() + 1h).has_value());
+        Put(**storage, "forever");
+    }
+    clocks.Reboot(120s);
+
+    auto storage = Pace::CowTreeStorage::Open(opts);
+    REQUIRE(storage.has_value());
+    CHECK_FALSE(Serves(**storage, "minute", clocks.steady.now()));
+    CHECK(Serves(**storage, "hour", clocks.steady.now()));
+    CHECK(Serves(**storage, "forever", clocks.steady.now()));
+    clocks.Advance(1h - 121s);
+    CHECK(Serves(**storage, "hour", clocks.steady.now()));
+    clocks.Advance(1s);
+    CHECK_FALSE(Serves(**storage, "hour", clocks.steady.now()));
+}
+
+TEST_CASE("Converting a v4 store keeps its TTLs, and the next flush reaches every entry", "[cowstorage][format][migrate]")
+{
+    // Both clocks at zero while writing, so the store's wall-clock counts are v4's steady ones.
+    core::platform::ManualClock steady;
+    core::platform::ManualWallClock wall;
+    Pace::CowTreeStorage::Options opts;
+    opts.steadyClock = &steady;
+    opts.wallClock = core::platform::WallClockRef { wall };
+
+    CowTree::InMemoryPageStore store { 4096 };
+    auto highest = Pace::CasToken { 0 };
+    {
+        auto storage = Pace::CowTreeStorage::OpenBorrowing(opts, store);
+        REQUIRE(storage.has_value());
+        REQUIRE((*storage)->Set("hour", MakeBytes("v"), 0, steady.now() + 1h).has_value());
+        highest = Put(**storage, "forever");
+    }
+    // A v4 store flushed twice in one session and restarted holds generations its reader
+    // no longer counted to.
+    DowngradeStoreToV4(store, { { "forever", 3 } });
+    REQUIRE_FALSE(Pace::CowTreeStorage::OpenBorrowing(opts, store).has_value());
+
+    // Converted on the same boot, half an hour later, at a real date.
+    steady.advance(30min);
+    wall.setNow(std::chrono::system_clock::time_point { 1'800'000'000s });
+    auto const report = Pace::CowTreeStorage::MigrateStore(store, opts);
+    REQUIRE(report.has_value());
+    CHECK(report->fromVersion == 4);
+    CHECK(report->recordsConverted == 2);
+
+    // And served after a reboot, so only the converted instant can be right.
+    wall.advance(10min);
+    steady.setNow({});
+    auto storage = Pace::CowTreeStorage::OpenBorrowing(opts, store);
+    REQUIRE(storage.has_value());
+    CHECK((*storage)->Snapshot().itemCount == 2);
+    CHECK(Serves(**storage, "hour", steady.now() + 19min));
+    CHECK_FALSE(Serves(**storage, "hour", steady.now() + 20min));
+    CHECK(Serves(**storage, "forever", steady.now()));
+    CHECK(Put(**storage, "new") > highest);
+
+    (*storage)->FlushWithGeneration({});
+    CHECK_FALSE(Serves(**storage, "forever", steady.now()));
+}
+
+TEST_CASE("A resumed conversion remembers the CAS tokens the first run read", "[cowstorage][format][migrate][cas]")
+{
+    CowTree::InMemoryPageStore store { 4096 };
+    Pace::CowTreeStorage::Options opts;
+    opts.compression = Pace::CompressionCodec::Identity;
+    {
+        auto storage = Pace::CowTreeStorage::OpenBorrowing(opts, store);
+        REQUIRE(storage.has_value());
+        for (auto const i: std::views::iota(0, 4))
+            Put(**storage, std::format("key-{}", i));
+    }
+    // Far above anything the rest of the store holds, so only the marker can account for it.
+    constexpr auto Converted = std::uint64_t { 1 } << 40U;
+    DowngradeStoreToV3(store, 2, Pace::CowTreeStorage::CurrentFormatVersion, Converted);
+    auto const report = Pace::CowTreeStorage::MigrateStore(store);
+    REQUIRE(report.has_value());
+    REQUIRE(report->resumed);
+
+    auto storage = Pace::CowTreeStorage::OpenBorrowing(opts, store);
+    REQUIRE(storage.has_value());
+    CHECK(Put(**storage, "new") > Converted);
+}
+
+TEST_CASE("A store of this version without its state record is damaged", "[cowstorage][open][format]")
+{
+    CowTree::InMemoryPageStore store;
+    StampFormatVersion(store, Pace::CowTreeStorage::CurrentFormatVersion);
+    auto const missing = Pace::CowTreeStorage::OpenBorrowing({}, store);
+    REQUIRE_FALSE(missing.has_value());
+    CHECK(missing.error().code == Pace::StorageErrorCode::Corrupt);
+
+    std::array<std::byte, 9> const truncated {};
+    PutRaw(store, StoreStateKeyView(), CowTree::BytesView { truncated.data(), truncated.size() });
+    auto const tooShort = Pace::CowTreeStorage::OpenBorrowing({}, store);
+    REQUIRE_FALSE(tooShort.has_value());
+    CHECK(tooShort.error().code == Pace::StorageErrorCode::Corrupt);
+}
+
+TEST_CASE("Running out of memory after an eviction's commit leaves mirror and tree agreeing",
+          "[cowstorage][eviction][regression]")
+{
+    // #1749. The commit takes the key out of the tree and the overflow chain is freed after
+    // it. A throw there skipped the mirror's own erase, and the node it left behind named a
+    // key no later eviction could erase.
+    ExhaustibleStore store { 4096 };
+    Pace::CowTreeStorage::Options opts;
+    opts.compression = Pace::CompressionCodec::Identity;
+    auto storage = Pace::CowTreeStorage::OpenBorrowing(opts, store);
+    REQUIRE(storage.has_value());
+
+    constexpr std::size_t Entries = 4;
+    for (auto const i: std::views::iota(std::size_t { 0 }, Entries))
+        Put(**storage, std::format("k-{}", i), std::string(3000, 'x'));
+    auto const perEntry = (*storage)->Snapshot().indexBytes / Entries;
+    auto const inUse = (*storage)->Snapshot().bytesUsed;
+
+    // One leaf, so the eviction's commit frees one page and the chain's page is the second.
+    store.ExhaustFree(1);
+    std::ignore = (*storage)->ResizeTier(Pace::StorageTier::Disk, inUse - 1);
+    CHECK_NOTHROW((*storage)->EvictStep());
+    REQUIRE(store.Threw());
+
+    auto const after = (*storage)->Snapshot();
+    CHECK(after.itemCount < Entries);
+    CHECK(after.indexBytes == after.itemCount * perEntry);
+    CHECK(after.evictions == Entries - after.itemCount);
 }

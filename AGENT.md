@@ -776,10 +776,10 @@ converting a store. Before `Cache/CowTreeStorage`, `CowTree/`.
   version without adding a row is the decision to discard every store.
 - "No marker" is an INFERENCE. Validate every record before writing any of them: a store this
   build cannot read must come back unmodified.
-- The conversion commits in slices, and each slice must `Flush()`, or the freed pages are not
-  reclaimable and the slicing buys nothing.
-- Each slice records its resume point in its own transaction, so an interrupted run is refused
-  by name and finished by re-running it.
+- The conversion commits in slices: each must `Flush()`, or its freed pages are not reclaimable, and
+  records its resume point in its own transaction, so an interrupted run is refused by name and re-run.
+- What a restart must not undo is ON DISK: the flush generation and a CAS ceiling (`StoreStateKey`,
+  staged in the write that needs it, then flushed), and expiries as WALL-clock instants, never steady ones.
 - A tree walk is bounded by `PageCount()`, and must not overlap a commit.
 - Both tiers' `bytesUsed` count STORED bytes; the disk tier's is its page FOOTPRINT, which
   `--cache-disk` bounds, never the file's length. A compression test asserts ENTRIES, not bytes.

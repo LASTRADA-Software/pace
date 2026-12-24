@@ -13,8 +13,8 @@ That refusal is not a report of damage. The store is intact.
 
 ```
 pace-kv: failed to open storage '/var/lib/pace-kv/cache':
-StorageError(code=13 system=0 context=on-disk storage format version 3
-(this build reads and writes 4): the store is intact and does not need to be
+StorageError(code=13 system=0 context=on-disk storage format version 4
+(this build reads and writes 5): the store is intact and does not need to be
 deleted -- convert it with `pace-kv --migrate-storage` ...)
 ```
 
@@ -87,6 +87,18 @@ the store.
 It is safe to run more than once. A store already in the current layout is
 reported as such and not written to at all.
 
+## Coming from version 4
+
+Version 5 records three things version 4 lost at a restart: that a `flush_all`
+happened, which CAS tokens were handed out, and the real time an entry expires.
+The conversion cannot recover what version 4 never wrote down, so:
+
+- **If you flushed the cache to purge bad entries, flush it again after
+  converting.** Version 4 brought flushed entries back at every restart, and the
+  conversion keeps every entry version 4 would have served.
+- An entry whose time to live was already extended by a reboot under version 4
+  keeps the extended one. One written since the last boot keeps its correct expiry.
+
 ## If it is interrupted
 
 Each slice records how far it got, in the same transaction as the records it
@@ -94,7 +106,7 @@ converted. So a conversion killed part-way leaves a store that says so:
 
 ```
 an interrupted conversion left this store part-way from on-disk storage format
-version 3 to 4: re-run `pace-kv --migrate-storage` to finish it, which
+version 4 to 5: re-run `pace-kv --migrate-storage` to finish it, which
 resumes where it stopped. The store is intact and does not need to be deleted.
 ```
 

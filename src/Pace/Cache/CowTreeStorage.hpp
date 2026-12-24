@@ -37,24 +37,23 @@ namespace Pace
 /// memory LRU mirror used purely for eviction accounting. Reads go
 /// through `BeginRead` so they never block a writer.
 ///
-/// The LRU mirror is rebuilt on Open by scanning the tree (one
-/// passthrough); the encoded entry carries every field needed to
-/// reconstruct the in-memory shadow.
+/// The LRU mirror starts empty at Open and holds what this session touched;
+/// entries on disk enter it when they are first read or written.
 ///
 /// The page size is a small fixed value (`DefaultStoragePageSize`), decoupled
 /// from `maxValueBytes` — so a tiny write never shuffles a multi-megabyte page.
 /// A value larger than `PageSize()/4` is stored out-of-line as a chain of
 /// overflow pages; the leaf then holds only a small descriptor.
 ///
-/// Leaf-record encoding (little-endian on disk; format v4):
+/// Leaf-record encoding (little-endian on disk; format v5):
 /// ```
 /// u8  kind                 (0 = inline, 1 = overflow)
 /// u8  codec                (CompressionCodec id: 0 = none, 1 = lz4, 2 = zstd)
 /// u32 flags
 /// u64 cas
-/// i64 expiry_us            (steady-clock microseconds; INT64_MAX = never)
+/// i64 expiry_us            (WALL-clock microseconds since the epoch; INT64_MAX = never)
 /// u64 generation
-/// i64 lastAccess_us        (INT64_MIN = never accessed)
+/// i64 lastAccess_us        (wall-clock microseconds; INT64_MIN = never accessed)
 /// u8  stale                (0 = live, 1 = stale)
 /// -- inline:   u32 stored_len ; u32 original_len ; [stored bytes]
 /// -- overflow: u64 stored_len ; u64 original_len ; u64 root_page_id
@@ -71,22 +70,29 @@ namespace Pace
 /// (next == 0 marks the last page). The CRC is computed over everything that
 /// follows it — the `next` link, `chunk_len`, and the chunk — so a torn write
 /// to the chain linkage (not just the payload) is detected on read; data pages
-/// otherwise carry no read-time checksum. v4 breaks the older v3 on-disk
-/// format; a store of any other vintage is rejected on Open with
-/// `StorageErrorCode::UnsupportedFormatVersion` rather than mis-parsed.
+/// otherwise carry no read-time checksum. A store of any other vintage is
+/// rejected on Open with `StorageErrorCode::UnsupportedFormatVersion` rather
+/// than mis-parsed.
+///
+/// Callers speak steady-clock instants, and a steady clock restarts with the
+/// machine, so no steady reading is ever written: see `WallClockOffset`. What
+/// must outlive the process beside the records -- the flush generation and the
+/// CAS high-water mark -- is one more reserved record, `StoreStateKey`.
 class CowTreeStorage final: public IStorage
 {
   public:
-    /// On-disk record-layout version this build WRITES. Bumped from 3 to 4 when
-    /// the per-entry compression codec + original-length fields were added (see
-    /// the layout above). A store carrying any other version is refused on Open
-    /// rather than mis-parsed under this layout.
+    /// On-disk record-layout version this build WRITES. 4 added the per-entry
+    /// compression codec + original-length fields; 5 keeps every field where 4
+    /// had it and changes what the two timestamps MEAN (wall clock rather than
+    /// steady clock, #1704), and adds the `StoreStateKey` record (#1690, #1703).
+    /// A store carrying any other version is refused on Open rather than
+    /// mis-parsed under this layout.
     ///
     /// Public because it is part of the on-disk contract, not an implementation
     /// detail: the diagnostics quote it, and anything that has to build or
     /// inspect a store of a known vintage needs the same number this class
     /// stamps rather than a second copy of it.
-    static constexpr std::uint32_t CurrentFormatVersion = 4;
+    static constexpr std::uint32_t CurrentFormatVersion = 5;
 
     /// Reserved tree key holding the format-version sentinel, whose value is
     /// `[u32 version]` little-endian.
@@ -102,7 +108,7 @@ class CowTreeStorage final: public IStorage
     static constexpr std::string_view FormatMarkerKey { FormatMarkerKeyBytes, sizeof(FormatMarkerKeyBytes) };
 
     /// Reserved tree key recording an in-flight conversion, whose value is
-    /// `[u32 fromVersion][last converted key]`.
+    /// `[u32 fromVersion][u32 toVersion][u64 highest CAS seen][last converted key]`.
     ///
     /// Unreachable by the wire protocols for the same reason as
     /// `FormatMarkerKey`, and separate from it because the two state different
@@ -112,6 +118,21 @@ class CowTreeStorage final: public IStorage
     static constexpr char MigrationMarkerKeyBytes[] = { '\0', '\1', 'f', 'a', 's', 't', 'c', 'a', 'c',
                                                         'h',  'e',  'd', '.', 'm', 'i', 'g', '\0' };
     static constexpr std::string_view MigrationMarkerKey { MigrationMarkerKeyBytes, sizeof(MigrationMarkerKeyBytes) };
+
+    /// Reserved tree key holding what the STORE must remember across a restart, whose value
+    /// is `[u64 live generation][u64 CAS ceiling]`. On every store this build opens: stamped
+    /// with the format marker, or written by the conversion in the same transaction.
+    static constexpr char StoreStateKeyBytes[] = { '\0', '\1', 'f', 'a', 's', 't', 'c', 'a', 'c',
+                                                   'h',  'e',  'd', '.', 's', 't', 'a', '\0' };
+    static constexpr std::string_view StoreStateKey { StoreStateKeyBytes, sizeof(StoreStateKeyBytes) };
+
+    /// How many CAS tokens one write of the `StoreStateKey` record reserves.
+    ///
+    /// Tokens are handed out below a durable ceiling, and a reopened store starts AT it, so
+    /// a restart -- a crash included -- never repeats one. The size trades one extra flush per
+    /// block against tokens skipped per restart, and neither end is close to mattering: 2^64
+    /// tokens is 2^44 restarts.
+    static constexpr CasToken CasReservation = CasToken { 1 } << 20U;
 
     /// The most records one `EvictStep` erases, and the most a write erases beyond what it
     /// itself added.
@@ -174,6 +195,45 @@ class CowTreeStorage final: public IStorage
         /// Values smaller than this are never compressed (the CPU cost is not
         /// worth it and tiny values rarely shrink). Default: 256 bytes.
         std::size_t compressionMinBytes { 256 };
+
+        /// The clock the caller's `now` and `expiry` instants are read from, sampled once
+        /// beside `wallClock` when the store opens (see `WallClockOffset`). Borrowed for the
+        /// call only. Never a `CachedClock`: a stale sample shifts every stored expiry.
+        core::platform::IClock const* steadyClock { &core::platform::defaultSteadyClock() };
+
+        /// The clock expiries are written on, because it is the one that survives a reboot.
+        /// Borrowed for the call only.
+        core::platform::WallClockRef wallClock { core::platform::defaultSystemWallClock() };
+    };
+
+    /// How far the wall clock stands ahead of the steady clock, in microseconds.
+    ///
+    /// A steady reading means nothing after a reboot, so a stored expiry is a wall-clock
+    /// instant, and this is what turns one into the other (#1704). Sampled ONCE per open
+    /// store rather than per record: within a session an expiry then round-trips exactly and
+    /// stays immune to a stepped clock, which is what every caller of a steady clock expects.
+    ///
+    /// What a wrong wall clock costs, in both directions. The steady clock falling behind
+    /// (a suspend, on Linux) or the wall clock stepping FORWARD after the sample ends a stored
+    /// TTL early at the next start: a miss. A wall clock that reads EARLIER at this start than
+    /// when the record was written extends it by the difference, and no field on disk could
+    /// tell that apart from no time having passed.
+    struct WallClockOffset
+    {
+        std::int64_t micros { 0 }; ///< Wall minus steady. 0 reads a stored count as a steady one.
+
+        /// Sample both clocks in @p options.
+        /// @param options Whose clocks to read.
+        /// @return The offset between them now.
+        [[nodiscard]] static WallClockOffset Sample(Options const& options) noexcept;
+
+        /// @param when A steady-clock instant, or `max()` (never) / `min()` (never accessed).
+        /// @return What to store for it: wall-clock microseconds, or the matching sentinel.
+        [[nodiscard]] std::int64_t ToStored(core::platform::SteadyTimePoint when) const noexcept;
+
+        /// @param stored A stored count. Off DISK, so any value at all.
+        /// @return The steady instant it names, clamped to what the clock can represent.
+        [[nodiscard]] core::platform::SteadyTimePoint FromStored(std::int64_t stored) const noexcept;
     };
 
     /// What a conversion did, so a caller can say it out loud.
@@ -219,8 +279,7 @@ class CowTreeStorage final: public IStorage
         }
     };
 
-    /// Open or create the storage. Replays existing entries into the
-    /// in-memory LRU mirror.
+    /// Open or create the storage.
     ///
     /// The backing file is claimed exclusively for the life of the returned
     /// object, so a second process on one path is refused with
@@ -265,6 +324,13 @@ class CowTreeStorage final: public IStorage
     /// `Migrate` over an injected page store, so the conversion can be driven
     /// against a synthesised store of a known vintage rather than only against
     /// a file somebody still has.
+    /// @param store Borrowed page store; must outlive the call.
+    /// @param options Storage options; only the two clocks are used.
+    /// @return As `Migrate`.
+    [[nodiscard]] static std::expected<MigrationReport, MigrationFailure> MigrateStore(CowTree::IPageStore& store,
+                                                                                       Options const& options);
+
+    /// `MigrateStore` on the system's own clocks.
     /// @param store Borrowed page store; must outlive the call.
     /// @return As `Migrate`.
     [[nodiscard]] static std::expected<MigrationReport, MigrationFailure> MigrateStore(CowTree::IPageStore& store);
@@ -416,12 +482,53 @@ class CowTreeStorage final: public IStorage
     [[nodiscard]] std::optional<CowTree::FilePageStore::LockState> StoreLockState() const noexcept;
 
   private:
+    /// What the `StoreStateKey` record holds.
+    struct StoreState
+    {
+        std::uint64_t generation { 1 }; ///< The live generation; a flush raises it.
+        CasToken casCeiling { 1 };      ///< No CAS token at or above this has been handed out.
+    };
+
+    /// Write @p state into @p txn. The caller commits.
+    /// @param txn   An open write transaction.
+    /// @param state What to record.
+    /// @return Empty on success.
+    [[nodiscard]] static std::expected<void, StorageError> WriteStoreState(CowTree::WriteTxn& txn, StoreState const& state);
+
+    /// Take the live generation and the next CAS token from the store's own record.
+    /// @return Empty on success; Corrupt when the record is absent or too short, since every
+    ///         store of this version carries one.
+    [[nodiscard]] std::expected<void, StorageError> LoadStoreState();
+
+    /// Add the state record to @p txn when what is durable no longer covers this session: a
+    /// flush raised the generation, or the token just taken passed the reserved ceiling.
+    ///
+    /// In the SAME transaction as the record that needs it, so no crash can keep an entry and
+    /// lose the reservation its token came from.
+    /// @param txn An open write transaction.
+    /// @return The state staged, nullopt when nothing needed writing.
+    [[nodiscard]] std::expected<std::optional<StoreState>, StorageError> StageStoreState(CowTree::WriteTxn& txn) const;
+
+    /// Make a staged state durable, after its transaction committed.
+    ///
+    /// Flushed rather than left to the group-commit window: a token a client already holds and
+    /// a flush an operator was told about are promises a crash must not take back. A flush that
+    /// fails leaves `_durableState` as it was, so the next write stages the record again.
+    /// @param staged What `StageStoreState` returned.
+    void ConfirmStoreState(std::optional<StoreState> const& staged);
+
+    /// Commit the state record on its own, when no write is there to carry it. Best effort,
+    /// for the reason `ConfirmStoreState` gives.
+    void PersistStoreState();
+
     /// `MigrateStore`'s conversion, which says where it stopped.
     /// @param store Borrowed page store; must outlive the call.
+    /// @param offset Turns the older layouts' steady timestamps into wall-clock ones.
     /// @param rewriting Set true at the one point the conversion leaves its read-only passes and
     ///        begins rewriting records; read by the caller only when this fails.
     /// @return As `MigrateStore`, with the error alone.
     [[nodiscard]] static std::expected<MigrationReport, StorageError> ConvertStore(CowTree::IPageStore& store,
+                                                                                   WallClockOffset offset,
                                                                                    bool& rewriting);
 
     explicit CowTreeStorage(Options options) noexcept;
@@ -580,10 +687,12 @@ class CowTreeStorage final: public IStorage
     /// @param codec      Codec the `stored` bytes were produced with.
     /// @param stored     The bytes to write inline (possibly compressed).
     /// @param originalLen Pre-compression length of the value.
+    /// @param offset     What turns the entry's instants into stored ones.
     [[nodiscard]] static std::vector<std::byte> EncodeInline(CacheEntry const& entry,
                                                              CompressionCodec codec,
                                                              std::span<std::byte const> stored,
-                                                             std::uint64_t originalLen);
+                                                             std::uint64_t originalLen,
+                                                             WallClockOffset offset);
 
     /// Encode an entry whose value lives in an overflow chain; the leaf holds
     /// only the descriptor (codec + stored/original length + chain head).
@@ -592,18 +701,34 @@ class CowTreeStorage final: public IStorage
     /// @param root       Overflow chain head.
     /// @param storedLen  On-disk (compressed) byte count of the chain.
     /// @param originalLen Pre-compression length of the value.
+    /// @param offset     What turns the entry's instants into stored ones.
     [[nodiscard]] static std::vector<std::byte> EncodeOverflowDescriptor(CacheEntry const& entry,
                                                                          CompressionCodec codec,
                                                                          CowTree::PageId root,
                                                                          std::uint64_t storedLen,
-                                                                         std::uint64_t originalLen);
+                                                                         std::uint64_t originalLen,
+                                                                         WallClockOffset offset);
 
     /// Parse a leaf record's header (everything but the materialised value)
     /// under the layout this build writes. The serving path calls this
     /// directly rather than through `RecordFormats()`, because a store that
     /// carries any other version never opens (see `EnsureFormatVersion`) and a
     /// per-read table lookup would buy nothing.
-    [[nodiscard]] static std::expected<ParsedRecord, StorageError> ParseRecord(CowTree::BytesView raw);
+    /// @param raw    The encoded leaf record.
+    /// @param offset What turns its stored instants back into steady ones.
+    /// @return The parsed record, or Corrupt when it does not decode.
+    [[nodiscard]] static std::expected<ParsedRecord, StorageError> ParseRecord(CowTree::BytesView raw,
+                                                                               WallClockOffset offset);
+
+    /// Parse a leaf record written under format v4: this build's layout byte for byte, with
+    /// timestamps that are the writing machine's STEADY clock.
+    ///
+    /// Read as this machine's steady clock, which is what a v4 build did with them. Whether the
+    /// machine has rebooted since is recorded nowhere, so a TTL a reboot already extended stays
+    /// extended through the conversion; one written since the last boot comes out right.
+    /// @param raw The encoded leaf record.
+    /// @return The parsed record, or Corrupt when it does not decode.
+    [[nodiscard]] static std::expected<ParsedRecord, StorageError> ParseRecordV4(CowTree::BytesView raw);
 
     /// Parse a leaf record written under format v3 — the layout before the
     /// per-entry compression codec and original-length fields existed.
@@ -626,8 +751,8 @@ class CowTreeStorage final: public IStorage
         RecordParser parse;
     };
 
-    /// Every layout this build can read, oldest first, ending at the one it
-    /// writes.
+    /// Every OLDER layout this build can convert from, oldest first, ending at
+    /// the one before the layout it writes -- which `ParseRecord` reads.
     ///
     /// This table IS the migration policy: a format is convertible exactly
     /// when its reader is still here, so bumping `CurrentFormatVersion`
@@ -644,7 +769,7 @@ class CowTreeStorage final: public IStorage
     /// reader cannot be converted, and telling its operator to run the
     /// conversion sends them to a command that refuses them in the same words.
     /// @param version An on-disk format version.
-    /// @return True when `RecordFormats()` has a row for it.
+    /// @return True when it is the current version or `RecordFormats()` has a row for it.
     [[nodiscard]] static bool CanRead(std::uint32_t version) noexcept;
 
     /// Re-encode a parsed record under the current layout.
@@ -654,8 +779,11 @@ class CowTreeStorage final: public IStorage
     /// needs room for a second copy of the data.
     /// @param parsed The record, as some version's reader returned it.
     /// @param raw    The bytes it was parsed from (the inline value lives there).
+    /// @param offset What turns the record's instants into stored ones.
     /// @return The record under `CurrentFormatVersion`.
-    [[nodiscard]] static std::vector<std::byte> ReEncodeRecord(ParsedRecord const& parsed, CowTree::BytesView raw);
+    [[nodiscard]] static std::vector<std::byte> ReEncodeRecord(ParsedRecord const& parsed,
+                                                               CowTree::BytesView raw,
+                                                               WallClockOffset offset);
 
     /// Write `value` as a chain of overflow pages; returns the chain head.
     [[nodiscard]] std::expected<CowTree::PageId, StorageError> WriteOverflowChain(std::span<std::byte const> value);
@@ -665,7 +793,13 @@ class CowTreeStorage final: public IStorage
                                                                                         std::uint64_t totalLen) const;
 
     /// Free every page of an overflow chain (best effort; in-memory free list).
-    void FreeChain(CowTree::PageId root);
+    ///
+    /// `noexcept`, and an exhausted allocator is one more way for it to stop early. Every
+    /// caller runs it AFTER the commit that unreferenced the chain, so a throw out of here
+    /// skipped the caller's own bookkeeping for a change the tree had already made -- an
+    /// evicted key kept its mirror node, and every later eviction picked it again (#1749).
+    /// @param root The chain head.
+    void FreeChain(CowTree::PageId root) noexcept;
 
     /// Read just the stored descriptor for `key` (no value materialisation), so
     /// an overwrite/erase can reclaim a pre-existing overflow chain.
@@ -673,9 +807,6 @@ class CowTreeStorage final: public IStorage
 
     /// Value-size boundary at/below which a value is stored inline in the leaf.
     [[nodiscard]] std::size_t InlineValueLimit() const noexcept;
-
-    /// Replay the tree into the LRU mirror at Open.
-    [[nodiscard]] std::expected<void, StorageError> Replay();
 
     /// Why `TouchOrInsert` is being called, which decides how the LRU
     /// mirror's `fetched` bit is set.
@@ -921,6 +1052,11 @@ class CowTreeStorage final: public IStorage
     /// Set once the forward pass has reached the end of the tree. Permanent for the
     /// session -- see `EvictColdSlice` for why the cold set cannot grow.
     bool _coldExhausted { false };
+    /// Sampled at `Initialize`, constant for the session.
+    WallClockOffset _wallOffset;
+    /// What the store is KNOWN to hold in its state record. `_liveGeneration` and `_nextCas`
+    /// run ahead of it, and `StageStoreState` closes the gap.
+    StoreState _durableState;
     std::uint64_t _liveGeneration { 1 };
     core::platform::SteadyTimePoint _flushEffectiveAt { core::platform::SteadyTimePoint::min() };
     CasToken _nextCas { 1 };
