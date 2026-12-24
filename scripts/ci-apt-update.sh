@@ -160,12 +160,24 @@ Refuse() {
 # `file:` is matched alongside `http`/`https` because a source may name its URIs
 # INDIRECTLY; see `SourceFilesFor`. Its slash run is `/+` rather than `//` for the same
 # reason -- `mirror+file:/etc/apt/apt-mirrors.txt` has one.
+#
+# Read by the shell itself, here and in the two readers below: a pipeline per file per question
+# put the self-test at its ctest TIMEOUT on the ARM64 Windows runner, where a process is slow
+# to start.
 # $1: file to read
+UrlTokenPattern='(mirror\+)?(https?|file):/+[^[:space:]"]+'
 UrlTokensIn() {
-    # No `producer | grep -q` and no bare pipeline verdict: under `pipefail` a `grep`
-    # finding nothing fails the pipeline, and an empty answer here is meaningful.
-    sed -e 's/^[[:space:]]*#.*$//' "$1" 2>/dev/null \
-        | grep -oE '(mirror\+)?(https?|file):/+[^[:space:]"]+' || true
+    local line
+    # A file that cannot be opened or read names nothing, which the caller acts on.
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "${line#"${line%%[![:space:]]*}"}" in
+            '#'*) continue ;;
+        esac
+        while [[ "$line" =~ $UrlTokenPattern ]]; do
+            printf '%s\n' "${BASH_REMATCH[0]}"
+            line="${line#*"${BASH_REMATCH[0]}"}"
+        done
+    done 2>/dev/null < "$1" || true
 }
 
 # Every file whose http(s) URLs describe what a source actually fetches: the source file
@@ -189,7 +201,8 @@ SourceFilesFor() {
     for token in $(UrlTokensIn "$1"); do
         case "$token" in
             *file:*)
-                path=$(printf '%s' "$token" | sed -e 's#^.*file:/*#/#')
+                path="${token##*file:}"
+                path="/${path#"${path%%[!/]*}"}"
                 if [ -f "$path" ]; then
                     printf '%s\n' "$path"
                 fi
@@ -204,19 +217,27 @@ SourceFilesFor() {
 # remove, never as "no objection".
 # $1: file to read
 HostsIn() {
-    local file urls all
-    all=""
+    local file token host seen
+    seen=$'\n'
     for file in $(SourceFilesFor "$1"); do
-        urls=$(UrlTokensIn "$file" | grep -E '^https?://' || true)
-        if [ -n "$urls" ]; then
-            all="${all}${urls}
-"
-        fi
+        for token in $(UrlTokensIn "$file"); do
+            case "$token" in
+                http://*|https://*) ;;
+                *) continue ;;
+            esac
+            # The authority alone, less any `user@` and any `:port`.
+            host="${token#*://}"
+            host="${host%%/*}"
+            host="${host#*@}"
+            [[ "$host" =~ :[0-9]+$ ]] && host="${host%:*}"
+            case "$seen" in
+                *$'\n'"$host"$'\n'*) continue ;;
+            esac
+            seen="${seen}${host}"$'\n'
+            printf '%s\n' "$host"
+        done
     done
-    [ -n "$all" ] || return 0
-    printf '%s' "$all" \
-        | sed -e 's#^[a-z][a-z]*://##' -e 's#^[^/@]*@##' -e 's#/.*$##' -e 's#:[0-9][0-9]*$##' \
-        | sort -u
+    return 0
 }
 
 # $1: host. Exit 0 when it is a host this repository installs from.
