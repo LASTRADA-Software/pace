@@ -2301,6 +2301,17 @@ path HITs across the two checkouts in every spelling.
   embedded bitcode, a compressed section, `cl /GL`'s anonymous object -- BOUND. Over-
   recognising costs one translation unit its sharing; under-recognising serves another
   checkout's path.
+  - **A path can be written in a spelling no filesystem uses.** gcc's `-fprofile-dir` (and
+    `-fprofile-generate=<dir>`) flattens the working directory into the `.gcda` name the object
+    carries, `/` as `#` and a Windows drive's `:` as `~`, and a second build directory was
+    served the first one's object (#1799). `Fold` reads both as what they stand for. Adding
+    `-fprofile-prefix-path=` strips the root off that name (`X/build-a#p.gcda`), so nothing is
+    left to find and `UncacheableFlags` refuses it.
+  - **Not knowing the format is not knowing the sections.** An image the walk cannot lay out
+    was scanned whole for plain roots, which a compressed coverage map never holds: a wasm
+    coverage object was portable, and so was a COFF one whose section names were `//` base-64
+    offsets, left as spelled (#1797). Such an image is bound where the NAME of an opaque
+    section occurs in it, and the base-64 offset is decoded.
 - **The debug records stay out of the scan**, for #203's reason: they name the producing
   checkout on every compile with debug info, and counting them would end sharing for
   every debug build.
@@ -2939,8 +2950,8 @@ without reopening the argument:
   and that sharing is what the launcher exists to provide on that platform. So the
   residue is accepted and stated rather than closed. Coverage, which has the same
   defect, does not share it: the coverage map is a section the root-binding scan
-  cannot read as bytes, so a coverage object on ELF, Mach-O or an ordinary COFF
-  object is bound to its checkout and not replayed into another (#1796), and
+  cannot read as bytes, so a coverage object in any format
+  is bound to its checkout and not replayed into another (#1796), and
   `cmake/Coverage.cmake` refuses every launcher but pace-cc, since ccache and sccache
   have no such scan. Debug info is not bound, because a wrong
   source path in a debugger is a nuisance and a wrong coverage report is a lie that

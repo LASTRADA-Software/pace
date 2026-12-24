@@ -6,6 +6,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <optional>
 #include <ranges>
@@ -60,6 +61,45 @@ TEST_CASE("A COFF long section name is resolved through the string table", "[lau
     CHECK(walked.format == ObjectFormat::Coff);
     CHECK(NamesOf(walked) == std::vector<std::string> { ".rdata", ".debug_info" });
     CHECK(DataOf(image, walked, ".debug_info") == "DWARF");
+}
+
+TEST_CASE("A COFF long section name past ten million bytes is resolved too", "[launcher][object][1797]")
+{
+    // Seven decimal digits are all `/nnnnnnn` holds, so past offset 9,999,999 clang writes
+    // `//` and six base-64 digits. The offset here is a real one, which puts a different
+    // digit in four of the six places: a decoder with the digits in the wrong order, or the
+    // alphabet shifted, lands somewhere else.
+    constexpr std::size_t Padding = 10'000'000;
+    CHECK(StubBase64NameField(4 + Padding) == "//AAmJaE");
+    auto const image = BuildCoffDetailed({ { .name = ".rdata", .data = "RDATA", .relocations = {} },
+                                           { .name = ".lcovmap$M", .data = "MAP", .relocations = {} } },
+                                         {},
+                                         1000,
+                                         StubLayout::Standard,
+                                         2,
+                                         StubLongName::Base64,
+                                         Padding);
+    auto const laidOut = ReadObjectSections(image);
+    REQUIRE(laidOut.has_value());
+    CHECK(NamesOf(Testing::Unwrap(laidOut)) == std::vector<std::string> { ".rdata", ".lcovmap$M" });
+}
+
+TEST_CASE("A COFF name field that is no string-table offset is left as spelled", "[launcher][object][1797]")
+{
+    auto const nameOf = [](std::string_view field) {
+        auto image = BuildCoff({ { .name = "12345678", .data = "DATA" } }, 1000);
+        std::ranges::transform(field,
+                               std::next(image.begin(), static_cast<std::ptrdiff_t>(StubHeaderSize(StubLayout::Standard))),
+                               [](char c) { return static_cast<std::byte>(c); });
+        return NamesOf(Testing::Unwrap(ReadObjectSections(image)));
+    };
+    // A character outside the alphabet, an offset past the table, and no digit at all.
+    for (std::string_view const field:
+         std::to_array<std::string_view>({ "//AAA=AE", "////////", std::string_view { "//\0\0\0\0\0\0", 8 } }))
+    {
+        INFO(field);
+        CHECK(nameOf(field) == std::vector<std::string> { std::string { field.substr(0, field.find('\0')) } });
+    }
 }
 
 TEST_CASE("A /bigobj COFF object is walked by its own layout", "[launcher][object]")
