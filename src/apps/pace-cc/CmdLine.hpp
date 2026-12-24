@@ -238,8 +238,9 @@ enum class FingerprintTree : std::uint8_t
     /// costs no spawn on a driver that targets anything else.
     ///
     /// Otherwise every discovered root but the MACHINE's own include directories --
-    /// `SystemIncludeDirectories`, `/usr/local/include` and `/usr/include`, recognised
-    /// by what they resolve to. Those hold glibc and every `-devel` package and hand
+    /// `SystemIncludeDirectories`, `/usr/local/include` and `/usr/include`, and the
+    /// multiarch subdirectory the driver names under them, recognised by what they
+    /// resolve to. Those hold glibc and every `-devel` package and hand
     /// install, never the compiler, so two machines with one compiler package split on
     /// which libraries were installed beside it. libstdc++ and the compiler's resource
     /// directory are listed as roots of their own and stay folded, as does any root
