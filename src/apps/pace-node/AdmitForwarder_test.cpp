@@ -299,14 +299,17 @@ TEST_CASE("AdmitForwarder.client-close-closes-upstream", "[node][admission][forw
         }
         CHECK(WaitFor([&] { return leader.service.AdmissionSnapshotNow().chargedBytes.empty(); }));
         CHECK(WaitFor([&] { return node.held.Held() == HeldCharges {}; }));
-        CHECK(Count(leader, IMetricsSink::Counter::AdmissionAbandoned) == 1);
+        // Waited for as in the section above: the leader records it after it releases the charge.
+        CHECK(WaitFor([&] { return Count(leader, IMetricsSink::Counter::AdmissionAbandoned) == 1; }));
     }
 }
 
 TEST_CASE("AdmitForwarder.forward-dial-failure-refuses-promptly", "[node][admission][forwarder]")
 {
-    // The leader this node believes in is nowhere: a real connect, refused by the host.
-    Follower node { EndpointOf(FreePort()) };
+    // The leader this node believes in is nowhere: a real connect, refused by the host. Port 1 and never a
+    // port the OS just handed out and took back: the node's own listener can be given that one, and then the
+    // node dials ITSELF and the relay loops instead of being refused (#1824).
+    Follower node { "127.0.0.1:1" };
     auto const port = node.Serve();
 
     Client client { port };

@@ -466,8 +466,9 @@ TEST_CASE("FleetAdmission.killed-client-does-not-shrink-budget", "[node][admissi
 
 TEST_CASE("FleetAdmission.node-stopped-behaves-as-today", "[node][admission][fleet]")
 {
-    // Nothing listens at this endpoint: the node is stopped.
-    auto const endpoint = EndpointOf(FreePort());
+    // Nothing listens at this endpoint: the node is stopped. Port 1, which no listener in a parallel run is
+    // ever given, unlike one the OS handed out and took back.
+    std::string const endpoint { "127.0.0.1:1" };
     World world { 8 * GiB };
 
     auto const result = Invoke(world, endpoint, "no-node-object", Plan { .duration = 10ms });
