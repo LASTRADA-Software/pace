@@ -697,6 +697,24 @@ TEST_CASE("An include directory that climbs out of a link is the one the filesys
     CHECK(HeaderSearchDirectories(plain, DriverFamily::Gnu, "/work/src", Posix, {}, disk) == Paths { "/work/src/inc0" });
 }
 
+TEST_CASE("An include directory that climbs out of a missing one is searched only once it exists", "[shadow-census][1792]")
+{
+    // The compiler ignores `missing/../inc0` until `missing` is there, and then finds the header.
+    Paths const args { "-Imissing/../inc0", "-c", "main.cpp" };
+    Paths const probed { "opt.hpp" };
+    Paths const recordedFiles { "/work/src/main.cpp" };
+    auto disk = PosixDisk();
+    disk.Add("/work/src/inc0/opt.hpp");
+    auto const census = [&] {
+        auto const search = HeaderSearchDirectories(args, DriverFamily::Gnu, "/work/src", Posix, {}, disk);
+        return ShadowCensus(recordedFiles, probed, search, Posix, disk);
+    };
+    CHECK(census().empty());
+
+    disk.Add("/work/src/missing/.keep");
+    CHECK(census() == Paths { "<SRCROOT>/inc0/opt.hpp" });
+}
+
 TEST_CASE("The disk listing says which entries are links and follows them on request", "[shadow-census][1792]")
 {
     Testing::ScratchDirectory const scratch { "shadow-census-links" };

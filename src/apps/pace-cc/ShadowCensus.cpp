@@ -400,21 +400,26 @@ std::vector<std::string> HeaderSearchDirectories(std::span<std::string const> ar
     }
 
     ListingCache cache { listing, PathCanon::IsWindowsLayout(layout) };
-    // A spelling that climbs, resolved as the filesystem does. One that resolves to nothing is
-    // left to its spelling: no compiler finds a header in it, and a later census asks again.
-    auto const climbed = [&](std::string const& directory) -> std::string {
+    // A spelling that climbs, resolved as the filesystem does. One that climbs out of something
+    // absent is searched by no compiler, so it is nothing rather than its spelling: listed by
+    // spelling, `missing/../inc` counts the headers of `inc` before `missing` exists, and creating
+    // it then changes what the compiler finds and not the census.
+    auto const climbed = [&](std::string const& directory) -> std::optional<std::string> {
         if (PathCanon::IsWindowsLayout(layout) || !directory.contains(".."))
             return directory;
         std::string_view const base = directory.starts_with('/') ? std::string_view { "/" } : workingDirectory;
         if (base.empty())
             return directory;
-        return cache.JoinedPhysically(base, directory).value_or(directory);
+        return cache.JoinedPhysically(base, directory);
     };
 
     std::vector<std::string> resolved;
     for (auto const& directory: spelled)
     {
-        auto absolute = ResolveAgainst(climbed(directory), workingDirectory, layout);
+        auto const searched = climbed(directory);
+        if (!searched.has_value())
+            continue;
+        auto absolute = ResolveAgainst(*searched, workingDirectory, layout);
         // A directory this machine cannot place is searched by nothing the census can list.
         if (PathCanon::AnchorForLayout(absolute, layout) != PathCanon::Anchor::Absolute)
             continue;
