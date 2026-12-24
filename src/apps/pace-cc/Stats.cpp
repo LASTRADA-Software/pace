@@ -1313,6 +1313,7 @@ Outcome OutcomeOfServedHit(HitVerdict verdict) noexcept
         case HitVerdict::FreshCompileFailed:
             return Outcome::VerifyFailed;
         case HitVerdict::Mismatched:
+        case HitVerdict::WrongDependencies:
             return Outcome::VerifyMismatch;
         // Not a hit either -- the verifier compiled to the same path, so the build links the
         // fresh object -- and not a wrong one (#1787).
@@ -1323,6 +1324,7 @@ Outcome OutcomeOfServedHit(HitVerdict verdict) noexcept
         case HitVerdict::Inconclusive:
         case HitVerdict::Unsupported:
         case HitVerdict::Nondeterministic:
+        case HitVerdict::OutputDiffers:
             break;
     }
     return Outcome::Hit;

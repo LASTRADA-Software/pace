@@ -940,7 +940,9 @@ exactly as a refused one does: the fleet did not get the object either way.
 
 ### Reading it
 
-Eight counters on `/metrics`, and the splits are the point:
+Eight counters on `/metrics`, and the splits are the point. A hit here means the tier **had** the
+value. The launcher may still refuse it — a dependency it names is gone, or `PACE_VERIFY` rejected
+it — and only `pace-cc --show-stats` counts those, as `STALE` and `VERIFY-MISMATCH`:
 
 | Series | Says |
 |---|---|
