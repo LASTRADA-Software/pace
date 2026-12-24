@@ -72,14 +72,6 @@ namespace Wire = Pace::CompileCacheWire;
 
 using Pace::Testing::Unwrap;
 
-/// A port nothing is listening on right now.
-[[nodiscard]] inline std::uint16_t FreePort()
-{
-    auto probe = BlockingListener::Bind("127.0.0.1", 0);
-    REQUIRE(probe);
-    return probe->boundPort();
-}
-
 /// Read until @p received holds @p count bytes; false when the peer closed or the deadline ran out first.
 [[nodiscard]] inline core::async::Task<bool> ReadAtLeast(core::net::ISocket* peer,
                                                          std::vector<std::byte>* received,
