@@ -4634,9 +4634,13 @@ std::optional<int> CachedCompile::AdmitAndCompile()
 
     // Where this compile looks for headers, for the shadow census a manifest records and a hit
     // re-takes (#1754): the command line's include directories and the include-search environment.
-    auto const searchDirectories = Cc::HeaderSearchDirectories(
-        argv.subspan(1), driver.family, workingDirectory.string(), layout, compilerEnvironment.includeSearch);
     auto const directoryListing = Cc::MakeDiskDirectoryListing();
+    auto const searchDirectories = Cc::HeaderSearchDirectories(argv.subspan(1),
+                                                               driver.family,
+                                                               workingDirectory.string(),
+                                                               layout,
+                                                               compilerEnvironment.includeSearch,
+                                                               *directoryListing);
 
     if (cfg.direct && !SourceReferencesVolatileMacro(cmd.source))
         if (auto served = TryDirectMode(record,

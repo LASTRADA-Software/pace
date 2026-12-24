@@ -6,6 +6,7 @@
 
 #include <Pace/CompileCache/PathCanon.hpp>
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <span>
@@ -76,21 +77,56 @@ namespace Pace::Cc
 /// What a compiler removes before it reads a directive is removed here too: a backslash-newline,
 /// wherever it falls, and a comment between the operator and its parenthesis.
 ///
-/// A candidate is checked by NAME in a directory listing and its `..` is resolved by spelling,
-/// so a path that goes through a symbolic link is not followed (#1792).
+/// ## A candidate that goes through a symbolic link (#1792)
+///
+/// A candidate is present when a compiler could OPEN it, which its name in a listing does not say:
+/// a link to nothing has a name, and its target can be created without any listing changing. So a
+/// link is followed, and what it leads to -- a file, a directory, which no `#include` opens, or
+/// nothing -- is the answer.
+///
+/// A `..` is resolved the way the layout's filesystem does. POSIX follows a link BEFORE climbing,
+/// so `alias/../opt.hpp` lies beside the directory `alias` points at, and does not exist at all
+/// when `alias` does not. Win32 collapses `..` by spelling before any link is read. A climb that
+/// crossed no link keeps the build's own spelling, or a build under a symlinked prefix would name
+/// its candidates outside its own roots.
 ///
 /// It does not reach a probe written in a compiler's own headers, which are not recorded and so
 /// not scanned -- nor a wrapper DEFINED there and used in a recorded file.
 
-/// Lists one directory's entry names. Injected so the census is testable without a disk.
+/// What a compiler finds at a path. Private to this process: neither stored nor sent.
+enum class EntryKind : std::uint8_t
+{
+    Absent,     ///< Nothing it can open, a link to nothing included.
+    File,       ///< Something an `#include` can open.
+    Directory,  ///< A directory, which an `#include` passes over.
+    Unfollowed, ///< The listing alone does not say, as for a link: ask `IDirectoryListing::KindOf`.
+};
+
+/// One entry of a directory, as its listing gives it.
+struct DirectoryEntry
+{
+    std::string name; ///< The entry's name, not its path.
+    EntryKind kind;   ///< What it is, or `Unfollowed`. Never `Absent`.
+};
+
+/// The filesystem questions the census asks. Injected so it is testable without a disk.
 class IDirectoryListing
 {
   public:
     virtual ~IDirectoryListing() = default;
 
     /// @param directory An absolute directory path.
-    /// @return Its entries' names (not paths), or nothing when it does not exist or cannot be read.
-    [[nodiscard]] virtual std::optional<std::vector<std::string>> Names(std::string const& directory) const = 0;
+    /// @return Its entries, or nothing when it does not exist or cannot be read. No link is
+    ///         followed: a directory may hold thousands, and the census asks about a few.
+    [[nodiscard]] virtual std::optional<std::vector<DirectoryEntry>> Entries(std::string const& directory) const = 0;
+
+    /// @param path An absolute path.
+    /// @return What it leads to with every link followed. Never `Unfollowed`.
+    [[nodiscard]] virtual EntryKind KindOf(std::string const& path) const = 0;
+
+    /// @param directory An absolute directory path.
+    /// @return The same directory's path with no link in it, or nothing when it is not a directory.
+    [[nodiscard]] virtual std::optional<std::string> ResolvedDirectory(std::string const& directory) const = 0;
 
   protected:
     IDirectoryListing() = default;
@@ -107,17 +143,21 @@ class IDirectoryListing
 /// The directories a compile searches for headers, from its command line and its environment:
 /// resolved against @p workingDirectory, in the layout's spelling, deduplicated. The includer
 /// directories are not here -- they depend on the headers, and the census adds them.
+/// On a POSIX layout a spelling that climbs (`-Ialias/../inc`) is the directory the filesystem
+/// resolves it to, for the reason `ShadowCensus` resolves a probe that way (#1792).
 /// @param args             The compile arguments, without the compiler.
 /// @param family           The driver's family, deciding which spellings are include flags.
 /// @param workingDirectory The compile's working directory.
 /// @param layout           This build's roots.
 /// @param includeSearch    `NAME=value` include-search variables (`CompilerEnvironment`).
+/// @param listing          The filesystem.
 /// @return The search directories.
 [[nodiscard]] std::vector<std::string> HeaderSearchDirectories(std::span<std::string const> args,
                                                                DriverFamily family,
                                                                std::string_view workingDirectory,
                                                                PathCanon::Layout const& layout,
-                                                               std::span<std::string const> includeSearch);
+                                                               std::span<std::string const> includeSearch,
+                                                               IDirectoryListing const& listing);
 
 /// What one file's text asks `__has_include` about.
 struct IncludeProbes

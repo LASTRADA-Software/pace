@@ -21,7 +21,7 @@ namespace
     class DiskDirectoryListing final: public IDirectoryListing
     {
       public:
-        [[nodiscard]] std::optional<std::vector<std::string>> Names(std::string const& directory) const override
+        [[nodiscard]] std::optional<std::vector<DirectoryEntry>> Entries(std::string const& directory) const override
         {
             auto const path = PathFromNarrowText(directory);
             if (!path.has_value())
@@ -30,10 +30,46 @@ namespace
             std::filesystem::directory_iterator entries { *path, error };
             if (error)
                 return std::nullopt;
-            std::vector<std::string> names;
+            std::vector<DirectoryEntry> found;
             for (auto const& entry: entries)
-                names.push_back(PathBytes(entry.path().filename()));
-            return names;
+                found.push_back({ .name = PathBytes(entry.path().filename()), .kind = ListedKind(entry) });
+            return found;
+        }
+
+        [[nodiscard]] EntryKind KindOf(std::string const& path) const override
+        {
+            auto const native = PathFromNarrowText(path);
+            if (!native.has_value())
+                return EntryKind::Absent;
+            std::error_code error;
+            auto const status = std::filesystem::status(*native, error);
+            if (!std::filesystem::exists(status))
+                return EntryKind::Absent;
+            return std::filesystem::is_directory(status) ? EntryKind::Directory : EntryKind::File;
+        }
+
+        [[nodiscard]] std::optional<std::string> ResolvedDirectory(std::string const& directory) const override
+        {
+            auto const path = PathFromNarrowText(directory);
+            if (!path.has_value())
+                return std::nullopt;
+            std::error_code error;
+            auto const resolved = std::filesystem::canonical(*path, error);
+            if (error || !std::filesystem::is_directory(resolved, error))
+                return std::nullopt;
+            return PathBytes(resolved);
+        }
+
+      private:
+        /// What the listing itself says @p entry is, without a system call where it says anything.
+        [[nodiscard]] static EntryKind ListedKind(std::filesystem::directory_entry const& entry)
+        {
+            std::error_code error;
+            if (entry.is_symlink(error))
+                return EntryKind::Unfollowed;
+            if (entry.is_regular_file(error))
+                return EntryKind::File;
+            return entry.is_directory(error) ? EntryKind::Directory : EntryKind::Unfollowed;
         }
     };
 
@@ -57,7 +93,25 @@ namespace
         return slash == std::string_view::npos ? std::string_view {} : folded.substr(0, slash);
     }
 
-    /// Answers "does this path exist" from directory listings, listing each directory once.
+    /// The directory holding a folded absolute path, `/` being its own.
+    [[nodiscard]] std::string DirectoryAbove(std::string_view folded)
+    {
+        auto const parent = ParentOf(folded);
+        return std::string { parent.empty() ? std::string_view { "/" } : parent };
+    }
+
+    /// `directory/name`, where @p directory may be `/` itself.
+    [[nodiscard]] std::string Under(std::string_view directory, std::string_view name)
+    {
+        std::string path { directory };
+        if (!path.ends_with('/'))
+            path += '/';
+        path += name;
+        return path;
+    }
+
+    /// Answers "could a compiler open this path" from directory listings, listing each directory
+    /// once and following a link only when a candidate goes through it.
     class ListingCache
     {
       public:
@@ -69,37 +123,91 @@ namespace
 
         /// @param directory A folded directory.
         /// @param tail      A folded `/`-separated relative path.
-        /// @return True when `directory/tail` exists, judged one component at a time.
+        /// @return True when `directory/tail` leads to a file, judged one component at a time.
         [[nodiscard]] bool Exists(std::string const& directory, std::string_view tail)
         {
             std::string current = directory;
+            auto kind = EntryKind::Directory;
             for (auto const component: tail | std::views::split('/'))
             {
                 std::string_view const name { component.begin(), component.end() };
-                if (!Contains(current, name))
+                if (kind != EntryKind::Directory)
                     return false;
-                current += '/';
-                current += name;
+                kind = KindIn(current, name);
+                current = Under(current, name);
             }
-            return true;
+            return kind == EntryKind::File;
+        }
+
+        /// The path `directory/tail` names on a POSIX filesystem, which follows a link before it
+        /// climbs out of it.
+        /// @param directory An absolute directory, without `..`.
+        /// @param tail      A `/`-separated relative path.
+        /// @return The path without `.` or `..`, or nothing when it climbs out of something that is
+        ///         not a directory, where the filesystem finds nothing either.
+        [[nodiscard]] std::optional<std::string> JoinedPhysically(std::string_view directory, std::string_view tail)
+        {
+            std::string current { directory };
+            for (auto const piece: tail | std::views::split('/'))
+            {
+                std::string_view const component { piece.begin(), piece.end() };
+                if (component.empty() || component == ".")
+                    continue;
+                if (component != "..")
+                {
+                    current = Under(current, component);
+                    continue;
+                }
+                auto above = PhysicallyAbove(current);
+                if (!above.has_value())
+                    return std::nullopt;
+                current = *std::move(above);
+            }
+            return current;
         }
 
       private:
-        [[nodiscard]] bool Contains(std::string const& directory, std::string_view name)
+        [[nodiscard]] EntryKind KindIn(std::string const& directory, std::string_view name)
         {
-            auto [entry, inserted] = _names.try_emplace(directory);
+            auto [listed, inserted] = _entries.try_emplace(directory);
             if (inserted)
             {
-                if (auto listed = _listing.Names(directory))
-                    for (auto const& found: *listed)
-                        entry->second.insert(_foldCase ? PathCanon::AsciiLower(found) : found);
+                if (auto entries = _listing.Entries(directory))
+                    for (auto const& entry: *entries)
+                        listed->second.emplace(_foldCase ? PathCanon::AsciiLower(entry.name) : entry.name, entry.kind);
             }
-            return entry->second.contains(std::string { name });
+            auto const found = listed->second.find(name);
+            if (found == listed->second.end())
+                return EntryKind::Absent;
+            if (found->second == EntryKind::Unfollowed)
+                found->second = _listing.KindOf(Under(directory, name));
+            return found->second;
+        }
+
+        /// The directory `directory/..` is: spelled as @p directory is where that names the same
+        /// one, and by its resolved path where a link was crossed.
+        [[nodiscard]] std::optional<std::string> PhysicallyAbove(std::string const& directory)
+        {
+            auto const& resolved = Resolved(directory);
+            if (!resolved.has_value())
+                return std::nullopt;
+            auto physical = DirectoryAbove(*resolved);
+            auto spelled = DirectoryAbove(directory);
+            return Resolved(spelled) == physical ? std::move(spelled) : std::move(physical);
+        }
+
+        [[nodiscard]] std::optional<std::string> const& Resolved(std::string const& directory)
+        {
+            auto [entry, inserted] = _resolved.try_emplace(directory);
+            if (inserted)
+                entry->second = _listing.ResolvedDirectory(directory);
+            return entry->second;
         }
 
         IDirectoryListing const& _listing;
         bool _foldCase;
-        std::map<std::string, std::set<std::string>, std::less<>> _names;
+        std::map<std::string, std::map<std::string, EntryKind, std::less<>>, std::less<>> _entries;
+        std::map<std::string, std::optional<std::string>, std::less<>> _resolved;
     };
 
     /// What an absolute directory is anchored to: the text its spelling opens with, and how many
@@ -121,8 +229,8 @@ namespace
     }
 
     /// `directory/tail` with its `.` and `..` components resolved by spelling. A climb past the
-    /// anchor stays there: `/` itself, a drive, or a UNC server and share. This is the answer the
-    /// filesystem gives only while no component is a symbolic link (#1792).
+    /// anchor stays there: `/` itself, a drive, or a UNC server and share. This is what Win32
+    /// does with a path before any link in it is read; POSIX does not (`JoinedPhysically`, #1792).
     [[nodiscard]] std::string JoinedLexically(std::string_view directory, std::string_view tail)
     {
         auto const anchor = AnchorOf(directory);
@@ -303,7 +411,8 @@ std::vector<std::string> HeaderSearchDirectories(std::span<std::string const> ar
                                                  DriverFamily family,
                                                  std::string_view workingDirectory,
                                                  PathCanon::Layout const& layout,
-                                                 std::span<std::string const> includeSearch)
+                                                 std::span<std::string const> includeSearch,
+                                                 IDirectoryListing const& listing)
 {
     std::vector<std::string> spelled;
     auto const introducers = IntroducersOf(family);
@@ -332,10 +441,22 @@ std::vector<std::string> HeaderSearchDirectories(std::span<std::string const> ar
             spelled.emplace_back(entry);
     }
 
+    ListingCache cache { listing, PathCanon::IsWindowsLayout(layout) };
+    // A spelling that climbs, resolved as the filesystem does. One that resolves to nothing is
+    // left to its spelling: no compiler finds a header in it, and a later census asks again.
+    auto const climbed = [&](std::string const& directory) -> std::string {
+        if (PathCanon::IsWindowsLayout(layout) || !directory.contains(".."))
+            return directory;
+        std::string_view const base = directory.starts_with('/') ? std::string_view { "/" } : workingDirectory;
+        if (base.empty())
+            return directory;
+        return cache.JoinedPhysically(base, directory).value_or(directory);
+    };
+
     std::vector<std::string> resolved;
     for (auto const& directory: spelled)
     {
-        auto absolute = ResolveAgainst(directory, workingDirectory, layout);
+        auto absolute = ResolveAgainst(climbed(directory), workingDirectory, layout);
         // A directory this machine cannot place is searched by nothing the census can list.
         if (PathCanon::AnchorForLayout(absolute, layout) != PathCanon::Anchor::Absolute)
             continue;
@@ -445,16 +566,19 @@ std::vector<std::string> ShadowCensus(std::span<std::string const> headers,
     for (auto const& directory: directories)
         for (auto const& tail: probedTails)
         {
-            auto candidate = JoinedLexically(directory, Folded(tail, foldCase));
-            auto const leaf = candidate.rfind('/');
-            if (leaf == std::string::npos || folded.contains(candidate))
+            auto const spelling = Folded(tail, foldCase);
+            auto candidate = foldCase ? std::optional { JoinedLexically(directory, spelling) }
+                                      : cache.JoinedPhysically(directory, spelling);
+            if (!candidate.has_value())
+                continue;
+            auto const leaf = candidate->rfind('/');
+            if (leaf == std::string::npos || folded.contains(*candidate))
                 continue;
             // A candidate directly under `/` is listed from `/`, which no prefix of it spells.
-            auto const parent = leaf == 0 ? std::string { "/" } : candidate.substr(0, leaf);
-            if (!cache.Exists(parent, std::string_view { candidate }.substr(leaf + 1)))
+            if (!cache.Exists(DirectoryAbove(*candidate), std::string_view { *candidate }.substr(leaf + 1)))
                 continue;
-            auto token = PathCanon::CanonicalToken(candidate, layout);
-            census.push_back(token.has_value() ? *std::move(token) : std::move(candidate));
+            auto token = PathCanon::CanonicalToken(*candidate, layout);
+            census.push_back(token.has_value() ? *std::move(token) : *std::move(candidate));
         }
     std::ranges::sort(census);
     auto const duplicates = std::ranges::unique(census);

@@ -1201,7 +1201,11 @@ std::string ComputeManifestKey(std::string_view canonicalSource,
     // v13 moved alone (#1755): a v12 manifest recorded nothing about a header its sources only
     // ASKED about, so a `__has_include` that answered false kept validating after the header was
     // created. Re-keying is what retires one, for v11's reason; `objkey` does not move.
-    KeyDigest digest { "manifest-v13" };
+    //
+    // v14 moved alone (#1792): a v13 census counted a link to nothing as a header that is there
+    // and resolved a `..` after a link by spelling, so one recorded over either matches the
+    // census this build takes AFTER the header appeared. `objkey` does not move.
+    KeyDigest digest { "manifest-v14" };
     digest.Field(toolchainStamp);
     digest.Field(canonicalSource);
     for (auto const& arg: relativizedArgs)
