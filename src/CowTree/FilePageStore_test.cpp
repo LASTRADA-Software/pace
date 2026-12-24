@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <memory>
 #include <optional>
@@ -1807,4 +1808,251 @@ TEST_CASE("A Fsync commit with nothing free costs the fsyncs it did before", "[f
     REQUIRE(txn.Put(B("k"), B("v")).has_value());
     REQUIRE(txn.Commit().has_value());
     CHECK(store->FsyncCallCount() - before == FsyncsPerCommitOnMaster);
+}
+
+// ---------------------------------------------------------------------------
+// A write the disk refused, and what the store may do afterwards (#1702, #1633).
+//
+// Two kinds of failure, and they call for opposite answers. A page write that failed BEFORE any meta
+// slot was touched left the last durable world whole, so the store carries on. A failed meta write or a
+// failed fsync leaves what is on the disk UNKNOWN, so the store stops: nothing it could write next is
+// known to be safe, and the next `Open` recovers whichever meta validates.
+// ---------------------------------------------------------------------------
+namespace
+{
+
+/// Keys each fault case commits before the failure. Enough that the tree has several leaves, so a
+/// reused page can belong to a key the failed commit never touched.
+constexpr int FaultCaseKeys = 40;
+
+/// Value bytes: a few entries to a leaf at `MinPageSize`.
+constexpr std::size_t FaultCaseValueBytes = 90;
+
+/// Commits after which a batched store flushes; see `FilePageStore::BatchedFlushInterval`.
+constexpr int BatchedInterval = 64;
+
+/// The key at @p index.
+std::string FaultKey(int index)
+{
+    return std::format("key-{:03}", index);
+}
+
+/// A value naming the @p round that wrote it, so a page from the wrong round is visible in its content.
+std::string FaultValue(int index, std::string_view round)
+{
+    auto value = std::format("{}:{:03}:", round, index);
+    value.resize(FaultCaseValueBytes, '.');
+    return value;
+}
+
+/// Open the fault cases' store at @p path.
+std::unique_ptr<CowTree::FilePageStore> OpenFaultStore(std::filesystem::path const& path,
+                                                       CowTree::FilePageStore::Durability durability)
+{
+    CowTree::FilePageStore::Options opts;
+    opts.path = path;
+    opts.pageSize = CowTree::MinPageSize;
+    opts.durability = durability;
+    auto opened = CowTree::FilePageStore::Open(opts);
+    REQUIRE(opened.has_value());
+    return std::move(*opened);
+}
+
+/// Commit one key in a transaction of its own.
+void CommitFaultKey(CowTree::CowTree& tree, int index, std::string_view round)
+{
+    auto txn = tree.BeginWrite();
+    REQUIRE(txn.Put(B(FaultKey(index)), B(FaultValue(index, round))).has_value());
+    REQUIRE(txn.Commit().has_value());
+}
+
+/// Commit the baseline -- every key at round "old" -- and make it durable.
+///
+/// Twice: one transaction each, then all in one, whose intermediate pages leave enough free ones that
+/// the next commit still has a free list to write after taking its own pages from it.
+void SeedFaultStore(CowTree::FilePageStore& store, CowTree::CowTree& tree)
+{
+    for (auto const i: std::views::iota(0, FaultCaseKeys))
+        CommitFaultKey(tree, i, "old");
+    auto txn = tree.BeginWrite();
+    for (auto const i: std::views::iota(0, FaultCaseKeys))
+        REQUIRE(txn.Put(B(FaultKey(i)), B(FaultValue(i, "old"))).has_value());
+    REQUIRE(txn.Commit().has_value());
+    REQUIRE(store.Flush().has_value());
+}
+
+/// Every key's value in the store at @p path, in key order; a key that is absent or unreadable is "".
+std::vector<std::string> ReadFaultKeys(std::filesystem::path const& path)
+{
+    auto const store = OpenFaultStore(path, CowTree::FilePageStore::Durability::None);
+    CowTree::CowTree tree { *store };
+    REQUIRE(tree.Open().has_value());
+    auto reader = tree.BeginRead();
+    std::vector<std::string> values;
+    for (auto const i: std::views::iota(0, FaultCaseKeys))
+    {
+        auto const got = reader.Get(B(FaultKey(i)));
+        values.push_back(got.has_value() && got->has_value() ? Decode(Pace::Testing::Unwrap(*got)) : std::string {});
+    }
+    return values;
+}
+
+/// Every key at round "old", as `SeedFaultStore` left them.
+std::vector<std::string> SeededFaultValues()
+{
+    std::vector<std::string> values;
+    for (auto const i: std::views::iota(0, FaultCaseKeys))
+        values.push_back(FaultValue(i, "old"));
+    return values;
+}
+
+} // namespace
+
+TEST_CASE("A batched flush that fails keeps the commits before it and drops its own",
+          "[filestore][durability][batched][fault]")
+{
+    // #1702. The flush runs INSIDE the 64th commit, so its failure fails that commit alone: the 63
+    // before it were acknowledged and are still owed a flush, and the 64th was refused and must never
+    // reach the disk -- its pages are on the free list by the time anything is written again.
+    TempFile tmp;
+    auto expected = SeededFaultValues();
+    {
+        auto const store = OpenFaultStore(tmp.path, CowTree::FilePageStore::Durability::Batched);
+        CowTree::CowTree tree { *store };
+        REQUIRE(tree.Open().has_value());
+        SeedFaultStore(*store, tree);
+
+        for (auto const n: std::views::iota(0, BatchedInterval - 1))
+        {
+            CommitFaultKey(tree, n % FaultCaseKeys, "acked");
+            expected[static_cast<std::size_t>(n % FaultCaseKeys)] = FaultValue(n % FaultCaseKeys, "acked");
+        }
+
+        auto const slotBefore = store->LastDurableSlot();
+        auto txn = tree.BeginWrite();
+        REQUIRE(txn.Put(B(FaultKey(0)), B(FaultValue(0, "refused"))).has_value());
+        // Set after the Put, so the write that fails is the flush's own free-list page.
+        store->SetFaultPlanForTest({ .failNthPageWrite = 1 });
+        auto const commit = txn.Commit();
+        REQUIRE_FALSE(commit.has_value());
+        REQUIRE(commit.error() == CowTree::CowTreeError::InjectedFault);
+        REQUIRE(store->LastDurableSlot() == slotBefore);
+
+        SECTION("when the store closes at once") {}
+        SECTION("when a later commit carries the batch to disk")
+        {
+            // No meta slot was touched, so this failure is survivable: the next commit retries the flush.
+            CommitFaultKey(tree, 1, "later");
+            expected[1] = FaultValue(1, "later");
+            CHECK(store->LastDurableSlot() == CowTree::OtherSlot(slotBefore));
+        }
+    }
+    CHECK(ReadFaultKeys(tmp.path) == expected);
+
+    // And no page of that world is on the free list: rewriting one key, over and over, recycles free
+    // pages, and every other key must still read back.
+    {
+        auto const store = OpenFaultStore(tmp.path, CowTree::FilePageStore::Durability::Batched);
+        CowTree::CowTree tree { *store };
+        REQUIRE(tree.Open().has_value());
+        for ([[maybe_unused]] auto const n: std::views::iota(0, 2 * BatchedInterval))
+            CommitFaultKey(tree, FaultCaseKeys - 1, "churn");
+    }
+    expected.back() = FaultValue(FaultCaseKeys - 1, "churn");
+    CHECK(ReadFaultKeys(tmp.path) == expected);
+}
+
+TEST_CASE("After a failed meta write or fsync the store reopens on a consistent tree",
+          "[filestore][durability][crash][fault]")
+{
+    // #1633. The failed commit's meta may be on the disk whatever the error said, with a higher txnId
+    // than anything durable and naming pages the abort is about to hand back. So nothing may be written
+    // after it: a later transaction's pages would land in the tree a crash then recovers.
+    struct Fault
+    {
+        std::string_view name;
+        CowTree::FilePageStore::Durability durability;
+        CowTree::FilePageStore::FaultPlan plan;
+    };
+    using enum CowTree::FilePageStore::Durability;
+    for (auto const& fault: {
+             Fault { .name = "Fsync, data fsync", .durability = Fsync, .plan = { .failNthFsync = 1 } },
+             Fault { .name = "Fsync, free-list fsync", .durability = Fsync, .plan = { .failNthFsync = 2 } },
+             Fault { .name = "Fsync, meta write", .durability = Fsync, .plan = { .failNthMetaWrite = 1 } },
+             Fault { .name = "Fsync, meta fsync", .durability = Fsync, .plan = { .failNthFsync = 3 } },
+             Fault { .name = "Batched, data fsync", .durability = Batched, .plan = { .failNthFsync = 1 } },
+             Fault { .name = "Batched, meta write", .durability = Batched, .plan = { .failNthMetaWrite = 1 } },
+             Fault { .name = "Batched, meta fsync", .durability = Batched, .plan = { .failNthFsync = 2 } },
+             Fault { .name = "None, meta write", .durability = None, .plan = { .failNthMetaWrite = 1 } },
+         })
+    {
+        INFO(fault.name);
+        TempFile tmp;
+        {
+            auto const store = OpenFaultStore(tmp.path, fault.durability);
+            CowTree::CowTree tree { *store };
+            REQUIRE(tree.Open().has_value());
+            SeedFaultStore(*store, tree);
+
+            auto txn = tree.BeginWrite();
+            REQUIRE(txn.Put(B(FaultKey(0)), B(FaultValue(0, "in-flight"))).has_value());
+            store->SetFaultPlanForTest(fault.plan);
+            auto failed = txn.Commit().transform([](auto const&) {});
+            // Under Batched the commit only buffers its meta; the flush is what fails.
+            if (failed.has_value())
+                failed = store->Flush();
+            REQUIRE_FALSE(failed.has_value());
+            REQUIRE(failed.error() == CowTree::CowTreeError::InjectedFault);
+            txn.Abort();
+
+            // The next transaction, caught by the crash between its pages and its meta.
+            auto next = tree.BeginWrite();
+            for (auto const i: std::views::iota(1, FaultCaseKeys))
+                std::ignore = next.Put(B(FaultKey(i)), B(FaultValue(i, "never-committed")));
+            store->SimulateCrashForTest();
+        }
+
+        auto const values = ReadFaultKeys(tmp.path);
+        // The in-flight key may be either: the error left its commit undecided.
+        CHECK((values[0] == FaultValue(0, "old") || values[0] == FaultValue(0, "in-flight")));
+        auto expected = SeededFaultValues();
+        expected[0] = values[0];
+        CHECK(values == expected);
+    }
+}
+
+TEST_CASE("A poisoned store refuses every operation and its close writes nothing", "[filestore][durability][fault]")
+{
+    // A DATA fsync, where nothing suspicious is on the disk yet: a kernel may drop the pages it could
+    // not write and let the next fsync succeed, so a retry would commit a meta over data that is gone.
+    TempFile tmp;
+    auto store = OpenFaultStore(tmp.path, CowTree::FilePageStore::Durability::Batched);
+    CowTree::CowTree tree { *store };
+    REQUIRE(tree.Open().has_value());
+    SeedFaultStore(*store, tree);
+    CommitFaultKey(tree, 0, "unflushed");
+    auto const page = store->Allocate();
+    REQUIRE(page.has_value());
+
+    store->SetFaultPlanForTest({ .failNthFsync = 1 });
+    auto const failed = store->Flush();
+    REQUIRE_FALSE(failed.has_value());
+    // The failing call reports its OWN error; only what follows is refused as poisoned.
+    CHECK(failed.error() == CowTree::CowTreeError::InjectedFault);
+
+    auto const before = ReadWholeFile(tmp.path);
+    auto const refused = [](auto const& result) {
+        return !result.has_value() && result.error() == CowTree::CowTreeError::Poisoned;
+    };
+    std::vector<std::byte> const bytes(CowTree::MinPageSize, std::byte { 0x5A });
+    CHECK(refused(store->Flush()));
+    CHECK(refused(store->Allocate()));
+    CHECK(refused(store->Read(*page)));
+    CHECK(refused(store->Write(*page, CowTree::BytesView { bytes.data(), bytes.size() })));
+    CHECK(refused(store->Free(*page)));
+    CHECK(refused(store->WriteMeta(CowTree::Meta {})));
+    store.reset();
+    CHECK(ReadWholeFile(tmp.path) == before);
+    // A reopen is the way back, onto the last durable world.
+    CHECK(ReadFaultKeys(tmp.path) == SeededFaultValues());
 }

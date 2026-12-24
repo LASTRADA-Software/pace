@@ -71,6 +71,13 @@ namespace
             case CowTree::CowTreeError::InUse:
                 code = StorageErrorCode::InUse;
                 break;
+            case CowTree::CowTreeError::Poisoned:
+                // The remedy travels with the refusal: every later operation says this one line, and
+                // the I/O error that caused it was reported once, by the operation that met it.
+                code = StorageErrorCode::IoError;
+                context += context.empty() ? "" : ": ";
+                context += "the store stopped after a failed meta write or fsync; check the disk, then restart to reopen it";
+                break;
             default:
                 code = StorageErrorCode::IoError;
                 break;

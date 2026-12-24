@@ -33,6 +33,11 @@ Recovery on `Open()` picks the meta slot with the higher `txnId` whose
 CRC validates. A torn meta write leaves the previous slot intact, so
 the failed transaction simply rolls back.
 
+A failed meta write or fsync leaves the disk's state unknown, so
+`FilePageStore` then refuses every call with `Poisoned` until it is
+reopened, and recovery decides. A failed page write does not: nothing
+references that page, and the store carries on.
+
 ## Usage
 
 ```cpp

@@ -104,6 +104,16 @@ something reads the page the damage landed on. Then:
 That second case is the common one, and it is why the answer below is not "delete
 it".
 
+!!! note "A store that stopped after a failed write is not corrupt"
+
+    When the disk refuses a flush, the store stops using the file until the process
+    restarts, because what reached the disk is no longer known. Reads and writes that
+    need it fail with an I/O error whose text says *the store stopped after a failed
+    meta write or fsync*. The memory tier keeps serving what it holds, and with
+    `--storage-shards` only the affected shard stops. Check the disk, then restart: the
+    store reopens on the last state it can prove, and under the default batched
+    durability the writes since the last flush are lost.
+
 !!! warning "A compile node does not raise the write-error signal"
 
     `pace_write_errors_total` is fed by a decorator only `pace-kv` puts
