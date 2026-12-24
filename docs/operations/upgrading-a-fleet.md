@@ -41,7 +41,8 @@ below).
 
 - **`0xFC` 19** (on top of 18's changes below):
   - An ADMIT grant can say the compile stays on the machine that asked because the only workers
-    serving its toolchain run there (`own-machine-only`, #1745).
+    serving its toolchain run there (`own-machine-only`, #1745), or because no leader's queue answered
+    and that machine's own node admitted it (`no-fleet-queue`, #1818).
   - **A version-18 peer is still served** (range `18..19`): a version-18 launcher is told *no worker*
     instead, which it compiles locally under its grant just the same. Only this step is one-way: a
     version-18 node refuses a version-19 client `unsupported-version`, so a node left behind still

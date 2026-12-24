@@ -972,6 +972,7 @@ none of them is a caching failure.
 | `no machine's memory budget fits it, so compiled locally outside the ceiling` | A compile killed for memory that no machine's configured budget can hold: the queue ran it alone on this machine, outside the compile ceiling that would only kill it again. |
 | `the job is larger than a worker accepts` | The translation unit's frame, or the size its compressed envelope declares, is over the ceiling a worker's compile surface takes. That ceiling is the worker's `--compile-request-max` (256 MiB unless raised). In a fleet that leaves it at the default, or sets it alike everywhere, every worker refuses the same unit: a property of the unit, not of one machine and not a wire disagreement. In a fleet whose workers set it differently it is one machine's setting instead, and the worker's sentence names the ceiling it applied. Either way the compile runs here, correctly, and the last column of the invocation log carries the worker's sentence naming the ceiling. |
 | `the fleet named no leader to ask` | The scheduler chain answered `NotLeader` until the redirect ceiling. Transient during an election and permanent when a fleet is misconfigured; the rate is what separates those, which is why it is not folded in with the credential refusal above. |
+| `the fleet's queue gave no answer, so this machine's node queued it here` | No leader was known, none could be reached, or the leader refused, so this machine's own node admitted the compile against its own slots and memory budget. The row above's causes and remedy; apart from it because these compiles were held to the machine's limits. |
 | `this launcher and the fleet disagree about the wire` | A protocol, codec or framing mismatch, or a peer answering a compile with a refusal from another surface. Expected and bounded during a staggered upgrade; a count that keeps rising afterwards names a machine that never came back. Two machines of one build cannot produce it. |
 | `the fleet refused with a reason this launcher does not know` | A refusal code newer than this launcher. Upgrade `pace-cc`; the verbose line carries the code the fleet actually sent. |
 | `the fleet could not be reached` | Something past the LEASE did not answer, broke mid-reply, or ran out of budget — the scheduler's half is the four rows below, so this is usually the **worker** the lease named, and the verbose line names it. |
@@ -1028,6 +1029,11 @@ waited, in which case the launcher fetches it.
   [the compiles pace-cc runs itself](pace-node.md#the-compiles-pace-cc-runs-itself).
 - **A wait is not a hang.** The leader pulses while a request is queued, so the launcher tells a
   long queue from a dead leader; `PACE_VERBOSE` says when it is waiting.
+- **With no leader, this machine's own node queues the compile** (#1818). When the fleet's queue gives
+  no answer -- an election, a leader that cannot be reached, one that refuses -- the node admits the
+  compile against its own `machine_slots` and memory budget, so a build's whole `-j` never runs at once.
+  A compile still waiting goes back to a leader that returns. It is recorded under **distribution** as
+  *the fleet's queue gave no answer, so this machine's node queued it here*, and no `LEASE` is tried.
 - **It fails open.** A node that is stopped, unreachable, refuses the verb, or answers something
   unreadable costs the build nothing: the compile runs as it did before the queue, and a launcher
   that already found the node unreachable on this invocation does not dial it a second time.
@@ -1042,7 +1048,9 @@ waited, in which case the launcher fetches it.
   counted as a refusal.
 - **`pace-cc -s`** reports what the queue cost: `waited <s> s for a compile slot (<n> compiles)`
   and `peak compile memory <n> GiB`, each only over records that carry the reading (the
-  `queued-ms` and `peak-memory-bytes` columns above).
+  `queued-ms` and `peak-memory-bytes` columns above). `local compiles no queue held: <n>` counts the
+  compiles the launcher ran itself with no `queued-ms` reading: no node answered, so nothing held them
+  to this machine's slots or memory budget. On a machine that runs a node, that figure should stay near zero.
 
 The budget the queue charges against is the node's, see
 [the machine's compile budget](pace-node.md#the-machines-compile-budget).

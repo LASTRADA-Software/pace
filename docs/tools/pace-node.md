@@ -3813,8 +3813,15 @@ budget. A launcher asks its own node (`127.0.0.1:6674`); a node that does not le
 pulses and answer back. This holds for every non-leader, a voting follower and a learner alike,
 and a node never forwards to itself. The relay keeps one upstream connection per launcher
 connection for as long as it lives, so a launcher that goes away releases its charge at the
-leader at once (`pace_admission_forward_abandoned_total`). A leader that cannot be reached is
-counted (`pace_admission_forward_failed_total`) and the launcher compiles without the queue.
+leader at once (`pace_admission_forward_abandoned_total`).
+
+**With no leader to ask, the node answers from its own machine** (#1818). When no leader is known,
+none can be reached (`pace_admission_forward_failed_total`), or the leader refuses, the node queues
+the compile itself, against this machine's `--machine-slots` and memory budget, counting whatever
+already runs here (`pace_admission_answered_here_total`). It places nothing on another machine. A
+compile still waiting goes back to the leader when one answers again; one already admitted finishes
+under its grant. Its estimates start at `--compile-estimate-default` and learn from the compiles it
+admits. So an election or a lost leader costs a build its distribution, never this machine's limits.
 
 What the queue does, in the order it matters to an operator:
 

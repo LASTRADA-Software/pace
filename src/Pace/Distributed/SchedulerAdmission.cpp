@@ -74,6 +74,8 @@ namespace
         { .reason = Wire::LocalGrantReason::OwnMachineOnly,
           .counter = IMetricsSink::Counter::DispatchLeasesOwnMachineOnly,
           .unservedToolchain = false },
+        // Never this scheduler's answer: a node that does not lead gives it, and counts it (`AdmissionAnsweredHere`).
+        { .reason = Wire::LocalGrantReason::NoFleetQueue, .counter = std::nullopt, .unservedToolchain = false },
     } };
 
     static_assert(RowsInEnumeratorOrder(LocalGrantSignals, &LocalGrantSignalRow::reason),

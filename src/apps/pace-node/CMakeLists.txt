@@ -88,6 +88,7 @@ add_executable(pace-node
     NodePresenceTier.cpp
     AdmissionResponder.cpp
     AdmitForwarder.cpp
+    LocalAdmission.cpp
     MachineBudget.cpp
     PressureGovernor.cpp
     PressureWatcher.cpp
@@ -252,6 +253,8 @@ if(PACE_BUILD_TESTS)
         AdmissionResponder_test.cpp
         AdmitForwarder.cpp
         AdmitForwarder_test.cpp
+        LocalAdmission.cpp
+        LocalAdmission_test.cpp
         MachineBudget.cpp
         MachineBudget_test.cpp
         PressureGovernor.cpp

@@ -262,6 +262,9 @@ using WireVersion = std::uint8_t;
 /// No other shape moved, so this is the first step that KEEPS its predecessor: a version-18 asker is
 /// answered `NoWorker` (`AdmitGrantAt`), which compiles it here under its grant exactly as
 /// `OwnMachineOnly` does, and `MinSupportedVersion` stays at 18.
+///
+/// Also in 19, for the same reason (#1818, before 19 was released): `LocalGrantReason::NoFleetQueue`, a grant
+/// the asking machine's own node made because no leader's queue answered. A version-18 asker reads `NoWorker`.
 inline constexpr WireVersion CurrentVersion = 19;
 
 /// The oldest version this build still accepts. Equal to `CurrentVersion` until version 19, the
@@ -10337,7 +10340,11 @@ enum class LocalGrantReason : std::uint8_t
     /// second preprocess and a loopback transfer to the compile it already is (#1745). Since version 19;
     /// an older asker reads `NoWorker` (`AdmitGrantAt`).
     OwnMachineOnly = 6,
-    Last = 7
+    /// The fleet's queue gave no answer -- no leader known, none reached, or one that decided nothing -- so the
+    /// node on the machine that asked admitted the compile against its own slots and memory budget (#1818).
+    /// Since version 19; an older asker reads `NoWorker` (`AdmitGrantAt`).
+    NoFleetQueue = 7,
+    Last = 8
 };
 
 /// How a granted compile ended, as the admission queue is told. Explicit values: transmitted.
@@ -10667,18 +10674,19 @@ inline constexpr std::size_t AdmitGrantFieldCount = 10;
                                 AsBytes(grant.dialHint) });
 }
 
-/// The first version whose ADMIT grant may carry `LocalGrantReason::OwnMachineOnly`.
+/// The first version whose ADMIT grant may carry `LocalGrantReason::OwnMachineOnly` or `NoFleetQueue`.
 inline constexpr WireVersion OwnMachineOnlyVersion = 19;
 
 /// The reason a client speaking @p version can read: `OwnMachineOnly` is `NoWorker` before
-/// `OwnMachineOnlyVersion` -- no OTHER machine serves the toolchain, and both compile here under the grant.
+/// `OwnMachineOnlyVersion` -- no OTHER machine serves the toolchain, and both compile here under the grant --
+/// and so is `NoFleetQueue`, for the second half of that.
 /// @param reason What the leader decided.
 /// @param version The asking request's header version.
 /// @return @p reason, or its older spelling.
 [[nodiscard]] constexpr LocalGrantReason LocalGrantReasonAt(LocalGrantReason reason, WireVersion version) noexcept
 {
-    return reason == LocalGrantReason::OwnMachineOnly && version < OwnMachineOnlyVersion ? LocalGrantReason::NoWorker
-                                                                                         : reason;
+    auto const since19 = reason == LocalGrantReason::OwnMachineOnly || reason == LocalGrantReason::NoFleetQueue;
+    return since19 && version < OwnMachineOnlyVersion ? LocalGrantReason::NoWorker : reason;
 }
 
 /// Split an ADMIT reply payload.

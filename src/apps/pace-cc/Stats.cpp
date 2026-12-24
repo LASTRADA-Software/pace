@@ -430,6 +430,9 @@ namespace
         // the verbose line's business rather than something to act on from the log.
         DeclineReasonRow {
             .reason = "the fleet named no leader to ask", .cause = DeclineCause::NoLeader, .specifics = Specifics::None },
+        DeclineReasonRow { .reason = "the fleet's queue gave no answer, so this machine's node queued it here",
+                           .cause = DeclineCause::NoFleetQueue,
+                           .specifics = Specifics::None },
         DeclineReasonRow { .reason = "this launcher and the fleet disagree about the wire",
                            .cause = DeclineCause::ProtocolMismatch,
                            .specifics = Specifics::None },
@@ -557,6 +560,8 @@ namespace
         std::optional<std::uint64_t> peakMemoryMax;
         /// Compiles the launcher ran itself, by what defended them against memory, keyed by the log's token (#1770).
         std::map<std::string, std::uint64_t> localDefenses;
+        /// Of those, the ones no queue held (#1818): the machine's slots and memory budget did not bound them.
+        std::uint64_t localUnqueued {};
         /// Hits `PACE_VERIFY` rejected; see `Outcome::VerifyMismatch`.
         std::uint64_t verifyMismatches {};
         /// Verified hits built in another checkout; see `Outcome::VerifyCrossCheckout`.
@@ -1248,6 +1253,11 @@ namespace
                 out << "    " << count << "x  " << token << '\n';
         }
 
+        if (tally.localUnqueued > 0)
+            out << "  local compiles no queue held: "
+                << Colorize(std::to_string(tally.localUnqueued), palette.neutral, palette.reset)
+                << "  (no node answered, so its slots and memory budget did not bound them)\n";
+
         AppendDispatchLines(out, tally, palette);
 
         if (!tally.hitMs.empty() || !tally.missMs.empty())
@@ -1504,7 +1514,11 @@ namespace
                     tally->peakMemoryMax = std::max(tally->peakMemoryMax.value_or(0), record.peakMemoryBytes.value_or(0));
                 }
                 if (auto const defense = record.localDefense; defense.has_value())
+                {
                     ++tally->localDefenses[LocalDefenseToken(*defense)];
+                    if (!record.queuedMs.has_value())
+                        ++tally->localUnqueued;
+                }
                 if (record.exitCode.has_value())
                 {
                     ++tally->exitCodes;

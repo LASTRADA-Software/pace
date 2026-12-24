@@ -418,6 +418,14 @@ inline constexpr EnumTable<CompileCacheWire::LocalGrantReason, LocalGrantRow> Lo
       .sentence = "the only worker serving {} is this machine, so it compiles here",
       .placement = LocalPlacement::UnderCeiling,
       .placementAfterKill = LocalPlacement::UnderCeiling },
+    // No leader's queue answered, and this machine's own node held it to this machine's limits (#1818).
+    { .reason = CompileCacheWire::LocalGrantReason::NoFleetQueue,
+      .records = true,
+      .cause = DeclineCause::NoFleetQueue,
+      .code = CompileCacheWire::ErrorCode::NotLeader,
+      .sentence = "the fleet's queue gave no answer for {}, so this machine's node queued it here",
+      .placement = LocalPlacement::UnderCeiling,
+      .placementAfterKill = LocalPlacement::UnderCeiling },
 } };
 
 static_assert(RowsInEnumeratorOrder(LocalGrantTable, &LocalGrantRow::reason),
