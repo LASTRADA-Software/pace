@@ -127,6 +127,40 @@ if [ "${1:-}" = "--self-test" ]; then
         selfTestStatus=1
     }
 
+    # ---- this self-test, run under the environment it guards against ---------
+    # The rows below export variables INSIDE their own subshells; none of them asks what the
+    # self-test as a whole does when its CALLER exported one -- and its raw-git controls are
+    # exactly the unscrubbed writes it exists to refuse. So it runs itself, once with GIT_DIR
+    # exported at a second scratch victim (the incident's variable) and once with GIT_INDEX_FILE
+    # alone (what git exports to a pre-commit hook), and asserts that victim's configuration and
+    # index untouched AND the nested run green. The nested run skips this section, or it would
+    # never end.
+    #
+    # They START here and are judged last, so all three passes overlap, each nested one against a
+    # victim of its own so neither can be blamed for the other's write: run one after the other
+    # the passes took longer than this test's TIMEOUT on the ARM64 leg. Each is started
+    # as `env ... bash`, a process from the first instruction, so no subshell of this one exists
+    # to inherit its EXIT trap -- which is the scratch tree's removal.
+    if [ -z "${PACE_SCRATCH_GIT_SELFTEST_NESTED:-}" ]; then
+        # @param 1 what is exported, as NAME  @param 2 the victim  @param 3 the value, under it
+        # Sets `nestedPid`, in THIS shell: a pid printed through `$( )` would name a child of
+        # that subshell, which this shell cannot `wait` for.
+        StartNested() {
+            local name="$1" victim="$2" value="$3"
+            mkdir -p "$victim"
+            scratch_git init -q "$victim"
+            cat "$victim/.git/config" > "$victim.config-before"
+            env "${name}=${victim}/${value}" PACE_SCRATCH_GIT_SELFTEST_NESTED=1 \
+                bash "$me" --self-test --cmake "$SelfTestCmake" --git "$SelfTestGit" > "$victim.out" 2>&1 &
+            nestedPid="$!"
+        }
+
+        StartNested GIT_DIR "$scratch/victim2" .git
+        gitDirPid="$nestedPid"
+        StartNested GIT_INDEX_FILE "$scratch/victim3" .git/index
+        indexFilePid="$nestedPid"
+    fi
+
     # ---- the scan's verdicts, over staged trees -----------------------------
     # This script is NOT staged: its fixtures below build the refused shape at run time, and
     # the REAL script is run against the staged tree through the root override.
@@ -142,13 +176,18 @@ if [ "${1:-}" = "--self-test" ]; then
     }
 
     # @param 1 what is being staged  @param 2 want-pass|want-fail|want-refuse
+    # @param 3 a phrase the run must print, where the exit status alone does not say WHICH answer
     Case() {
-        local what="$1" want="$2" out got=0
+        local what="$1" want="$2" phrase="${3:-}" out got=0
         selfTestCases=$((selfTestCases + 1))
         scratch_git -C "$scratch/tree" add -A -f >/dev/null 2>&1
         out="$(PACE_SCRATCH_GIT_ROOT="$scratch/tree" \
                PACE_SCRATCH_GIT_EXEMPTIONS="$scratch/tree/exemptions.txt" \
                bash "$me" 2>&1)" || got=$?
+        case "$out" in
+            *"$phrase"*) ;;
+            *) Miss "($want, exit $got) $what -- its output never said '$phrase'" "$out"; return ;;
+        esac
         case "$want" in
             want-pass)   [ "$got" -eq 0 ] && { Pass "($want) $what"; return; } ;;
             want-fail)   [ "$got" -eq 1 ] && { Pass "($want) $what"; return; } ;;
@@ -194,6 +233,16 @@ if [ "${1:-}" = "--self-test" ]; then
     Plant scripts/pasted.sh 'if env -u GIT_DIR %s -C "$tp" init -q; then :; fi' git
     Case "a hand-pasted 'env -u GIT_DIR git init' is REFUSED, not credited as a scrub" want-fail
 
+    # One grep answers for every file, so which file a site belongs to is this script's own
+    # reading of that answer: two sites in one file, one in another, and a comment in between.
+    Stage
+    Plant scripts/first.sh '%s init -q a' git
+    Plant scripts/first.sh '    # once: cd there && %s init -q d' git
+    Plant scripts/first.sh '%s init -q b' git
+    Plant scripts/second.sh '%s init -q c' git
+    Case "sites in several files are counted per file, and the comment between them is not" want-fail \
+        "3 unscrubbed git write(s) in 2 file(s)"
+
     # The exemption mechanism, over a planted site, and its stale direction.
     Stage
     Plant scripts/release.sh '%s tag -a "$version" -m "$version"' git
@@ -205,8 +254,10 @@ if [ "${1:-}" = "--self-test" ]; then
     Case "an exemption row that matches nothing is REFUSED as stale" want-fail
 
     # ---- the must-NOT-catch half: each a NEAR MISS of the shape -------------
+    # Behind a `&&`, so the line matches the pattern and only being a comment clears it. Written as
+    # plain prose it matched nothing, and this case passed with comment-stripping switched off.
     Stage
-    Plant scripts/documented.sh '# a bare %s init here wrote the shared config once' git
+    Plant scripts/documented.sh '# once: cd there && %s init -q, which wrote the shared config' git
     Case "the shape inside a full-line COMMENT passes" want-pass
 
     Stage
@@ -234,6 +285,19 @@ if [ "${1:-}" = "--self-test" ]; then
     Stage
     rm -rf "$scratch/tree/.git"
     Case "a tree git cannot read is REFUSED, never walked instead" want-refuse
+
+    # A scan that could not finish has cleared nothing, and it is ONE process now, so its failure
+    # would clear every file at once. The stand-in fails that grep alone, known by its flags, and
+    # hands every other one to the real thing. An exported FUNCTION, so no stub is staged.
+    Stage
+    grep() {
+        case "${1:-}" in -aHnE) return 2 ;; esac
+        command grep "$@"
+    }
+    export -f grep
+    Case "a scan whose grep FAILS is REFUSED, not read as clean" want-refuse \
+        "grep exited 2 scanning the scripts"
+    unset -f grep
 
     # ---- the incident, driven ----------------------------------------------
     # A VICTIM repository standing in for the one an exported GIT_DIR named that day, and a
@@ -300,6 +364,9 @@ if [ "${1:-}" = "--self-test" ]; then
     # still see the exported GIT_DIR and answer about the victim, which fails them loudly and
     # damages nothing. What is asserted is the victim -- and, first, that the self-test RAN to
     # the line naming itself, because one that never started leaves the victim untouched too.
+    #
+    # In the outermost run only. Each exports the pair for itself and runs a script of its own, so
+    # a nested run would repeat them to the same answer, and they were half of what one cost.
     # @param 1 what ran  @param 2 the phrase its run must print  @param 3 its output
     DrivenUntouched() {
         if ! grep -Fq -- "$2" <<< "$3"; then
@@ -309,26 +376,28 @@ if [ "${1:-}" = "--self-test" ]; then
         VictimUntouched "$1"
     }
 
-    selfTestCases=$((selfTestCases + 1)); ResetVictim
-    drivenOut="$( export GIT_DIR="$victim/.git" GIT_WORK_TREE="$elsewhere"
-                  bash "${realRoot}/scripts/check-workflow-walk-sole.sh" --self-test 2>&1 )"
-    DrivenUntouched "check-workflow-walk-sole.sh --self-test (bash, scratch_git)" \
-        "check-workflow-walk-sole --self-test: " "$drivenOut"
-
-    # `-f` as well as `-x`: a bare `cmake` names this repository's `cmake/` DIRECTORY when run
-    # from its root, and a directory is `-x`.
-    selfTestCases=$((selfTestCases + 1)); ResetVictim
-    if ! command -v "$SelfTestCmake" >/dev/null 2>&1 \
-        && ! { [ -f "$SelfTestCmake" ] && [ -x "$SelfTestCmake" ]; }; then
-        Miss "no cmake at '$SelfTestCmake', so the cmake -P half was NOT exercised -- pass --cmake <path>"
-    else
-        mkdir -p "$scratch/crypto-seam"
+    if [ -z "${PACE_SCRATCH_GIT_SELFTEST_NESTED:-}" ]; then
+        selfTestCases=$((selfTestCases + 1)); ResetVictim
         drivenOut="$( export GIT_DIR="$victim/.git" GIT_WORK_TREE="$elsewhere"
-                      "$SelfTestCmake" "-DPACE_SOURCE_DIR=${realRoot}" "-DGIT_EXECUTABLE=${SelfTestGit}" \
-                          "-DPACE_SCRATCH_DIR=$scratch/crypto-seam" \
-                          -P "${realRoot}/scripts/check-crypto-seam-selftest.cmake" 2>&1 )"
-        DrivenUntouched "check-crypto-seam-selftest.cmake (cmake -P, pace_scratch_git)" \
-            "crypto-seam-selftest: " "$drivenOut"
+                      bash "${realRoot}/scripts/check-workflow-walk-sole.sh" --self-test 2>&1 )"
+        DrivenUntouched "check-workflow-walk-sole.sh --self-test (bash, scratch_git)" \
+            "check-workflow-walk-sole --self-test: " "$drivenOut"
+
+        # `-f` as well as `-x`: a bare `cmake` names this repository's `cmake/` DIRECTORY when run
+        # from its root, and a directory is `-x`.
+        selfTestCases=$((selfTestCases + 1)); ResetVictim
+        if ! command -v "$SelfTestCmake" >/dev/null 2>&1 \
+            && ! { [ -f "$SelfTestCmake" ] && [ -x "$SelfTestCmake" ]; }; then
+            Miss "no cmake at '$SelfTestCmake', so the cmake -P half was NOT exercised -- pass --cmake <path>"
+        else
+            mkdir -p "$scratch/crypto-seam"
+            drivenOut="$( export GIT_DIR="$victim/.git" GIT_WORK_TREE="$elsewhere"
+                          "$SelfTestCmake" "-DPACE_SOURCE_DIR=${realRoot}" "-DGIT_EXECUTABLE=${SelfTestGit}" \
+                              "-DPACE_SCRATCH_DIR=$scratch/crypto-seam" \
+                              -P "${realRoot}/scripts/check-crypto-seam-selftest.cmake" 2>&1 )"
+            DrivenUntouched "check-crypto-seam-selftest.cmake (cmake -P, pace_scratch_git)" \
+                "crypto-seam-selftest: " "$drivenOut"
+        fi
     fi
 
     # ---- the list, against the git that is running --------------------------
@@ -415,34 +484,8 @@ if [ "${1:-}" = "--self-test" ]; then
         Miss "scratch_git add under an exported GIT_CONFIG_PARAMETERS staged nothing where it was asked to"
     fi
 
-    # ---- this self-test, run under the environment it guards against ---------
-    # The rows above export variables INSIDE their own subshells; nothing above asks what the
-    # self-test as a whole does when its CALLER exported one -- and its raw-git controls are
-    # exactly the unscrubbed writes it exists to refuse. So it runs itself, once with GIT_DIR
-    # exported at a second scratch victim (the incident's variable) and once with GIT_INDEX_FILE
-    # alone (what git exports to a pre-commit hook), and asserts that victim's configuration and
-    # index untouched AND the nested run green. The nested run skips this section, or it would
-    # never end.
-    #
-    # The two nested runs go IN PARALLEL, each against a victim of its own so neither can be
-    # blamed for the other's write: run one after the other they were two of this self-test's
-    # three passes, and the whole took longer than its TIMEOUT on the ARM64 leg. Each is started
-    # as `env ... bash`, a process from the first instruction, so no subshell of this one exists
-    # to inherit its EXIT trap -- which is the scratch tree's removal.
+    # ---- the two nested runs, started above and judged here -----------------
     if [ -z "${PACE_SCRATCH_GIT_SELFTEST_NESTED:-}" ]; then
-        # @param 1 what is exported, as NAME  @param 2 the victim  @param 3 the value, under it
-        # Sets `nestedPid`, in THIS shell: a pid printed through `$( )` would name a child of
-        # that subshell, which this shell cannot `wait` for.
-        StartNested() {
-            local name="$1" victim="$2" value="$3"
-            mkdir -p "$victim"
-            scratch_git init -q "$victim"
-            cat "$victim/.git/config" > "$victim.config-before"
-            env "${name}=${victim}/${value}" PACE_SCRATCH_GIT_SELFTEST_NESTED=1 \
-                bash "$me" --self-test --cmake "$SelfTestCmake" --git "$SelfTestGit" > "$victim.out" 2>&1 &
-            nestedPid="$!"
-        }
-
         # @param 1 what was exported, as NAME  @param 2 the victim  @param 3 the run's pid
         NestedUntouched() {
             local name="$1" victim2="$2" pid="$3" nestedOut nestedStatus=0 now victim2Config
@@ -467,10 +510,6 @@ if [ "${1:-}" = "--self-test" ]; then
             rm -f "$victim2/.git/index"
         }
 
-        StartNested GIT_DIR "$scratch/victim2" .git
-        gitDirPid="$nestedPid"
-        StartNested GIT_INDEX_FILE "$scratch/victim3" .git/index
-        indexFilePid="$nestedPid"
         NestedUntouched GIT_DIR "$scratch/victim2" "$gitDirPid"
         NestedUntouched GIT_INDEX_FILE "$scratch/victim3" "$indexFilePid"
     fi
@@ -508,9 +547,30 @@ Subjects() {
     printf '%s\n' "${firstParty}"
 }
 
-# The unscrubbed git writes in @p 1, as `<line>:<text>`, or nothing.
-UnscrubbedWrites() {
-    sed -e 's/^[[:space:]]*#.*$//' "$1" | grep -nE -- "${WritePattern}" || true
+# Every line of the files handed over that matches `WritePattern`, as `<path>:<line>:<text>`,
+# in the order the files arrive. ONE grep over all of them: a sed and a grep PER FILE was some
+# 700 processes, which is nothing on Linux and ran past this check's TIMEOUT on the ARM64 Windows
+# leg. A matching full-line comment is still in here; the loop below drops it. `-a`, because a
+# file grep takes for binary would answer with one unparseable line instead of its sites.
+#
+# One grep answering for the whole tree is also one grep whose failure clears the whole tree, so
+# anything above its ordinary 1 is a refusal and never "no site".
+MatchingLines() {
+    local status=0
+    # A `cd` that fails answers 1 by itself, which is grep's word for "no match".
+    ( cd "${PaceRoot}" || exit 2; grep -aHnE -e "${WritePattern}" -- "$@" ) || status=$?
+    [ "${status}" -le 1 ] && return 0
+    echo "check-scratch-git: grep exited ${status} scanning the scripts, so which of them write git" >&2
+    echo "  unscrubbed is not known. Refused rather than read as 'none does'." >&2
+    return 2
+}
+
+# Whether @p 1 is a whole line of @p 2, asked without a process.
+IsLineOf() {
+    case $'\n'"$2"$'\n' in
+        *$'\n'"$1"$'\n'*) return 0 ;;
+    esac
+    return 1
 }
 
 SubjectList="$(Subjects)" || exit 2
@@ -520,30 +580,55 @@ if [ -r "${PaceExemptions}" ]; then
     ExemptPaths="$(sed -e 's/^[[:space:]]*#.*$//' -e '/^[[:space:]]*$/d' "${PaceExemptions}" | cut -f1)"
 fi
 
-Scanned=0
+Readable=()
+while IFS= read -r subject; do
+    [ -n "${subject}" ] || continue
+    case "${subject}" in
+        *:*)
+            echo "check-scratch-git: '${subject}' has a ':' in its name, which grep's 'path:line:text' answer" >&2
+            echo "  cannot carry. Refused rather than reported under another name." >&2
+            exit 2
+            ;;
+    esac
+    [ -r "${PaceRoot}/${subject}" ] && Readable[${#Readable[@]}]="${subject}"
+done < <(printf '%s\n' "${SubjectList}")
+
+Scanned="${#Readable[@]}"
+Matches=""
+if [ "${Scanned}" -gt 0 ]; then
+    Matches="$(MatchingLines "${Readable[@]}")" || exit 2
+fi
+
 Flagged=0
 Sites=0
 ExemptUsed=""
-while IFS= read -r subject; do
-    [ -n "${subject}" ] || continue
-    path="${PaceRoot}/${subject}"
-    [ -r "${path}" ] || continue
-    Scanned=$((Scanned + 1))
-    hits="$(UnscrubbedWrites "${path}")"
-    [ -n "${hits}" ] || continue
-    if grep -Fqx -- "${subject}" <<< "${ExemptPaths}"; then
+current=""
+while IFS= read -r match; do
+    [ -n "${match}" ] || continue
+    subject="${match%%:*}"
+    hit="${match#*:}"
+    text="${hit#*:}"
+    # A full-line comment is not a call site.
+    case "${text#"${text%%[![:space:]]*}"}" in
+        '#'*) continue ;;
+    esac
+    if IsLineOf "${subject}" "${ExemptPaths}"; then
         ExemptUsed="${ExemptUsed}${subject}"$'\n'
         continue
     fi
-    Flagged=$((Flagged + 1))
-    Sites=$((Sites + $(grep -c . <<< "${hits}")))
-    Fail "${subject} runs a git WRITE that inherits the caller's GIT_DIR, GIT_WORK_TREE and the rest of scripts/lib/git-scrub-variables.txt -- under an exported GIT_DIR it writes THAT repository, not the scratch one. Spell it scratch_git (source scripts/lib/git-scrub.sh) or, in cmake -P, through pace_scratch_git (scripts/lib/CheckCommon.cmake). If this script writes the repository it was ASKED to rather than one it created, add a row to scripts/check-scratch-git-exemptions.txt saying so."
-    printf '%s\n' "${hits}" | sed 's/^/        /' >&2
-done <<< "${SubjectList}"
+    # grep answers file by file, so a new name is a new file.
+    if [ "${subject}" != "${current}" ]; then
+        current="${subject}"
+        Flagged=$((Flagged + 1))
+        Fail "${subject} runs a git WRITE that inherits the caller's GIT_DIR, GIT_WORK_TREE and the rest of scripts/lib/git-scrub-variables.txt -- under an exported GIT_DIR it writes THAT repository, not the scratch one. Spell it scratch_git (source scripts/lib/git-scrub.sh) or, in cmake -P, through pace_scratch_git (scripts/lib/CheckCommon.cmake). If this script writes the repository it was ASKED to rather than one it created, add a row to scripts/check-scratch-git-exemptions.txt saying so."
+    fi
+    Sites=$((Sites + 1))
+    printf '        %s\n' "${hit}" >&2
+done < <(printf '%s\n' "${Matches}")
 
 while IFS= read -r row; do
     [ -n "${row}" ] || continue
-    if ! grep -Fqx -- "${row}" <<< "${ExemptUsed}"; then
+    if ! IsLineOf "${row}" "${ExemptUsed}"; then
         Fail "the exemption row for '${row}' matched nothing: either the file no longer writes git unscrubbed, or it is no longer scanned. Delete the row rather than leaving it to excuse the next site at that path."
     fi
 done <<< "${ExemptPaths}"
