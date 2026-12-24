@@ -1147,3 +1147,87 @@ TEST_CASE("A path this host cannot read as text is returned verbatim and counted
              "n/a.h");
     CHECK(paths[1] == "/x/src/plain.h");
 }
+
+// --- #1828: a reported path that climbs out of a symbolic link --------------------------------------
+
+namespace
+{
+/// `/s/alias` is a link to `/s/actual/include`, and `/ext/link` one to `/s/actual/include`.
+[[nodiscard]] FakeResolver LinkedHost()
+{
+    return FakeResolver { { { "/s/alias", "/s/actual/include" }, { "/ext/link", "/s/actual/include" } } };
+}
+} // namespace
+
+TEST_CASE("A dependency that climbs out of a link is the file the link's target leads to", "[1828]")
+{
+    auto resolver = LinkedHost();
+    RootReconciler reconciler { "/s", "/s/build", resolver, {}, {}, "/s" };
+    std::vector<std::string> deps { "/s/alias/../x.h", "alias/../x.h", "/s/alias/../../y.h" };
+    reconciler.DependencyList(deps);
+    CHECK(deps == std::vector<std::string> { "/s/actual/x.h", "/s/actual/x.h", "/s/y.h" });
+    CHECK(reconciler.Source("alias/../m.cpp") == "/s/actual/m.cpp");
+}
+
+TEST_CASE("A climb that crosses no link keeps its spelling", "[1828]")
+{
+    // The control: every compiler reports its own headers through `..`, and respelling those
+    // would re-key every build. `Path` leaves the collapse to its callers.
+    auto resolver = LinkedHost();
+    RootReconciler reconciler { "/s", "/s/build", resolver, {}, {}, "/s" };
+    CHECK(reconciler.Path("/s/b/../a/x.h") == "/s/b/../a/x.h");
+    CHECK(reconciler.Path("b/../a/x.h") == "b/../a/x.h");
+    CHECK(reconciler.Path("../a..b/x.h") == "../a..b/x.h");
+    CHECK(reconciler.Path("/usr/lib/gcc/14/../../../include/x.h") == "/usr/lib/gcc/14/../../../include/x.h");
+    CHECK(reconciler.Aliases().Entries().empty());
+}
+
+TEST_CASE("A build under a linked prefix keeps its spelling when a path climbs", "[1828]")
+{
+    FakeResolver resolver { { { "/tmp", "/private/tmp" } } };
+    RootReconciler reconciler { "/tmp/s", "/tmp/s/build", resolver, {}, {}, "/tmp/s/build" };
+    CHECK(reconciler.Path("/tmp/s/b/../a/x.h") == "/tmp/s/b/../a/x.h");
+    CHECK(reconciler.Path("../a/x.h") == "../a/x.h");
+}
+
+TEST_CASE("A relative path climbing out of a linked build directory leaves from its target", "[1828]")
+{
+    // `build` is a link to a scratch disk, so `../gen/x.h` is beside the disk's directory.
+    FakeResolver resolver { { { "/s/build", "/disk/build" } } };
+    RootReconciler reconciler { "/s", "/s/build", resolver, {}, {}, "/s/build" };
+    CHECK(reconciler.Path("../gen/x.h") == "/disk/gen/x.h");
+    CHECK(reconciler.Path("gen/../x.h") == "gen/../x.h");
+}
+
+TEST_CASE("A stored depfile names the file a climb out of a link leads to", "[1828]")
+{
+    auto resolver = LinkedHost();
+    RootReconciler reconciler { "/s", "/s/build", resolver, {}, {}, "/s" };
+    CHECK(reconciler.Region("m.o: /s/m.cpp /s/alias/../x.h\n", PathCanon::Grammar::GccDepfile)
+          == "m.o: /s/m.cpp /s/actual/x.h\n");
+}
+
+TEST_CASE("A spelling outside the roots that climbs into one is recorded as an alias", "[1828]")
+{
+    // The object carries `/ext/link/../x.h`. Mapped and not recorded, it would be judged
+    // portable and served to a checkout where that path does not exist.
+    auto resolver = LinkedHost();
+    RootReconciler reconciler { "/s", "/s/build", resolver, {}, {}, "/s" };
+    CHECK(reconciler.Path("/ext/link/../x.h") == "/s/actual/x.h");
+    CHECK(reconciler.Aliases().Contains(CheckoutPart::SourceRoot, "/ext/link"));
+
+    // And one that enters the root only after the climb.
+    FakeResolver outside { { { "/ext/link", "/work/other" } } };
+    RootReconciler late { "/work/s", "/work/s/build", outside, {}, {}, "/work/s" };
+    CHECK(late.Path("/ext/link/../s/x.h") == "/work/s/x.h");
+    CHECK(late.Aliases().Contains(CheckoutPart::SourceRoot, "/ext/link/../s"));
+}
+
+TEST_CASE("A Windows layout collapses a climb by spelling, links or none", "[1828]")
+{
+    FakeResolver resolver { { { R"(C:\s\alias)", R"(C:\s\actual\include)" } } };
+    RootReconciler reconciler { R"(C:\s)", R"(C:\s\build)", resolver, {}, {}, R"(C:\s)" };
+    std::vector<std::string> deps { R"(C:\s\alias\..\x.h)" };
+    reconciler.DependencyList(deps);
+    CHECK(deps == std::vector<std::string> { R"(C:\s\x.h)" });
+}

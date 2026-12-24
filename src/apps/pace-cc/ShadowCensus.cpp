@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "PhysicalJoin.hpp"
 #include "ShadowCensus.hpp"
 
 #include <Pace/Platform/NarrowText.hpp>
@@ -93,23 +94,6 @@ namespace
         return slash == std::string_view::npos ? std::string_view {} : folded.substr(0, slash);
     }
 
-    /// The directory holding a folded absolute path, `/` being its own.
-    [[nodiscard]] std::string DirectoryAbove(std::string_view folded)
-    {
-        auto const parent = ParentOf(folded);
-        return std::string { parent.empty() ? std::string_view { "/" } : parent };
-    }
-
-    /// `directory/name`, where @p directory may be `/` itself.
-    [[nodiscard]] std::string Under(std::string_view directory, std::string_view name)
-    {
-        std::string path { directory };
-        if (!path.ends_with('/'))
-            path += '/';
-        path += name;
-        return path;
-    }
-
     /// Answers "could a compiler open this path" from directory listings, listing each directory
     /// once and following a link only when a candidate goes through it.
     class ListingCache
@@ -139,31 +123,17 @@ namespace
             return kind == EntryKind::File;
         }
 
-        /// The path `directory/tail` names on a POSIX filesystem, which follows a link before it
-        /// climbs out of it.
+        /// `Cc::JoinPhysically` over this listing.
         /// @param directory An absolute directory, without `..`.
         /// @param tail      A `/`-separated relative path.
-        /// @return The path without `.` or `..`, or nothing when it climbs out of something that is
-        ///         not a directory, where the filesystem finds nothing either.
+        /// @return The path, or nothing when it climbs out of something that is not a directory,
+        ///         where the filesystem finds nothing either.
         [[nodiscard]] std::optional<std::string> JoinedPhysically(std::string_view directory, std::string_view tail)
         {
-            std::string current { directory };
-            for (auto const piece: tail | std::views::split('/'))
-            {
-                std::string_view const component { piece.begin(), piece.end() };
-                if (component.empty() || component == ".")
-                    continue;
-                if (component != "..")
-                {
-                    current = Under(current, component);
-                    continue;
-                }
-                auto above = PhysicallyAbove(current);
-                if (!above.has_value())
-                    return std::nullopt;
-                current = *std::move(above);
-            }
-            return current;
+            auto joined = JoinPhysically(directory, tail, [this](std::string const& path) { return Resolved(path); });
+            if (!joined.has_value())
+                return std::nullopt;
+            return std::move(joined->path);
         }
 
       private:
@@ -182,18 +152,6 @@ namespace
             if (found->second == EntryKind::Unfollowed)
                 found->second = _listing.KindOf(Under(directory, name));
             return found->second;
-        }
-
-        /// The directory `directory/..` is: spelled as @p directory is where that names the same
-        /// one, and by its resolved path where a link was crossed.
-        [[nodiscard]] std::optional<std::string> PhysicallyAbove(std::string const& directory)
-        {
-            auto const& resolved = Resolved(directory);
-            if (!resolved.has_value())
-                return std::nullopt;
-            auto physical = DirectoryAbove(*resolved);
-            auto spelled = DirectoryAbove(directory);
-            return Resolved(spelled) == physical ? std::move(spelled) : std::move(physical);
         }
 
         [[nodiscard]] std::optional<std::string> const& Resolved(std::string const& directory)

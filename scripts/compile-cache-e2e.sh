@@ -984,6 +984,44 @@ SRC
     echo "#pragma once" > "${linkdir}/actual/climbed.hpp"
     linked_probe climbing "alias/../climbed.hpp" present "MISS"
     echo "   a link to nothing and a climb out of a link are both looked up as the compiler does"
+
+    # A header the compiler DID open through `link/..` (#1828). Collapsed by spelling it names
+    # src/read.hpp, which exists here and is not what was read: hashing that one validated the
+    # manifest across an edit to the real header, and the replayed depfile named it too.
+    echo "== linked headers: an edit to one read through a link re-compiles =="
+    echo '#define V "one"' > "${linkdir}/actual/read.hpp"
+    echo '#define V "decoy"' > "${linkdir}/src/read.hpp"
+    cat > "${linkdir}/src/read.cpp" <<'SRC'
+#include "alias/../read.hpp"
+extern char const mark[] = "MARK-read-" V "-END";
+SRC
+    # Compile it spelled $1 (absolute or relative), requiring $2 in the object, $3 in the log and
+    # -- where the source is relative -- a depfile naming a path that leads to the real header.
+    linked_header() {
+        local spelling="$1" want="$2" expect="$3"
+        local log="${workdir}/linked-header.log" prefix="${linkdir}/" named
+        [[ "$spelling" == absolute ]] || prefix=""
+        rm -f "${linkdir}/build/read.o" "${linkdir}/build/read.d"
+        ( cd "$linkdir" && "$rel_launcher" "$rel_compiler" -std=c++23 -MD -MF "${prefix}build/read.d" \
+            -c "${prefix}src/read.cpp" -o "${prefix}build/read.o" ) 2> "$log" \
+            || { cat "$log"; fail "linked header (${spelling}): the compile returned non-zero"; }
+        grep -qF "$expect" "$log" \
+            || { cat "$log"; fail "linked header (${spelling}): the launcher did not say '${expect}'"; }
+        grep -qa "MARK-read-${want}-END" "${linkdir}/build/read.o" \
+            || { cat "$log"; fail "linked header (${spelling}): the object was not built from '${want}'"; }
+        named="$(tr -s ' \\\n' '\n' < "${linkdir}/build/read.d" | grep 'read\.hpp$')" \
+            || fail "linked header (${spelling}): the depfile names no read.hpp"
+        ( cd "$linkdir" && [[ "$named" -ef "actual/read.hpp" ]] ) \
+            || fail "linked header (${spelling}): the depfile names ${named}, which is not the header that was read"
+    }
+    for spelling in absolute relative; do
+        echo '#define V "one"' > "${linkdir}/actual/read.hpp"
+        linked_header "$spelling" one "pace-cc: "
+        linked_header "$spelling" one "direct mode: the manifest validated"
+        echo "#define V \"${spelling}\"" > "${linkdir}/actual/read.hpp"
+        linked_header "$spelling" "$spelling" "MISS"
+    done
+    echo "   the header behind the link is the one hashed, and the one the depfile names"
 fi
 
 # --- 8: the cache is never load-bearing -------------------------------------

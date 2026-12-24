@@ -1205,7 +1205,12 @@ std::string ComputeManifestKey(std::string_view canonicalSource,
     // v14 moved alone (#1792): a v13 census counted a link to nothing as a header that is there
     // and resolved a `..` after a link by spelling, so one recorded over either matches the
     // census this build takes AFTER the header appeared. `objkey` does not move.
-    KeyDigest digest { "manifest-v14" };
+    //
+    // v15 moved alone (#1828): a v14 manifest could name a header reached through `link/..` by
+    // the path its spelling collapses to and hash the file there, so it validated across an edit
+    // to the one the compiler read. `objkey` does not move: the dependency paths it hashes do,
+    // for exactly the compiles this changes.
+    KeyDigest digest { "manifest-v15" };
     digest.Field(toolchainStamp);
     digest.Field(canonicalSource);
     for (auto const& arg: relativizedArgs)
