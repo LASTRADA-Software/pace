@@ -266,13 +266,24 @@ src/CowTree/Tree.hpp"
         # cmake/Deps.cmake's `Bar`. Two LEGITIMATE calls with a `)` before their NAME -- in a trailing
         # comment, in a quoted string -- must be derived, not refused; a LOWERCASE command must be
         # derived, not dropped (CMake command names are case-insensitive).
+        #
+        # `ReadShape` hands the reader the selection the case above made for real, once, instead of
+        # asking git and the third-party roots again per shape: those were half of what this
+        # self-test cost, and it ran to its TIMEOUT on the ARM64 Windows leg. The cases about the
+        # selection itself call `header_filter_declared_packages` directly.
+        shapeFiles="$(first_party_paths "$tree" "$(git -C "$tree" ls-files -- '*.cmake' '*CMakeLists.txt')")" || shapeFiles=""
+        ReadShape() { # call in a subshell: it shadows git and the selection
+            git() { printf 'CMakeLists.txt\n'; }
+            first_party_paths() { printf '%s\n' "$shapeFiles"; }
+            header_filter_declared_packages "$tree"
+        }
         # The status is CAPTURED, never left to `set -e`: a refusal here is the defect being
         # asked about, and ending the self-test on it would report no verdict at all.
         DerivedFrom() { # name, CMakeLists.txt content (printf format), wanted packages
             cases=$((cases + 1))
             printf "$2" > "$tree/CMakeLists.txt"
-            got="$(header_filter_declared_packages "$tree" 2>&1)" && status=0 || status=$?
-            got="$(printf '%s\n' "$got" | tr '\n' ' ')"
+            got="$(ReadShape 2>&1)" && status=0 || status=$?
+            got="${got//$'\n'/ } "
             if [[ "$status" == 0 && "$got" == "$3" ]]; then
                 echo "   ok   $1"
             else
@@ -351,7 +362,7 @@ src/CowTree/Tree.hpp"
         RefusedAsDynamic() { # name, CMakeLists.txt content (printf format), wanted file:line
             cases=$((cases + 1))
             printf "$2" > "$tree/CMakeLists.txt"
-            got="$(header_filter_declared_packages "$tree" 2>&1 >/dev/null)" && status=0 || status=$?
+            got="$(ReadShape 2>&1 >/dev/null)" && status=0 || status=$?
             if [[ "$status" == 2 && "$got" == *"cannot be derived statically: $3 "* && "$got" != *"shorthand"* ]]; then
                 echo "   ok   $1"
             else
@@ -371,7 +382,7 @@ src/CowTree/Tree.hpp"
         RefusedAsMalformed() { # name, CMakeLists.txt content (printf format), wanted "file:line (token)"
             cases=$((cases + 1))
             printf "$2" > "$tree/CMakeLists.txt"
-            got="$(header_filter_declared_packages "$tree" 2>&1 >/dev/null)" && status=0 || status=$?
+            got="$(ReadShape 2>&1 >/dev/null)" && status=0 || status=$?
             if [[ "$status" == 2 && "$got" == *"not a plain package name"*"$3"* ]]; then
                 echo "   ok   $1"
             else
