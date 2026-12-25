@@ -27,11 +27,14 @@
 
 cmake_minimum_required(VERSION 3.28)
 
-# Seconds a query may take here, and how long a HELD query holds. The bound is a few seconds
-# rather than one because every answer costs a CMake start-up on a loaded host, and an
-# all-answer case must never time out by accident; the hold outlasts it with margin.
-set(timeoutSeconds 4)
-set(holdSeconds 8)
+# Seconds a query may take here, and how long a HELD query holds. Every answer costs three
+# process start-ups on a loaded host, and a query nobody holds must never time out by accident:
+# 4 s did, on the ARM64 Windows leg. A case that holds one waits the bound out, so it gets a few
+# seconds and the hold outlasts it with margin; a case that holds none never waits for it, so its
+# bound is as long as a hang is worth.
+set(heldTimeoutSeconds 8)
+set(holdSeconds 16)
+set(answerTimeoutSeconds 60)
 
 # ---- the stub: one git invocation ----------------------------------------------------------
 if(PACE_ROLE STREQUAL "stub")
@@ -108,7 +111,7 @@ endif()
 
 # ---- the driver: one version resolution ----------------------------------------------------
 if(PACE_ROLE STREQUAL "driver")
-    set(PaceGitTimeoutSeconds ${timeoutSeconds})
+    set(PaceGitTimeoutSeconds ${PACE_BOUND})
     include("${PACE_SOURCE_DIR}/cmake/Version.cmake")
     GetVersionInformation(PACE_VERSION PACE_VERSION_STRING)
     message("RESOLVED triple=${PACE_VERSION} string=${PACE_VERSION_STRING}")
@@ -188,12 +191,16 @@ function(pace_case label hold environment exact wantTriple wantString wantSeveri
     endif()
     file(REMOVE "${log}")
     set(stubEnvironment "PACE_STUB_HOLD=${hold}")
+    set(bound ${heldTimeoutSeconds})
+    if(hold STREQUAL "none")
+        set(bound ${answerTimeoutSeconds})
+    endif()
     if(NOT environment STREQUAL "none")
         list(APPEND stubEnvironment ${environment})
     endif()
     execute_process(
         COMMAND "${CMAKE_COMMAND}" -E env ${stubEnvironment}
-                "${CMAKE_COMMAND}" -DPACE_ROLE=driver "-DPACE_SOURCE_DIR=${sourceDir}"
+                "${CMAKE_COMMAND}" -DPACE_ROLE=driver "-DPACE_BOUND=${bound}" "-DPACE_SOURCE_DIR=${sourceDir}"
                 "-DGIT_EXECUTABLE=${git}" "-DPACE_REQUIRE_EXACT_VERSION=${exact}" -P "${self}"
         WORKING_DIRECTORY "${PACE_SCRATCH_DIR}"
         OUTPUT_VARIABLE out ERROR_VARIABLE err RESULT_VARIABLE status)
