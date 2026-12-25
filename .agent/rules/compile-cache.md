@@ -2844,6 +2844,21 @@ zero exit code, and stays that way, because a direct hit never re-records. Batch
   compiler's own headers, which are not recorded. The control that makes its test mean anything
   is the unchanged rebuild that must still direct-hit: a launcher refusing every file that names
   `__has_include` passes every other case.
+- **A candidate is present when a compiler could OPEN it, never because a listing names it**
+  (#1792, `manifest-v15`). A link to nothing has a name, and creating its target changes no
+  listing, so the census recorded the header as there and matched after it appeared: links are
+  followed, a directory is not a header, and only a link a candidate goes through costs a system
+  call. A `..` is resolved as the LAYOUT's filesystem does -- POSIX follows the link first
+  (`alias/../x.h` is beside the directory `alias` points at), Win32 collapses the spelling first
+  -- so one lexical join is right on one platform and watches the wrong file on the other. A
+  climb that crossed no link keeps the build's spelling, or a checkout under macOS's `/tmp`
+  would record candidates by absolute path and share no manifest.
+- **And so is a header the compiler DID read through `link/..`** (#1828, `manifest-v15`). Every
+  consumer of a reported path collapses `..` by spelling, so the climb is followed once, BEFORE any
+  of them, in `RootReconciler::Climbed` -- the funnel the dependency list, the stored depfile and
+  the source all pass. The file at the collapsed path has to EXIST for the defect to serve
+  anything, so a test without that decoy passes on the broken launcher. A spelling outside the
+  roots that climbs into one is an ALIAS the root scan must learn, as any other mapping is.
 - **The KEY has the same blind spot for what a FLAG names**, and the answer there is a refusal
   by table rather than a hash (#1688, #1689, #1691, #1692, #1700): `-march/-mcpu/-mtune=native`
   (this machine's CPU), a profile, a plugin, a specs file, `-B`, and a depfile named through
@@ -3219,8 +3234,6 @@ nobody can account for.
 
 <!-- agent-tripwire: none: deferred work, tracked as GitHub issues; AGENT.md tripwires rules, not residuals -->
 
-- **[#1792](https://github.com/LASTRADA-Software/pace/issues/1792)** — the shadow and probe census checks a candidate by NAME in a listing and resolves `..` by
-  spelling, so a dangling link counts as present and a `..` after a link names the wrong file.
 - **[#1819](https://github.com/LASTRADA-Software/pace/issues/1819)** — a line carrying `cl`'s `/pathmap:` or a clang-cl `/clang:` prefix map is keyed
   portably but never dispatched: no MSVC-family worker maps the paths it records itself.
 - **[#1699](https://github.com/LASTRADA-Software/pace/issues/1699)** — `PathCanon`'s comparison case-folds on POSIX layouts, and a prefix-map head's trailing separator
