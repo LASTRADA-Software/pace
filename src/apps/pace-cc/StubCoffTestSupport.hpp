@@ -164,6 +164,29 @@ inline constexpr std::uint32_t StubRelocationOverflow = 0x01000000;
     return std::string { AsStringView(bytes) };
 }
 
+/// A section name field as clang spells one whose string-table offset no longer fits seven
+/// decimal digits: `//`, then six base-64 digits, most significant first.
+/// @param offset The string-table offset.
+/// @return The eight characters.
+[[nodiscard]] inline std::string StubBase64NameField(std::uint64_t offset)
+{
+    constexpr std::string_view Digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string field(8, '/');
+    for (auto const digit: std::views::iota(std::size_t { 0 }, std::size_t { 6 }))
+    {
+        field[7 - digit] = Digits[offset % 64];
+        offset /= 64;
+    }
+    return field;
+}
+
+/// How a stub spells the string-table offset of a section name longer than eight characters.
+enum class StubLongName : std::uint8_t
+{
+    Decimal, ///< `/4`: what a compiler writes while the offset fits seven digits.
+    Base64,  ///< `//AAAAAE`: what clang writes past that (`StubBase64NameField`).
+};
+
 /// Build a structurally valid COFF object with relocations and a symbol table.
 ///
 /// Each section's data, then its relocations, in table order; then the symbol records;
@@ -173,12 +196,16 @@ inline constexpr std::uint32_t StubRelocationOverflow = 0x01000000;
 /// @param timestamp What to put in `TimeDateStamp`.
 /// @param layout Which header layout to write.
 /// @param version The `/bigobj` version field; ignored for the standard layout.
+/// @param longName How a long section name's offset is spelled.
+/// @param namesPadding NUL bytes the string table holds before the first long name.
 /// @return The image.
 [[nodiscard]] inline std::vector<std::byte> BuildCoffDetailed(std::vector<StubCoffSection> const& sections,
                                                               std::vector<std::string> const& symbols,
                                                               std::uint32_t timestamp,
                                                               StubLayout layout = StubLayout::Standard,
-                                                              std::uint16_t version = 2)
+                                                              std::uint16_t version = 2,
+                                                              StubLongName longName = StubLongName::Decimal,
+                                                              std::size_t namesPadding = 0)
 {
     auto const big = layout == StubLayout::BigObj;
     auto const tableAt = StubHeaderSize(layout);
@@ -198,7 +225,7 @@ inline constexpr std::uint32_t StubRelocationOverflow = 0x01000000;
     // A name longer than the eight-byte field is spelled `/<offset>` into the string
     // table, the way a compiler writes `.debug_info` -- so a reader that does not
     // resolve it sees `/4` and cannot tell a debug section from program data.
-    std::string longNames;
+    std::string longNames(namesPadding, '\0');
     std::vector<std::string> fieldNames;
     for (auto const& section: sections)
     {
@@ -207,7 +234,8 @@ inline constexpr std::uint32_t StubRelocationOverflow = 0x01000000;
             fieldNames.push_back(section.name);
             continue;
         }
-        fieldNames.push_back("/" + std::to_string(4 + longNames.size()));
+        auto const offset = 4 + longNames.size();
+        fieldNames.push_back(longName == StubLongName::Base64 ? StubBase64NameField(offset) : "/" + std::to_string(offset));
         longNames += section.name;
         longNames.push_back('\0');
     }

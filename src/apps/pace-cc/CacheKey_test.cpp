@@ -435,7 +435,7 @@ TEST_CASE("ComputeKey's value is pinned, so changing the construction is deliber
     // to disagree about what was hashed, and the retirement check would go vacuous
     // in the one edit it exists to catch.
     auto const key = ComputeKey(inputs);
-    CHECK(key == "0fc3b62f1f1ddc380c8517b715d4f018");
+    CHECK(key == "c4af28e014025b81400ec1164b812f98");
 
     // What the vector alone cannot say: that the tag has not been put BACK. See
     // Generation -- reverting the tag and re-pasting the vector is one edit
@@ -454,6 +454,8 @@ TEST_CASE("ComputeKey's value is pinned, so changing the construction is deliber
         // The v9 -> v10 bump (the line structure) moved what `preprocessed` holds, not how it is
         // folded, so this is the outgoing vector.
         { .key = "objkey-v9", .digest = "ccb841c6012c541ddf44ebaefe48132b" },
+        // The v10 -> v11 bump (root-bound objects stored as portable) changed nothing but the tag.
+        { .key = "objkey-v10", .digest = "0fc3b62f1f1ddc380c8517b715d4f018" },
     });
     RequireNoRetiredDigest<std::string_view>(key, Retired);
 }

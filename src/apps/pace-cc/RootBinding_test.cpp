@@ -816,6 +816,86 @@ TEST_CASE("A format the walk cannot lay out is scanned whole", "[launcher][rootb
     CHECK(ScanForRoots(bytesOf("an object of some format naming nothing"), roots).binding == RootBinding::Portable);
 }
 
+TEST_CASE("A format the walk cannot lay out is bound where it names a section nobody can read",
+          "[launcher][rootbinding][1797]")
+{
+    // A wasm object opens with `\0asm`, which no walk here lays out, and clang writes a
+    // coverage map into it as a zlib stream under `__llvm_covmap`: the root is nowhere in
+    // plain bytes, and the section's NAME is.
+    auto const roots = RootsOf("/home/ci/checkout-a");
+    auto const wasm = [](std::string_view sections) {
+        std::vector<std::byte> image { std::byte { 0 }, std::byte { 'a' }, std::byte { 's' }, std::byte { 'm' } };
+        std::ranges::transform(sections, std::back_inserter(image), [](char c) { return static_cast<std::byte>(c); });
+        return image;
+    };
+    // Each alone, for a reader that knew only one of them would pass on the pair.
+    for (std::string_view const name: { "__llvm_covmap", "__llvm_covfun", ".llvmbc", ".lcovmap$M", ".gnu.lto_.decls" })
+    {
+        INFO(name);
+        auto const scan = ScanForRoots(wasm(name), roots);
+        CHECK(scan.binding == RootBinding::Bound);
+        CHECK(scan.evidence.contains("cannot read"));
+    }
+    // Mach-O holds a section's segment and its name in two fields, so the `segment,section`
+    // spelling a walk reports never occurs in raw bytes; the segment does.
+    CHECK(ScanForRoots(wasm(std::string_view { "__llvm_x\0__LLVM_COV\0", 20 }), roots).binding == RootBinding::Bound);
+    // The controls: an uninstrumented object, and an instrumented one with no coverage map,
+    // whose counters and names carry no path.
+    CHECK(ScanForRoots(wasm("linking reloc.CODE"), roots).binding == RootBinding::Portable);
+    CHECK(ScanForRoots(wasm("__llvm_prf_cnts __llvm_prf_names"), roots).binding == RootBinding::Portable);
+
+    // Unreadable means bound to EVERY part, as it does where the walk found the section.
+    CHECK(ScanCheckout(wasm("__llvm_covmap"), CheckoutAt(RootA)).parts == CheckoutParts::All());
+
+    // The verifier's witness reads debug records and has never treated an unreadable section
+    // as an answer, so the name changes nothing for it.
+    auto const checkout = CheckoutAt(RootA);
+    CHECK_FALSE(DebugRecordsNameCheckout(wasm("__llvm_covmap"), checkout));
+    CHECK(DebugRecordsNameCheckout(wasm("__llvm_covmap " + checkout.exported.buildTree + "/tu.o"), checkout));
+}
+
+TEST_CASE("A COFF coverage map under a base-64 name is bound", "[launcher][rootbinding][1797]")
+{
+    auto const roots = RootsOf("/home/ci/checkout-a");
+    for (auto const* name: { ".lcovmap$M", ".lcovfun$M" })
+    {
+        INFO(name);
+        auto const image = BuildCoffDetailed(
+            { { .name = name, .data = "map", .relocations = {} } }, {}, 1000, StubLayout::Standard, 2, StubLongName::Base64);
+        auto const scan = ScanForRoots(image, roots);
+        CHECK(scan.binding == RootBinding::Bound);
+        CHECK(scan.evidence.contains(name));
+    }
+}
+
+TEST_CASE("A root gcc mangled into a .gcda name is found", "[launcher][rootbinding][1799]")
+{
+    // Under `-fprofile-dir` gcc flattens the directory it will write counters for into one
+    // file name: `/` becomes `#`, and on Windows the drive's `:` becomes `~` (gcov-io.cc,
+    // `mangle_path`).
+    struct Row
+    {
+        std::string_view root;
+        std::string_view data;
+        RootBinding expected;
+    };
+    for (auto const& row: std::to_array<Row>({
+             { .root = "/home/ci/co/build-a", .data = "X/#home#ci#co#build-a#p.gcda", .expected = RootBinding::Bound },
+             { .root = R"(C:\work\co\build-a)", .data = "X/C~#work#co#build-a#p.gcda", .expected = RootBinding::Bound },
+             // A root that itself holds either character is still found as spelled.
+             { .root = "/home/ci/c#1/b~a", .data = "/home/ci/c#1/b~a/p.gcda", .expected = RootBinding::Bound },
+             { .root = "/home/ci/c#1/b~a", .data = "X/#home#ci#c#1#b~a#p.gcda", .expected = RootBinding::Bound },
+             // The controls: another build directory's name, and no directory at all.
+             { .root = "/home/ci/co/build-a", .data = "X/#home#ci#co#build-b#p.gcda", .expected = RootBinding::Portable },
+             { .root = "/home/ci/co/build-a", .data = "issue #1799 ~ p.gcda", .expected = RootBinding::Portable },
+         }))
+    {
+        INFO(row.root << " in " << row.data);
+        auto const image = BuildElf({ { .name = ".rodata", .data = std::string { row.data }, .flags = 0x2 } });
+        CHECK(ScanForRoots(image, RootsOf(std::string { row.root })).binding == row.expected);
+    }
+}
+
 TEST_CASE("A root-bound key folds the named parts and nothing else changes it", "[launcher][rootbinding]")
 {
     constexpr std::string_view Portable = "0123456789abcdef0123456789abcdef";
@@ -1435,6 +1515,45 @@ TEST_CASE("A real clang-cl coverage object is bound by its coverage map", "[laun
     CheckCoverageObject(CompilerFamily { .candidates = { "clang-cl.exe" }, .argv = &CoverageMsvcArgv },
                         CompilerFamily { .candidates = {}, .argv = &MsvcArgv },
                         "root-binding-coverage-msvc");
+}
+
+namespace
+{
+
+/// `<driver> -fprofile-arcs -fprofile-dir=X`, which is what mangles a directory into the
+/// object: the object's own, since these cases name it absolutely.
+[[nodiscard]] std::vector<std::string> ProfileDirArgv(std::string const& driver,
+                                                      std::filesystem::path const& source,
+                                                      std::filesystem::path const& object,
+                                                      bool debugInfo)
+{
+    auto argv = GnuArgv(driver, source, object, debugInfo);
+    argv.insert(argv.begin() + 1, { "-fprofile-arcs", "-fprofile-dir=X" });
+    return argv;
+}
+
+} // namespace
+
+TEST_CASE("A real -fprofile-dir object is bound to the directory its counters name", "[launcher][rootbinding][gnu][1799]")
+{
+    Testing::ScratchDirectory const scratch { "root-binding-profile-dir" };
+    auto const runner = MakeProcessRunner();
+    CompilerFamily const family { .candidates = { "g++", "c++" }, .argv = &ProfileDirArgv };
+    auto const found = FindWorkingDriver(*runner, family, scratch.Path());
+    if (!found.has_value())
+        SKIP("no GNU driver on this host can compile with -fprofile-arcs");
+    REQUIRE(found.has_value());
+    auto const& driver = Testing::Unwrap(found);
+    INFO("driver: " << driver);
+
+    auto const profiled = CompileAndScan(*runner, family, driver, scratch.Path() / "checkout-a", PathFreeSource, false);
+    INFO("evidence: " << profiled.evidence);
+    CHECK(profiled.binding == RootBinding::Bound);
+
+    CompilerFamily const plain { .candidates = {}, .argv = &GnuArgv };
+    auto const control = CompileAndScan(*runner, plain, driver, scratch.Path() / "checkout-b", PathFreeSource, false);
+    INFO("control evidence: " << control.evidence);
+    CHECK(control.binding == RootBinding::Portable);
 }
 
 TEST_CASE("A worker-shaped compile of a client's preprocessed text is bound to the client", "[launcher][rootbinding][msvc]")

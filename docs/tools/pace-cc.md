@@ -149,6 +149,10 @@ Nor is a compile that reads a file the key cannot see: a profile
 or the depfile, so a changed profile would otherwise be answered with the object
 built from the old one.
 
+Nor is a gcc compile with `-fprofile-prefix-path=`. Under `-fprofile-dir` it leaves
+part of the build directory in the object, cut short so that the launcher cannot
+recognise it, and a second build directory would be handed the first one's object.
+
 Nor is a compile that reads a C++ module interface (a BMI): a consumer that is
 handed one through `-fmodule-file=` or `-fprebuilt-module-path=` (clang),
 `-fmodule-mapper=`, `-fmodules` or `-fmodules-ts` (gcc, which then looks in
@@ -718,8 +722,11 @@ serves another checkout's paths: a spelling it over-recognises costs that
 translation unit its cross-checkout sharing and nothing else. Whatever cannot be
 read as bytes is always treated as bound: an LTO object, clang's coverage map
 (`-fcoverage-mapping`, which keeps the source's absolute path in a compressed
-stream), and any compressed section. A `?` where a root has a character the
-compiler's code page cannot hold (`cl` without `/utf-8`) is matched too.
+stream), and any compressed section. In an object of a format the launcher cannot
+take apart, such as wasm, the name of such a section is enough. A `?` where a root has a character the
+compiler's code page cannot hold (`cl` without `/utf-8`) is matched too, and so is
+the form gcc gives a directory inside a `.gcda` name under `-fprofile-dir`
+(`X/#home#me#build#a.gcda`).
 
 ### Why the dependency paths are in the key
 
@@ -1315,7 +1322,7 @@ Two things this is **not**:
   cannot see, and `PACE_VERBOSE` says which: `-march=native` / `-mcpu=native` /
   `-mtune=native`; a profile (`-fprofile-use`, `-fprofile-sample-use`,
   `-fauto-profile`, `-fprofile-instr-use`); a plugin (`-fplugin=`,
-  `-fpass-plugin=`); a specs file; `-B`; a depfile requested through `-Wp,-MD` or
+  `-fpass-plugin=`); a specs file; `-B`; `-fprofile-prefix-path=`; a depfile requested through `-Wp,-MD` or
   by `-MD`/`-MMD` without `-MF` (CMake always passes `-MF`); a side file
   (`-gsplit-dwarf`, `-ftime-trace`, `-fstack-usage`, `-save-temps`); a gcov
   coverage compile whose notes `-fprofile-note=`, `-dumpdir` or `-dumpbase` moves;
