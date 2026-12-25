@@ -8,6 +8,7 @@
 #include <Pace/Protocol/CompileCacheWire.hpp>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #if defined(_WIN32)
     // For the exclusive open that `UnreadableFile` denies a read with. Same guard
@@ -2640,14 +2641,19 @@ struct ClangMachine
 /// @param triple The `-cc1` triple.
 /// @param header The `Target:` header's value.
 /// @param roots The search list.
+/// @param frontendExtra Further `-cc1` arguments, each with a leading space.
 /// @return The stderr text.
-[[nodiscard]] std::string ClangVerbose(std::string_view triple, std::string_view header, std::span<std::string const> roots)
+[[nodiscard]] std::string ClangVerbose(std::string_view triple,
+                                       std::string_view header,
+                                       std::span<std::string const> roots,
+                                       std::string_view frontendExtra = {})
 {
     auto text = std::format("clang version 22.1.3\nTarget: {}\nThread model: posix\n"
-                            " \"C:\\\\LLVM\\\\bin\\\\clang++.exe\" -cc1 -triple {} -E -x c++ NUL\n"
+                            " \"C:\\\\LLVM\\\\bin\\\\clang++.exe\" -cc1 -triple {} -E{} -x c++ NUL\n"
                             "#include \"...\" search starts here:\n#include <...> search starts here:\n",
                             header,
-                            triple);
+                            triple,
+                            frontendExtra);
     for (auto const& root: roots)
         text += " " + root + "\n";
     return text + "End of search list.\n";
@@ -2971,6 +2977,18 @@ struct LinuxTrees
     bool extraDevelPackage { false };                   ///< One more header under `/usr/include`.
 };
 
+/// What a Debian machine adds: headers under `/usr/include/<multiarch>`.
+struct DebianTrees
+{
+    std::string_view multiarch { "// glibc bits\n" };      ///< `<multiarch>/bits/types.h`, `libc6-dev`'s.
+    std::string_view multiarchLibstdcxx { "// config\n" }; ///< `<multiarch>/c++/16/c++config.h`, a root of its own.
+    bool extraDevPackage { false };                        ///< One more header under `<multiarch>`.
+    std::string_view frontend {
+        " -internal-isystem /usr/include/c++/16 -internal-externc-isystem /usr/include/x86_64-linux-gnu"
+        " -internal-externc-isystem /include -internal-externc-isystem /usr/include"
+    }; ///< The include options on the `-cc1` line.
+};
+
 /// A Linux clang whose `-v` list is libstdc++, its resource directory, the machine's
 /// `/usr/local/include` and `/usr/include`, and a sysroot's `usr/include` -- the last
 /// one a root nothing classifies.
@@ -3022,6 +3040,35 @@ struct LinuxTrees
     ClangProbeRunner runner { ClangVerbose(LinuxTriple, LinuxTriple, clang.roots), clang.resourceDir };
     return CachedFingerprintSerially(runner, host, clang.compiler, Clang22Banner, DriverOf(flavor), /*forceRefresh=*/true);
 }
+
+/// `LinuxClangIdentity` for a Debian machine, whose driver also lists `/usr/include/<multiarch>`
+/// and libstdc++'s root beneath it.
+/// @param machine Where it lives.
+/// @param trees What each common tree says.
+/// @param debian What the multiarch trees say, and what the driver states about them.
+/// @param flavor Which driver row identifies it.
+/// @return The identity.
+[[nodiscard]] ToolchainIdentity DebianIdentity(Pace::Testing::ScratchDirectory const& machine,
+                                               LinuxTrees const& trees,
+                                               DebianTrees const& debian,
+                                               Flavor flavor = Flavor::Clang)
+{
+    ScriptedToolchainHost host;
+    auto clang = WriteLinuxClang(machine, host, trees);
+    constexpr std::string_view relative = "usr/include/x86_64-linux-gnu";
+    auto const multiarch = (machine / std::string { relative }).generic_string();
+    machine.Write(std::string { relative } + "/bits/types.h", debian.multiarch);
+    machine.Write(std::string { relative } + "/c++/16/c++config.h", debian.multiarchLibstdcxx);
+    if (debian.extraDevPackage)
+        machine.Write(std::string { relative } + "/openssl/ssl.h", "// libssl-dev\n");
+    host.AddDirectory(multiarch).AddDirectory(multiarch + "/c++/16");
+    host.AddDirectoryLink("/usr/include/x86_64-linux-gnu", multiarch);
+    clang.roots.push_back(multiarch + "/c++/16");
+    clang.roots.push_back(multiarch);
+
+    ClangProbeRunner runner { ClangVerbose(LinuxTriple, LinuxTriple, clang.roots, debian.frontend), clang.resourceDir };
+    return CachedFingerprintSerially(runner, host, clang.compiler, Clang22Banner, DriverOf(flavor), /*forceRefresh=*/true);
+}
 } // namespace
 
 TEST_CASE("A GNU driver is identified without the machine's /usr/include and /usr/local/include",
@@ -3058,6 +3105,86 @@ TEST_CASE("A GNU driver is identified without the machine's /usr/include and /us
     REQUIRE(b.inputs.has_value());
     CHECK_FALSE(HasPath(Pace::Testing::Unwrap(b.inputs).files, "gsl.h"));
     CHECK(HasPath(Pace::Testing::Unwrap(b.inputs).files, "vector"));
+}
+
+TEST_CASE("The multiarch name is read from the driver's own frontend line", "[toolchain-probe][system-include]")
+{
+    // Captured on Ubuntu 24.04. gcc 13.3 names it outright.
+    CHECK(ParseMultiarchName("Target: x86_64-linux-gnu\n"
+                             " /usr/libexec/gcc/x86_64-linux-gnu/13/cc1plus -E -quiet -v -imultiarch x86_64-linux-gnu "
+                             "-D_GNU_SOURCE /dev/null -mtune=generic -march=x86-64\n")
+          == "x86_64-linux-gnu");
+    // Under `-m32` it is not the target's spelling, which is why it is read and not derived.
+    CHECK(ParseMultiarchName(" /usr/libexec/gcc/x86_64-linux-gnu/13/cc1 -E -imultiarch i386-linux-gnu -m32\n")
+          == "i386-linux-gnu");
+
+    // clang 18 refuses `-print-multiarch` and names the DIRECTORY, quoted, among others.
+    CHECK(ParseMultiarchName("Target: x86_64-pc-linux-gnu\n"
+                             " \"/usr/lib/llvm-18/bin/clang\" \"-cc1\" \"-triple\" \"x86_64-pc-linux-gnu\" "
+                             "\"-internal-isystem\" \"/usr/include/c++/13\" \"-internal-externc-isystem\" \"/include\" "
+                             "\"-internal-externc-isystem\" \"/usr/include/x86_64-linux-gnu\" "
+                             "\"-internal-externc-isystem\" \"/usr/include\"\n")
+          == "x86_64-linux-gnu");
+
+    // Fedora states none, and `/usr/include` itself is not one.
+    CHECK(ParseMultiarchName(" clang -cc1 -internal-externc-isystem /include -internal-externc-isystem /usr/include\n")
+              .empty());
+    CHECK(ParseMultiarchName(" /usr/libexec/gcc/x86_64-redhat-linux/16/cc1plus -E -quiet -v /dev/null\n").empty());
+    // A sysroot's directory, a C++ directory, an option with no value and a path all state none.
+    CHECK(ParseMultiarchName(" clang -cc1 -internal-externc-isystem /sysroot/usr/include/x86_64-linux-gnu\n").empty());
+    CHECK(ParseMultiarchName(" clang -cc1 -internal-isystem /usr/include/x86_64-linux-gnu\n").empty());
+    CHECK(ParseMultiarchName(" cc1 -E -imultiarch\n").empty());
+    CHECK(ParseMultiarchName(" cc1 -E -imultiarch -D_GNU_SOURCE\n").empty());
+    CHECK(ParseMultiarchName(" cc1 -E -imultiarch ../x86_64-linux-gnu\n").empty());
+}
+
+TEST_CASE("A Debian GNU driver is identified without the machine's multiarch directory",
+          "[toolchain-probe][fingerprint-tree][system-include]")
+{
+    // #1783: identical compiler packages, different `-dev` sets.
+    Pace::Testing::ScratchDirectory one { "pace-tcp-multiarch-1" };
+    Pace::Testing::ScratchDirectory two { "pace-tcp-multiarch-2" };
+    Pace::Testing::ScratchDirectory state { "pace-tcp-multiarch-state" };
+    Pace::Testing::ScopedEnv const env { StateVariable, state.Path().string() };
+
+    DebianTrees const otherDevSet { .multiarch = "// other libc6-dev\n", .extraDevPackage = true };
+    auto const flavor = GENERATE(Flavor::Clang, Flavor::Gcc);
+    auto const a = DebianIdentity(one, LinuxTrees {}, DebianTrees {}, flavor);
+    auto const b = DebianIdentity(two, LinuxTrees {}, otherDevSet, flavor);
+    REQUIRE(a.Usable());
+    REQUIRE(b.Usable());
+    CHECK(a.fingerprint == b.fingerprint);
+
+    // libstdc++'s per-architecture half is NESTED under the dropped directory and is still
+    // folded, and the stamp still watches every root.
+    REQUIRE(b.inputs.has_value());
+    CHECK(HasPath(Pace::Testing::Unwrap(b.inputs).files, "c++config.h"));
+    CHECK_FALSE(HasPath(Pace::Testing::Unwrap(b.inputs).files, "ssl.h"));
+    REQUIRE(b.evidence.has_value());
+    CHECK(Pace::Testing::Unwrap(b.evidence).roots.size() == 7);
+}
+
+TEST_CASE("Dropping the multiarch directory drops neither half of libstdc++",
+          "[toolchain-probe][fingerprint-tree][system-include]")
+{
+    Pace::Testing::ScratchDirectory base { "pace-tcp-multiarch-own-base" };
+    Pace::Testing::ScratchDirectory generic { "pace-tcp-multiarch-own-generic" };
+    Pace::Testing::ScratchDirectory config { "pace-tcp-multiarch-own-config" };
+    Pace::Testing::ScratchDirectory unnamedOne { "pace-tcp-multiarch-own-unnamed-1" };
+    Pace::Testing::ScratchDirectory unnamedTwo { "pace-tcp-multiarch-own-unnamed-2" };
+    Pace::Testing::ScratchDirectory state { "pace-tcp-multiarch-own-state" };
+    Pace::Testing::ScopedEnv const env { StateVariable, state.Path().string() };
+
+    auto const reference = DebianIdentity(base, LinuxTrees {}, DebianTrees {}).fingerprint;
+    CHECK(reference != DebianIdentity(generic, LinuxTrees { .libstdcxx = "// patched\n" }, DebianTrees {}).fingerprint);
+    CHECK(reference
+          != DebianIdentity(config, LinuxTrees {}, DebianTrees { .multiarchLibstdcxx = "// patched\n" }).fingerprint);
+
+    // A driver that names no multiarch directory keeps it folded: nothing is dropped on a
+    // guess from the path.
+    CHECK(
+        DebianIdentity(unnamedOne, LinuxTrees {}, DebianTrees { .frontend = {} }).fingerprint
+        != DebianIdentity(unnamedTwo, LinuxTrees {}, DebianTrees { .multiarch = "// other\n", .frontend = {} }).fingerprint);
 }
 
 TEST_CASE("libstdc++ and the compiler's resource directory still separate two GNU toolchains",
@@ -3101,18 +3228,18 @@ TEST_CASE("A system include root is recognised by what it resolves to", "[toolch
     host.AddDirectory("/scratch/usr/include/c++/16");
 
     // Any spelling resolving to the row's directory is the row.
-    CHECK(IsSystemIncludeRoot(host, "/usr/include"));
-    CHECK(IsSystemIncludeRoot(host, "/scratch/usr/include"));
+    CHECK(IsSystemIncludeRoot(host, "/usr/include", {}));
+    CHECK(IsSystemIncludeRoot(host, "/scratch/usr/include", {}));
 
     // libstdc++ resolves to a directory NESTED under the row's, and is not the row.
-    CHECK_FALSE(IsSystemIncludeRoot(host, "/scratch/usr/include/c++/16"));
+    CHECK_FALSE(IsSystemIncludeRoot(host, "/scratch/usr/include/c++/16", {}));
 
     // A sysroot's spelling is not, nor is a root that resolves to nothing -- and neither
     // is `/usr/local/include`, which this machine does not have: two unresolvable paths
     // must never compare equal.
-    CHECK_FALSE(IsSystemIncludeRoot(host, "/scratch/sysroot/usr/include"));
-    CHECK_FALSE(IsSystemIncludeRoot(host, "/usr/local/include"));
-    CHECK_FALSE(IsSystemIncludeRoot(host, "/nowhere"));
+    CHECK_FALSE(IsSystemIncludeRoot(host, "/scratch/sysroot/usr/include", {}));
+    CHECK_FALSE(IsSystemIncludeRoot(host, "/usr/local/include", {}));
+    CHECK_FALSE(IsSystemIncludeRoot(host, "/nowhere", {}));
 
     // Order and everything but the roots survive the filter.
     auto const kept = WithoutSystemIncludeRoots(
@@ -3124,10 +3251,19 @@ TEST_CASE("A system include root is recognised by what it resolves to", "[toolch
     CHECK(kept.targetTriple == LinuxTriple);
     CHECK(kept.answered);
 
+    // The named multiarch subdirectory is a row's too, and only that one: not when unnamed,
+    // not another architecture's, and not what is nested under it.
+    host.AddDirectory("/scratch/usr/include/x86_64-linux-gnu").AddDirectory("/scratch/usr/include/x86_64-linux-gnu/c++/16");
+    host.AddDirectoryLink("/usr/include/x86_64-linux-gnu", "/scratch/usr/include/x86_64-linux-gnu");
+    CHECK(IsSystemIncludeRoot(host, "/scratch/usr/include/x86_64-linux-gnu", "x86_64-linux-gnu"));
+    CHECK_FALSE(IsSystemIncludeRoot(host, "/scratch/usr/include/x86_64-linux-gnu", {}));
+    CHECK_FALSE(IsSystemIncludeRoot(host, "/scratch/usr/include/x86_64-linux-gnu", "i386-linux-gnu"));
+    CHECK_FALSE(IsSystemIncludeRoot(host, "/scratch/usr/include/x86_64-linux-gnu/c++/16", "x86_64-linux-gnu"));
+
     // On a host where a leading `/` is drive-relative the rows name nothing this driver
     // meant, so nothing is recognised.
     host.WithDriveRelativeSlash();
-    CHECK_FALSE(IsSystemIncludeRoot(host, "/usr/include"));
+    CHECK_FALSE(IsSystemIncludeRoot(host, "/usr/include", {}));
 }
 
 TEST_CASE("An MSVC-targeting clang whose resource probe cannot run is refused and not cached",

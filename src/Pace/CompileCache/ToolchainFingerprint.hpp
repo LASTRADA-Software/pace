@@ -63,7 +63,10 @@ struct ToolchainFile
 /// with byte-identical compiler packages on which `-devel` packages each had installed.
 /// The same toolchain digests differently under v3 and v4, so a v3 node and a v4 node
 /// match nothing until both are upgraded -- the safe direction, a local compile.
-inline constexpr std::string_view FingerprintSchema = "toolchain-v4";
+///
+/// v5 (#1783): nor does it fold their multiarch subdirectory, Debian and Ubuntu's
+/// `/usr/include/<multiarch>`, which split those machines on their `-dev` packages.
+inline constexpr std::string_view FingerprintSchema = "toolchain-v5";
 
 /// Everything a toolchain fingerprint is computed from, as the digest saw it.
 ///
@@ -140,7 +143,8 @@ struct FingerprintInputs
 /// targeting MSVC) is never passed, because a worker opens no header from it for a
 /// preprocessed compile, and passing it split machines on an installed VS language
 /// pack's IntelliSense XML (#1656). Nor is the machine's own `/usr/include` or
-/// `/usr/local/include` under a GNU driver (v4): glibc and every `-devel` package, which
+/// `/usr/local/include` under a GNU driver (v4), nor their multiarch subdirectory (v5):
+/// glibc and every `-devel` package, which
 /// split machines on what was installed BESIDE the compiler. A banner alone is what the cache key
 /// already uses, and it is too weak here: two machines can print an identical
 /// `--version` while resolving different libstdc++ headers, and for *distribution*

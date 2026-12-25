@@ -289,16 +289,14 @@ machine fetches.
   else carries every directory its `-v` search list names, as GCC does — except
   the machine's own `/usr/local/include` and `/usr/include`.
 - **GCC and clang** leave out the machine's own `/usr/local/include` and
-  `/usr/include`, wherever a leading `/` names the filesystem root (measured on
-  Fedora Linux only). Those hold glibc and the headers of every `-devel` package
-  and hand install on the machine, not the compiler, and a worker reads neither to
+  `/usr/include`, and Debian and Ubuntu's `/usr/include/<multiarch>` under the name
+  the driver gives it, wherever a leading `/` names the filesystem root (measured on
+  Fedora and Ubuntu). Those hold glibc and the headers of every `-devel` package
+  and hand install on the machine, not the compiler, and a worker reads none to
   generate code for a preprocessed compile. Folded, they split two Fedora machines
   with byte-identical compiler packages on which libraries each had installed.
   libstdc++ and the compiler's own `include` directory stay in, as does a sysroot's
-  `usr/include` — and so does Debian and Ubuntu's `/usr/include/<multiarch>`,
-  which holds architecture-specific library headers, so two such machines still
-  need matching `-dev` sets
-  ([#1783](https://github.com/LASTRADA-Software/pace/issues/1783)).
+  `usr/include`.
 
 None of them reads `INCLUDE` for its fingerprint. That variable is set by a
 developer command prompt and is never inherited by a Windows service — so a worker
