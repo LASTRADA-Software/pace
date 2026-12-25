@@ -30,6 +30,7 @@ enum class CowTreeError : std::uint8_t
     ValueTooLarge, ///< Single key+value pair does not fit in a page.
     InjectedFault, ///< Test-only: a failure was injected by the page-store fault harness.
     Unsupported,   ///< Operation not supported by this implementation.
+    Poisoned,      ///< An earlier meta write or fsync failed; the store refuses until it is reopened.
 };
 
 /// Stable name for a CowTreeError, suitable for diagnostic logging.
@@ -65,6 +66,8 @@ enum class CowTreeError : std::uint8_t
             return "InjectedFault";
         case CowTreeError::Unsupported:
             return "Unsupported";
+        case CowTreeError::Poisoned:
+            return "Poisoned";
     }
     return "Unknown";
 }

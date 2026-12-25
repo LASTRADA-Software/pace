@@ -769,9 +769,8 @@ converting a store. Before `Cache/CowTreeStorage`, `CowTree/`.
 - `Corrupt` means the BYTES ARE DAMAGED, and nothing a client sends may reach it: `SetCodec` and
   `StreamCodec` return `MalformedValue` themselves and no caller picks, with
   `CacheMalformedValues` keeping it visible.
-- One `Corrupt`, two events, and WHERE decides: damage within `Open`'s reach refuses the process
-  to start, damage anywhere else is found per key while it serves — so making `Open` touch more
-  of the store is a decision rather than an optimisation.
+- One `Corrupt`, two events, and WHERE decides: damage within `Open`'s reach refuses the start, damage
+  elsewhere is found per key while it serves — so making `Open` touch more of the store is a decision.
 - A format is convertible exactly as long as its reader is in `RecordFormats()`; bumping the
   version without adding a row is the decision to discard every store.
 - "No marker" is an INFERENCE. Validate every record before writing any of them: a store this
@@ -785,10 +784,11 @@ converting a store. Before `Cache/CowTreeStorage`, `CowTree/`.
   `--cache-disk` bounds, never the file's length. A compression test asserts ENTRIES, not bytes.
 - A flush never extends a file whose free list can hold its own list, nor writes it into a page
   the superseded meta needs; every meta write carries its free list, so a budget takes any durability.
+- A failed meta write or fsync POISONS the store until it is reopened — never retried, since the next
+  fsync can lie — and a commit that FAILED never leaves its meta buffered for a later flush.
 - The LRU mirror holds what this SESSION touched — `TouchOrInsert` is its only writer and no
-  `Open` path calls it — so eviction reaches the COLD set first, and that is LRU rather than a
-  workaround. A figure describing the store reads the STORE at the store's own denomination;
-  only the victim reads the mirror, and `indexBytes` deliberately still reports the present.
+  `Open` path calls it — so eviction reaches the COLD set first, and that is LRU. A figure about the
+  store reads the STORE at its own denomination; only the victim and `indexBytes` read the mirror.
 - A refused `Open` carries the **errno it classified** (`OpenRefusal`) — `InUse` alone asserts
   *somebody holds this file*, and absent is a DISENGAGED optional, never `0`.
 

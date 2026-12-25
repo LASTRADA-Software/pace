@@ -122,6 +122,17 @@ namespace
         return { .dataBeforeMeta = true, .listBeforeMeta = true, .metaAfterWrite = true };
     }
 
+    /// Count one operation against a `FaultPlan` knob.
+    /// @param remaining The knob: operations left until the one that fails, 0 when disabled.
+    /// @return Whether this operation is the one to fail.
+    [[nodiscard]] constexpr bool TakeFault(std::size_t& remaining) noexcept
+    {
+        if (remaining == 0)
+            return false;
+        --remaining;
+        return remaining == 0;
+    }
+
 } // namespace
 
 auto FilePageStore::ClassifyLockFailure(int systemError) noexcept -> LockFailure
@@ -147,8 +158,9 @@ FilePageStore::~FilePageStore()
 {
     // Graceful shutdown: make durable whatever a crash would have been allowed to lose -- the
     // buffered group-commit window, and since #1624 the frees no durable list names yet.
-    // A simulated crash (test seam) skips this and leaves both exactly as a power loss would.
-    if (!_crashedForTest)
+    // A simulated crash (test seam) skips this and leaves both exactly as a power loss would, and so
+    // does a poisoned store: what it could still write is what nobody knows to be safe.
+    if (!_crashedForTest && !_poisoned)
     {
         std::scoped_lock const lock { _ioMutex };
         // `_pendingMeta` replaces `Batched && _commitsSinceFlush > 0`, and the two agree under every
@@ -601,16 +613,40 @@ auto FilePageStore::WriteAt(std::uint64_t offset, BytesView data) const -> std::
 #endif
 }
 
+auto FilePageStore::WritePageLocked(PageId id, BytesView data) -> std::expected<void, CowTreeError>
+{
+    if (TakeFault(_faults.failNthPageWrite))
+        return std::unexpected(CowTreeError::InjectedFault);
+    return WriteAt(DataPageOffset(id), data);
+}
+
 auto FilePageStore::Fsync() -> std::expected<void, CowTreeError>
 {
     ++_fsyncCount;
+    if (TakeFault(_faults.failNthFsync))
+    {
+        _poisoned = true;
+        return std::unexpected(CowTreeError::InjectedFault);
+    }
 #if defined(_WIN32)
-    if (!::FlushFileBuffers(_handle))
-        return std::unexpected(CowTreeError::IoError);
+    bool const synced = ::FlushFileBuffers(_handle) != 0;
 #else
-    if (::fsync(_fd) != 0)
-        return std::unexpected(CowTreeError::IoError);
+    // An interrupted fsync gave no verdict, so it is asked again rather than read as a failure.
+    auto const syncOnce = [this] {
+        while (::fsync(_fd) != 0)
+        {
+            if (errno != EINTR)
+                return false;
+        }
+        return true;
+    };
+    bool const synced = syncOnce();
 #endif
+    if (!synced)
+    {
+        _poisoned = true;
+        return std::unexpected(CowTreeError::IoError);
+    }
     return {};
 }
 
@@ -622,6 +658,8 @@ auto FilePageStore::Read(PageId id) const -> std::expected<BytesView, CowTreeErr
         return std::unexpected(CowTreeError::OutOfRange);
 
     std::scoped_lock const lock { _ioMutex };
+    if (_poisoned)
+        return std::unexpected(CowTreeError::Poisoned);
     if (_readBufferPageIdx != id.value)
     {
         if (auto const r = ReadAt(DataPageOffset(id), BytesSpan { _readBuffer.data(), _readBuffer.size() }); !r.has_value())
@@ -675,7 +713,7 @@ auto FilePageStore::ExtendLocked() -> std::expected<PageId, CowTreeError>
 {
     auto const newIdx = static_cast<std::uint64_t>(_totalDataPages) + 1;
     std::vector<std::byte> blank(_pageSize, std::byte { 0 });
-    if (auto const r = WriteAt(DataPageOffset(PageId { newIdx }), BytesView { blank.data(), blank.size() }); !r.has_value())
+    if (auto const r = WritePageLocked(PageId { newIdx }, BytesView { blank.data(), blank.size() }); !r.has_value())
         return std::unexpected(r.error());
     _totalDataPages = static_cast<std::size_t>(newIdx);
     _live.Insert(newIdx);
@@ -745,7 +783,7 @@ auto FilePageStore::WriteFreeListLocked() -> std::expected<PageId, CowTreeError>
             auto const id = entries[first + k];
             std::memcpy(buffer.data() + FreeListHeaderBytes + (k * sizeof(id)), &id, sizeof(id));
         }
-        if (auto const r = WriteAt(DataPageOffset(listPages[i]), BytesView { buffer.data(), buffer.size() }); !r.has_value())
+        if (auto const r = WritePageLocked(listPages[i], BytesView { buffer.data(), buffer.size() }); !r.has_value())
         {
             abandonExtended();
             return std::unexpected(r.error());
@@ -817,6 +855,8 @@ auto FilePageStore::TruncateFreeTailLocked() -> std::expected<void, CowTreeError
 auto FilePageStore::Allocate() -> std::expected<PageId, CowTreeError>
 {
     std::scoped_lock const lock { _ioMutex };
+    if (_poisoned)
+        return std::unexpected(CowTreeError::Poisoned);
     if (!_freeList.empty())
     {
         auto const idx = *_freeList.begin();
@@ -839,7 +879,9 @@ auto FilePageStore::Write(PageId id, BytesView data) -> std::expected<void, CowT
     if (data.size() != _pageSize)
         return std::unexpected(CowTreeError::InvalidArg);
     std::scoped_lock const lock { _ioMutex };
-    if (auto const r = WriteAt(DataPageOffset(id), data); !r.has_value())
+    if (_poisoned)
+        return std::unexpected(CowTreeError::Poisoned);
+    if (auto const r = WritePageLocked(id, data); !r.has_value())
         return std::unexpected(r.error());
     _live.Insert(id.value);
     if (_readBufferPageIdx == id.value)
@@ -857,6 +899,8 @@ auto FilePageStore::Free(PageId id) -> std::expected<void, CowTreeError>
     if (!id || id.value > _totalDataPages)
         return std::unexpected(CowTreeError::OutOfRange);
     std::scoped_lock const lock { _ioMutex };
+    if (_poisoned)
+        return std::unexpected(CowTreeError::Poisoned);
     if (!_live.Contains(id.value))
         return std::unexpected(CowTreeError::OutOfRange);
     _live.Erase(id.value);
@@ -972,6 +1016,8 @@ auto FilePageStore::SyncData() -> std::expected<void, CowTreeError>
     if (_options.durability != Durability::Fsync)
         return {};
     std::scoped_lock const lock { _ioMutex };
+    if (_poisoned)
+        return std::unexpected(CowTreeError::Poisoned);
     return Fsync();
 }
 
@@ -990,12 +1036,24 @@ auto FilePageStore::WriteSlotLocked(MetaSlot slot, Meta const& meta) -> std::exp
     effective.pageSize = static_cast<std::uint32_t>(_pageSize);
     if (auto const r = EncodeMeta(BytesSpan { buf.data(), buf.size() }, effective); !r.has_value())
         return std::unexpected(r.error());
-    return WriteAt(MetaSlotOffset(slot), BytesView { buf.data(), buf.size() });
+    if (auto const r = WriteAt(MetaSlotOffset(slot), BytesView { buf.data(), buf.size() }); !r.has_value())
+    {
+        _poisoned = true;
+        return std::unexpected(r.error());
+    }
+    if (TakeFault(_faults.failNthMetaWrite))
+    {
+        _poisoned = true;
+        return std::unexpected(CowTreeError::InjectedFault);
+    }
+    return {};
 }
 
 auto FilePageStore::WriteMeta(Meta const& meta) -> std::expected<void, CowTreeError>
 {
     std::scoped_lock const lock { _ioMutex };
+    if (_poisoned)
+        return std::unexpected(CowTreeError::Poisoned);
 
     if (_options.durability == Durability::Batched)
     {
@@ -1008,10 +1066,20 @@ auto FilePageStore::WriteMeta(Meta const& meta) -> std::expected<void, CowTreeEr
         // to the slot that does not hold the last durable meta (see
         // CommitMetaLocked) — guarantees one durable, self-consistent meta is
         // always on disk. The slot is chosen at flush time.
-        _pendingMeta = meta;
-        if (++_commitsSinceFlush >= BatchedFlushInterval)
-            return FlushBatchLocked();
-        return {};
+        auto const previous = std::exchange(_pendingMeta, meta);
+        if (++_commitsSinceFlush < BatchedFlushInterval)
+            return {};
+        auto flushed = FlushBatchLocked();
+        if (!flushed.has_value())
+        {
+            // The caller is about to be told THIS commit failed, and will free its pages, so its meta
+            // must not stay buffered for a later flush or the destructor to write (#1702). What goes
+            // back is the commit before it: that one was acknowledged and is still owed a flush, which
+            // the next commit retries.
+            _pendingMeta = previous;
+            --_commitsSinceFlush;
+        }
+        return flushed;
     }
 
     // Fsync / None: write immediately, free list included.
@@ -1037,6 +1105,8 @@ auto FilePageStore::Flush() -> std::expected<void, CowTreeError>
     // non-durable slot, fsync the meta, and release the pages whose freeing
     // that meta has now made durable.
     std::scoped_lock const lock { _ioMutex };
+    if (_poisoned)
+        return std::unexpected(CowTreeError::Poisoned);
     return FlushBatchLocked();
 }
 
@@ -1070,6 +1140,11 @@ std::size_t FilePageStore::TotalDataPages() const noexcept
 std::size_t FilePageStore::FsyncCallCount() const noexcept
 {
     return _fsyncCount;
+}
+
+void FilePageStore::SetFaultPlanForTest(FaultPlan plan) noexcept
+{
+    _faults = plan;
 }
 
 void FilePageStore::SimulateCrashForTest() noexcept
