@@ -149,6 +149,10 @@ Nor is a compile that reads a file the key cannot see: a profile
 or the depfile, so a changed profile would otherwise be answered with the object
 built from the old one.
 
+Nor is a gcc compile with `-fprofile-prefix-path=`. Under `-fprofile-dir` it leaves
+part of the build directory in the object, cut short so that the launcher cannot
+recognise it, and a second build directory would be handed the first one's object.
+
 Nor is a compile that reads a C++ module interface (a BMI): a consumer that is
 handed one through `-fmodule-file=` or `-fprebuilt-module-path=` (clang),
 `-fmodule-mapper=`, `-fmodules` or `-fmodules-ts` (gcc, which then looks in
@@ -406,7 +410,7 @@ This page is the prose version; if the two ever disagree, `--help` is right.
 | `PACE_DISTRIBUTE` | `off`, `0`, `false` or `no` (any case): **never dispatch** — every miss compiles on this machine: no `LEASE` is sent, no dispatch preprocess runs and no worker is dialled. **The miss still sends an `ADMIT`** to the node at `PACE_ADDR`, asking to run *here* (`LocalOnly`), so the queue holds the compile against this machine's memory budget exactly as it holds every local compile; switching distribution off does not switch that bound off. `--show-stats` reports these compiles as *switched off* under **distribution**, apart from *no scheduler*, so an operator who turned it off and a fleet nobody set up read differently. `on`, `1`, `true`, `yes` or unset: dispatch as configured. Any other value reads as **on** and `PACE_VERBOSE` says so — a typo in a build variable must not fail a build. A switch of its own rather than an empty `PACE_SCHEDULER`, because Windows cannot hold an environment variable with an empty value: setting one to empty deletes it. | unset — **on** |
 | `PACE_TOKEN` | The password for a cache at `PACE_ADDR` started with `--requirepass`, presented **to that cache alone**. Costs no round trip — it is pipelined ahead of the real command, not awaited. Safe against a cache that requires none: such a cache accepts it and ignores it. A compile node needs none: every exchange with another machine — the scheduler, a worker, a remote cache — presents a **machine ticket** this machine's node mints for that exchange alone, over loopback at `PACE_ADDR`'s port, and a token sent there would admit nobody. | unset — **no password sent** |
 | `PACE_USER` | Username to accompany `PACE_TOKEN`. Unset (the usual case) authenticates against the secret alone, which is what `--requirepass` configures. Ignored without a token — a username on its own is a misconfiguration, not a request to authenticate, and sending an empty secret would be refused by every server that wants one. | unset |
-| `PACE_VERIFY` | Verify one hit in every N by compiling the translation unit again and comparing the objects — see [Verifying that a hit is the right object](#verifying-that-a-hit-is-the-right-object). Costs a whole compile per verified hit, so it is for CI, a nightly, or reproducing a report. `1` checks every hit. Which hits are sampled is decided by hashing the key rather than by chance, so the rate holds over a build and a translation unit that verified verifies again. A value that is not a whole number reads as **off** rather than as an error: this is a diagnostic set by hand, and refusing to compile over a typo in it would break the build it was brought in to investigate. | unset (off) |
+| `PACE_VERIFY` | Verify one hit in every N by compiling the translation unit again and comparing the object, the dependency record and the output — see [Verifying that a hit is the right object](#verifying-that-a-hit-is-the-right-object). Costs a whole compile per verified hit, so it is for CI, a nightly, or reproducing a report. `1` checks every hit. Which hits are sampled is decided by hashing the key rather than by chance, so the rate holds over a build and a translation unit that verified verifies again. A value that is not a whole number reads as **off** rather than as an error: this is a diagnostic set by hand, and refusing to compile over a typo in it would break the build it was brought in to investigate. | unset (off) |
 | `PACE_MSVC_DEPS_PREFIX` | The prefix a **dispatched** compile's synthesised `/showIncludes` notes carry — that is, this build's `msvc_deps_prefix`. Only dispatch needs it: a worker compiles preprocessed text and reports no dependencies, so the launcher writes the record itself, while a local compile emits the compiler's own notes and needs nothing here. Ninja matches the prefix **literally** and knows nothing about languages, so an English note against a localized `msvc_deps_prefix` records **no dependencies at all** for that translation unit and the next header edit does not rebuild it — see [A localized MSVC toolchain](#a-localized-msvc-toolchain). | unset — the English `Note: including file:`. Set it to `auto` to have the launcher ASK the compiler instead; see [A localized MSVC toolchain](#a-localized-msvc-toolchain) for why that is opt-in |
 
 The statistics log is located from the usual per-user state variables rather than
@@ -718,8 +722,11 @@ serves another checkout's paths: a spelling it over-recognises costs that
 translation unit its cross-checkout sharing and nothing else. Whatever cannot be
 read as bytes is always treated as bound: an LTO object, clang's coverage map
 (`-fcoverage-mapping`, which keeps the source's absolute path in a compressed
-stream), and any compressed section. A `?` where a root has a character the
-compiler's code page cannot hold (`cl` without `/utf-8`) is matched too.
+stream), and any compressed section. In an object of a format the launcher cannot
+take apart, such as wasm, the name of such a section is enough. A `?` where a root has a character the
+compiler's code page cannot hold (`cl` without `/utf-8`) is matched too, and so is
+the form gcc gives a directory inside a `.gcda` name under `-fprofile-dir`
+(`X/#home#me#build#a.gcda`).
 
 ### Why the dependency paths are in the key
 
@@ -972,6 +979,7 @@ none of them is a caching failure.
 | `no machine's memory budget fits it, so compiled locally outside the ceiling` | A compile killed for memory that no machine's configured budget can hold: the queue ran it alone on this machine, outside the compile ceiling that would only kill it again. |
 | `the job is larger than a worker accepts` | The translation unit's frame, or the size its compressed envelope declares, is over the ceiling a worker's compile surface takes. That ceiling is the worker's `--compile-request-max` (256 MiB unless raised). In a fleet that leaves it at the default, or sets it alike everywhere, every worker refuses the same unit: a property of the unit, not of one machine and not a wire disagreement. In a fleet whose workers set it differently it is one machine's setting instead, and the worker's sentence names the ceiling it applied. Either way the compile runs here, correctly, and the last column of the invocation log carries the worker's sentence naming the ceiling. |
 | `the fleet named no leader to ask` | The scheduler chain answered `NotLeader` until the redirect ceiling. Transient during an election and permanent when a fleet is misconfigured; the rate is what separates those, which is why it is not folded in with the credential refusal above. |
+| `the fleet's queue gave no answer, so this machine's node queued it here` | No leader was known, none could be reached, or the leader refused, so this machine's own node admitted the compile against its own slots and memory budget. The row above's causes and remedy; apart from it because these compiles were held to the machine's limits. |
 | `this launcher and the fleet disagree about the wire` | A protocol, codec or framing mismatch, or a peer answering a compile with a refusal from another surface. Expected and bounded during a staggered upgrade; a count that keeps rising afterwards names a machine that never came back. Two machines of one build cannot produce it. |
 | `the fleet refused with a reason this launcher does not know` | A refusal code newer than this launcher. Upgrade `pace-cc`; the verbose line carries the code the fleet actually sent. |
 | `the fleet could not be reached` | Something past the LEASE did not answer, broke mid-reply, or ran out of budget — the scheduler's half is the four rows below, so this is usually the **worker** the lease named, and the verbose line names it. |
@@ -1028,6 +1036,11 @@ waited, in which case the launcher fetches it.
   [the compiles pace-cc runs itself](pace-node.md#the-compiles-pace-cc-runs-itself).
 - **A wait is not a hang.** The leader pulses while a request is queued, so the launcher tells a
   long queue from a dead leader; `PACE_VERBOSE` says when it is waiting.
+- **With no leader, this machine's own node queues the compile** (#1818). When the fleet's queue gives
+  no answer -- an election, a leader that cannot be reached, one that refuses -- the node admits the
+  compile against its own `machine_slots` and memory budget, so a build's whole `-j` never runs at once.
+  A compile still waiting goes back to a leader that returns. It is recorded under **distribution** as
+  *the fleet's queue gave no answer, so this machine's node queued it here*, and no `LEASE` is tried.
 - **It fails open.** A node that is stopped, unreachable, refuses the verb, or answers something
   unreadable costs the build nothing: the compile runs as it did before the queue, and a launcher
   that already found the node unreachable on this invocation does not dial it a second time.
@@ -1042,7 +1055,9 @@ waited, in which case the launcher fetches it.
   counted as a refusal.
 - **`pace-cc -s`** reports what the queue cost: `waited <s> s for a compile slot (<n> compiles)`
   and `peak compile memory <n> GiB`, each only over records that carry the reading (the
-  `queued-ms` and `peak-memory-bytes` columns above).
+  `queued-ms` and `peak-memory-bytes` columns above). `local compiles no queue held: <n>` counts the
+  compiles the launcher ran itself with no `queued-ms` reading: no node answered, so nothing held them
+  to this machine's slots or memory budget. On a machine that runs a node, that figure should stay near zero.
 
 The budget the queue charges against is the node's, see
 [the machine's compile budget](pace-node.md#the-machines-compile-budget).
@@ -1107,8 +1122,9 @@ ask.
 
 A wrong object served under a correct key is this cache's worst failure: it links,
 it usually runs, and nothing says anything. `PACE_VERIFY=<n>` makes one hit in
-every *n* prove itself — the translation unit is compiled again and the two objects
-are compared. On a mismatch the **freshly compiled** object is the one left on disk,
+every *n* prove itself — the translation unit is compiled again, and the object, the
+dependency record (the depfile, or `cl`'s `/showIncludes` notes) and the compiler's
+output are compared. On a mismatch the **freshly compiled** object is the one left on disk,
 so a build that has just caught its cache is still a correct build, and the key is
 named on stderr whether or not `PACE_VERBOSE` is set.
 
@@ -1132,14 +1148,16 @@ A hit that *does* differ there was built somewhere else — another checkout, or
 another machine — and is reported, with the message saying so rather than leaving
 "wrong object" to mean either that or stale code.
 
-These outcomes reach you, and only one of them is a finding. The last two are
+These outcomes reach you, and only the `WRONG` ones and a failed compile are findings. The last two are
 different from each other in the way that decides what to do next — one is worth
 retrying, the other never will be:
 
 | Outcome | Meaning |
 |---|---|
-| *(silence)* | The cached object is the object this compiler produces. |
+| *(silence)* | The cached object is the object this compiler produces, and what was replayed beside it agrees. |
 | `WRONG OBJECT served for key …` | It is not. The message names what differed — a section such as `.text$mn`, a relocation, the symbol table — and it is printed even when only the debug records differ if they name *this* checkout (the entry was built here and is stale) or if this compile's records name no path at all (`/pathmap`, so a difference there is content). The fresh object was used, so this build is unaffected. Find the machine that stored it. The compile is recorded as `VERIFY-MISMATCH` rather than `HIT` — in `invocations.log`, on the `PACE_VERBOSE` trace line, and as `wrong object` in `--show-stats`, which rates the hit rate against it — because the build did not use what the cache served. |
+| `WRONG DEPENDENCIES served for key …` | The replayed dependency record does not name a file this compile reads, so the build would not have rebuilt this object when that file changes. The message names the file. The fresh object and record were used — for a build that reads `/showIncludes`, the fresh output is printed after the replayed one, which completes the record. A record naming a file *more* than this compile reads is not reported: it costs a rebuild and hides nothing. Files outside the source root and the build tree are not compared, because system headers differ between machines that share a cache. Recorded as `VERIFY-MISMATCH`. |
+| `DIFFERENT OUTPUT replayed for key …` | The object and its dependencies are right, and the compiler's messages are not the ones this compile prints. The message quotes the first line that differs. Not a fault: the messages depend on the compiler's language, and a worker compiles preprocessed text and may word a warning differently. Recorded as `HIT`. |
 | `CROSS-CHECKOUT hit for key …` | The cached object was built in another checkout or on another machine. It differs from this compile only in `.debug$S`, `.debug$T` and `.chks64` — the debug records and checksum of where the compile happened — and its code, data, relocations and symbols are identical, compared section by section even when the two differ in length. The cache shares such objects across checkouts on purpose ([#203](https://github.com/LASTRADA-Software/pace/issues/203)); debug info then points at the producing checkout. Nothing to fix. Recorded as `VERIFY-CROSS-CHECKOUT` — not `HIT`, because the build linked the fresh object, and not `VERIFY-MISMATCH`, because the cached object was not wrong; `--show-stats` counts it as `elsewhere`. |
 | `NONDETERMINISTIC compiler for key …` | Not a cache fault. The served object differed from a fresh compile, so the launcher compiled a second time — and the two fresh objects differ from each other too: this compiler does not reproduce its own output for this translation unit (seen with `cl` on some units). Nothing is known about the cached object either way, and the entry is kept. Recorded as `HIT`. |
 | `VERIFY FAILED for key …` | The fresh compile of this source failed, so the served object cannot be what this compiler produces from it. The served object is kept for this build. Find what changed in the source or the toolchain, and treat the entry as suspect. Recorded as `VERIFY-FAILED`. |
@@ -1315,7 +1333,7 @@ Two things this is **not**:
   cannot see, and `PACE_VERBOSE` says which: `-march=native` / `-mcpu=native` /
   `-mtune=native`; a profile (`-fprofile-use`, `-fprofile-sample-use`,
   `-fauto-profile`, `-fprofile-instr-use`); a plugin (`-fplugin=`,
-  `-fpass-plugin=`); a specs file; `-B`; a depfile requested through `-Wp,-MD` or
+  `-fpass-plugin=`); a specs file; `-B`; `-fprofile-prefix-path=`; a depfile requested through `-Wp,-MD` or
   by `-MD`/`-MMD` without `-MF` (CMake always passes `-MF`); a side file
   (`-gsplit-dwarf`, `-ftime-trace`, `-fstack-usage`, `-save-temps`); a gcov
   coverage compile whose notes `-fprofile-note=`, `-dumpdir` or `-dumpbase` moves;

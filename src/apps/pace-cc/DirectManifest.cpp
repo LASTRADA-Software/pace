@@ -1202,14 +1202,16 @@ std::string ComputeManifestKey(std::string_view canonicalSource,
     // ASKED about, so a `__has_include` that answered false kept validating after the header was
     // created. Re-keying is what retires one, for v11's reason; `objkey` does not move.
     //
-    // v14 moved alone (#1792): a v13 census counted a link to nothing as a header that is there
-    // and resolved a `..` after a link by spelling, so one recorded over either matches the
-    // census this build takes AFTER the header appeared. `objkey` does not move.
+    // v14 is the lock-step half of `objkey-v11` (objects the root-binding scan called portable
+    // while they named a checkout): a v13 manifest stores an object key of the generation before.
     //
-    // v15 moved alone (#1828): a v14 manifest could name a header reached through `link/..` by
-    // the path its spelling collapses to and hash the file there, so it validated across an edit
-    // to the one the compiler read. `objkey` does not move: the dependency paths it hashes do,
-    // for exactly the compiles this changes.
+    // v15 moved alone, for two ways a v14 manifest validated when it should not have. Its census
+    // counted a link to nothing as a header that is there and resolved a `..` after a link by
+    // spelling, so one recorded over either matches the census this build takes AFTER the header
+    // appeared (#1792). And it could name a header reached through `link/..` by the path its
+    // spelling collapses to and hash the file there, so it validated across an edit to the one
+    // the compiler read (#1828). `objkey` does not move: the dependency paths it hashes do, for
+    // exactly the compiles this changes.
     KeyDigest digest { "manifest-v15" };
     digest.Field(toolchainStamp);
     digest.Field(canonicalSource);

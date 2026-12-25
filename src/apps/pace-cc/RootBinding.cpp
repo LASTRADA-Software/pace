@@ -4,6 +4,7 @@
 #include "RootBinding.hpp"
 #include "RootReconciler.hpp"
 
+#include <Pace/Core/Bytes.hpp>
 #include <Pace/Core/EnumTable.hpp>
 
 #include <algorithm>
@@ -32,13 +33,23 @@ namespace
 
     /// Fold one code unit into the comparison alphabet: ASCII case folded, both
     /// separators one character, everything non-ASCII -- and `?` -- the wildcard.
+    ///
+    /// `#` is a separator too, and `~` a drive's colon, because gcc writes them so. Under
+    /// `-fprofile-dir` (and `-fprofile-generate=<dir>`) it flattens the working directory into
+    /// the name of the `.gcda` the program will write -- `X/#home#ci#build-a#p.gcda`, and
+    /// `C~#...` on Windows (gcov-io.cc's `mangle_path`; measured on gcc 13) -- and an object
+    /// carrying no plain spelling was served to a second build directory (#1799). Folded here
+    /// rather than scanned for as a spelling of its own, so a root holding either character
+    /// still matches however it is written.
     [[nodiscard]] constexpr char Fold(std::uint32_t unit) noexcept
     {
         if (unit >= 0x80U || unit == '?')
             return Wildcard;
         auto const c = static_cast<char>(unit);
-        if (c == '\\')
+        if (c == '\\' || c == '#')
             return '/';
+        if (c == '~')
+            return ':';
         if (c >= 'A' && c <= 'Z')
             return static_cast<char>(c - 'A' + 'a');
         return c;
@@ -386,6 +397,28 @@ namespace
         }
     }
 
+    /// The name of an opaque section occurring anywhere in @p image, for an image no walk can
+    /// lay out: its section table cannot be read, but the names in it are plain bytes in every
+    /// format. A wasm object's `__llvm_covmap` is the measured case (#1797). Broad -- a string
+    /// literal spelling one binds too, at the cost of a miss.
+    /// @param image The object.
+    /// @return The name found, if any.
+    [[nodiscard]] std::optional<std::string_view> OpaqueNameWithin(std::span<std::byte const> image)
+    {
+        auto const bytes = AsStringView(image);
+        for (auto const& rule: SectionRules)
+        {
+            if (rule.role != SectionRole::Opaque)
+                continue;
+            // A Mach-O row is `segment,section`, a spelling the walk composes from two fields;
+            // the segment is what the bytes hold.
+            auto const name = rule.prefix.substr(0, rule.prefix.find(','));
+            if (bytes.contains(name))
+                return name;
+        }
+        return std::nullopt;
+    }
+
     /// What a section of a given role is to one search.
     enum class SectionVisit : std::uint8_t
     {
@@ -423,7 +456,14 @@ namespace
         {
             // A format the walk cannot lay out is scanned WHOLE: header, symbol tables and
             // any debug records included. Broad -- for the root scan that costs a miss, for
-            // the witness the kinder verdict.
+            // the witness the kinder verdict. And a section nobody can read is one here too,
+            // known by its name alone, for a search such a section would have ended.
+            if (visit(SectionRole::Opaque) == SectionVisit::Unreadable)
+                if (auto const opaque = OpaqueNameWithin(image); opaque.has_value())
+                {
+                    walk.unreadable = std::string { *opaque };
+                    return walk;
+                }
             FindParts(image, "an object this scan cannot lay out", needles, wanted, buffer, walk.found);
             return walk;
         }

@@ -300,6 +300,61 @@ EOF
         || fail "verification left its scratch copy in the build tree"
     echo "   the wrong object was named, and the freshly compiled one was used"
 
+    # --- 2b': the right object beside a depfile that lost a header (#1707) -------
+    # The half an object comparison cannot see: the build links a right object and then
+    # never rebuilds it when the missing header changes. A source of its own, and one the
+    # language standard does not reach, because the test client compiles without the
+    # launcher's flags. Planted from the same tokens with the header written INTO the
+    # source, under the same file name -- an ELF object records that name -- so the object
+    # agrees and only the dependency record is short.
+    echo "== a planted depfile that lacks a header must be named, and the fresh one used =="
+    printf '#include "hdr.hpp"\nint record() { return helper(); }\n' > "${proj}/record.cpp"
+    record_compile() {
+        rm -f "${proj}/build/record.o" "${proj}/build/record.d"
+        PACE_VERIFY="$1" "$launcher" "$compiler" -std=c++23 -MD -MF "${proj}/build/record.d" \
+            -c "${proj}/record.cpp" -o "${proj}/build/record.o" 2> "$2" \
+            || { cat "$2" >&2; fail "compiling record.cpp returned non-zero"; }
+    }
+    record_compile 0 "${workdir}/record-miss.log"
+    record_keys="$(sed -n 's/^pace-cc: MISS key=//p' "${workdir}/record-miss.log")"
+    record_key="${record_keys%%$'\n'*}"
+    [[ -n "$record_key" ]] || fail "could not read record.cpp's object key out of the MISS trace"
+
+    # The control: verified as stored, the record is right and nothing is reported.
+    record_compile 1 "${workdir}/record-clean.log"
+    grep -q "pace-cc: HIT key=${record_key}" "${workdir}/record-clean.log" \
+        || { cat "${workdir}/record-clean.log" >&2; fail "a right object beside a right dependency record did not verify as a HIT"; }
+    if grep -q "WRONG\|DIFFERENT OUTPUT" "${workdir}/record-clean.log"; then
+        cat "${workdir}/record-clean.log" >&2
+        fail "a right object beside a right dependency record was faulted"
+    fi
+
+    mkdir -p "${proj}/inlined"
+    { sed '/#pragma once/d' "${proj}/hdr.hpp"; sed '/hdr\.hpp/d' "${proj}/record.cpp"; } > "${proj}/inlined/record.cpp"
+    "$testclient" store \
+        --host 127.0.0.1 --port "$port" \
+        --key "$record_key" \
+        --prefetch-group "e2e" \
+        --srcroot "$proj" --buildtree "${proj}/build" \
+        --compiler "$compiler" --source "${proj}/inlined/record.cpp" \
+        --out "${workdir}/planted-record.o" > "${workdir}/plant-record.log" 2>&1 \
+        || { cat "${workdir}/plant-record.log" >&2; fail "could not plant a short dependency record under the launcher's key"; }
+
+    record_compile 1 "${workdir}/record-short.log"
+    grep '^pace-cc:' "${workdir}/record-short.log" || true
+    grep -q "pace-cc: VERIFY-MISMATCH key=${record_key}" "${workdir}/record-short.log" \
+        || fail "a hit whose dependency record lacks a header was not rejected"
+    grep "WRONG DEPENDENCIES" "${workdir}/record-short.log" > "${workdir}/record-short.line" \
+        || fail "the hit was rejected without saying that only its dependency record is wrong"
+    grep -q "does not name .*hdr\.hpp" "${workdir}/record-short.line" \
+        || fail "the header the replayed dependency record lacks was not named"
+    grep -q "hdr.hpp" "${proj}/build/record.d" \
+        || fail "the build was left with the replayed depfile, which does not name the header"
+    [[ ! -e "${proj}/build/record.d.pace-verify" ]] \
+        || fail "verification left its copy of the depfile in the build tree"
+    rm -rf "${proj}/inlined" "${proj}/record.cpp" "${proj}/build/record.o" "${proj}/build/record.d"
+    echo "   the missing header was named, and the freshly written depfile was kept"
+
     # --- 2c: the operator removes the wrong object; its manifest stays (#1276) ---
     # The repair the case above leaves to a person: `PACE_VERIFY` named the key,
     # and CACHE-DROP takes that key away. What must follow is a MISS and a recompile,

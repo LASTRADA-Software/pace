@@ -798,6 +798,14 @@ TEST_CASE("Launcher.a-local-grant-reads-as-the-refusal-the-lease-path-records", 
     CHECK(Unwrap(own).recording.reason != Unwrap(noWorker).recording.reason);
     CHECK(Unwrap(own).recording.reason != Unwrap(busy).recording.reason);
 
+    // No leader's queue answered and this machine's node held the compile to its limits (#1818): apart from
+    // `NoLeader`, which is a compile nothing held.
+    auto const noFleet = ExplainLocalGrant(Wire::LocalGrantReason::NoFleetQueue, "gcc 14.2.0");
+    REQUIRE(noFleet.has_value());
+    CHECK(Unwrap(noFleet).line.starts_with("not dispatched (rejected (not-leader): the fleet's queue gave no answer"));
+    CHECK(Unwrap(noFleet).recording.reason == RecordingFor(DispatchStatus::Declined, DeclineCause::NoFleetQueue).reason);
+    CHECK(Unwrap(noFleet).recording.reason != RecordingFor(DispatchStatus::Declined, DeclineCause::NoLeader).reason);
+
     // A request that asked to run here was refused nothing.
     CHECK_FALSE(ExplainLocalGrant(Wire::LocalGrantReason::Asked, "gcc").has_value());
     // Running alone here is a queue decision, recorded as nothing.

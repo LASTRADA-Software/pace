@@ -21,6 +21,9 @@
 #include <utility>
 #include <vector>
 
+#include <IProcessRunner.hpp>
+#include <ParallelFor.hpp>
+#include <ToolchainHost.hpp>
 #include <ToolchainHostTestUtils.hpp>
 #include <ToolchainProbe.hpp>
 #include <core/platform/Clock.hpp>
@@ -559,6 +562,64 @@ TEST_CASE("NodeToolchains: a walk a stop cut short is never cached", "[node][too
     REQUIRE(finished.outcome == SurveyOutcome::Served);
     CHECK(CachedFingerprints(state.FingerprintCache()) == 1);
 }
+
+#if !defined(_WIN32)
+TEST_CASE("NodeToolchains: a g++ behind an update-alternatives chain is the launcher's toolchain", "[node][toolchains]")
+{
+    // #1721 reported a worker and a launcher splitting on such a chain, and inferred that each
+    // stopped at a different hop. Neither follows a hop: both run the compiler as SPELLED. What
+    // the machine had was a truncated digest cached under the chain's path by a stopped node
+    // (#1774). Real links, a real driver script and the real host, because which name reaches
+    // the driver's argv[0] is exactly what is asked.
+    Pace::Testing::ScratchDirectory tree { "pace-node-alternatives" };
+    tree.Write("inc/vector", "// libstdc++\n");
+    // Prints its own argv[0] in the banner, as gcc does, so a followed hop would show.
+    tree.Write("bin/x86_64-linux-gnu-g++-14",
+               std::format("#!/bin/sh\n"
+                           "case \"$1\" in\n"
+                           "--version) echo \"${{0##*/}} (Ubuntu 14.2.0) 14.2.0\" ;;\n"
+                           "*) printf '#include <...> search starts here:\\n %s\\nEnd of search list.\\n' '{}' >&2 ;;\n"
+                           "esac\n",
+                           (tree / "inc").string()));
+    std::filesystem::permissions(
+        tree / "bin/x86_64-linux-gnu-g++-14", std::filesystem::perms::owner_exec, std::filesystem::perm_options::add);
+    std::filesystem::create_directories(tree / "alternatives");
+    std::filesystem::create_symlink("x86_64-linux-gnu-g++-14", tree / "bin/g++-14");
+    std::filesystem::create_symlink(tree / "bin/g++-14", tree / "alternatives/g++");
+    std::filesystem::create_symlink(tree / "alternatives/g++", tree / "bin/g++");
+    auto const compiler = (tree / "bin/g++").string();
+
+    auto const runner = Cc::MakeProcessRunner();
+    auto const host = Cc::MakeToolchainHost();
+    ScopedStateDir const state;
+    CapturingLogger logger;
+
+    // The launcher's half: `--print-toolchain-fingerprint` and dispatch both take this path.
+    auto const launcher = [&](std::string const& spelled) {
+        Cc::SerialParallelFor serial;
+        return Cc::CachedToolchainFingerprint(*runner,
+                                              *host,
+                                              spelled,
+                                              Cc::CompilerBanner(*runner, spelled),
+                                              Cc::DriverOf(Cc::ClassifyCompiler(spelled)),
+                                              serial,
+                                              /*forceRefresh=*/true);
+    };
+    auto const expected = launcher(compiler);
+    REQUIRE(expected.Usable());
+
+    auto cfg = Startable();
+    cfg.toolchains = { compiler };
+    auto const resolved = ResolveToolchains(cfg, nullptr, *runner, *host, TestClock(), logger);
+    REQUIRE(resolved.has_value());
+    REQUIRE(Unwrap(resolved).size() == 1);
+    CHECK(Unwrap(resolved).begin()->first == expected.fingerprint);
+
+    // The control: the hop's own name IS another identity, so the agreement above is not a
+    // digest that ignores the name.
+    CHECK(launcher((tree / "bin/g++-14").string()).fingerprint != expected.fingerprint);
+}
+#endif
 
 TEST_CASE("NodeToolchains: the source decides which refusal an operator is given", "[node][toolchains]")
 {

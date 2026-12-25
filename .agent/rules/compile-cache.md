@@ -334,8 +334,8 @@ same on both — the same defect with no MSVC anywhere near it.
       platform. `toolchain-v2` and `toolchain-cache-name-v2` moved together. `toolchain-v3`
       (#1656, which trees are folded) moved alone, because the stamp folds the schema
       since then, so a bump misses every older cache entry without renaming the file.
-      `toolchain-v4` (the machine's `/usr/include` and `/usr/local/include` dropped)
-      moved alone for the same reason; no `objkey-v*` or `manifest-v*` moves with a
+      `toolchain-v4` (the machine's `/usr/include` and `/usr/local/include` dropped) and
+      `toolchain-v5` (their multiarch subdirectory too) moved alone for the same reason; no `objkey-v*` or `manifest-v*` moves with a
       fingerprint bump, because no cache key folds the fingerprint.
     - A test staging two different include trees would pass under the bug. The banner and
       the file list are held EQUAL and the grammar is the only difference, with the
@@ -2301,6 +2301,17 @@ path HITs across the two checkouts in every spelling.
   embedded bitcode, a compressed section, `cl /GL`'s anonymous object -- BOUND. Over-
   recognising costs one translation unit its sharing; under-recognising serves another
   checkout's path.
+  - **A path can be written in a spelling no filesystem uses.** gcc's `-fprofile-dir` (and
+    `-fprofile-generate=<dir>`) flattens the working directory into the `.gcda` name the object
+    carries, `/` as `#` and a Windows drive's `:` as `~`, and a second build directory was
+    served the first one's object (#1799). `Fold` reads both as what they stand for. Adding
+    `-fprofile-prefix-path=` strips the root off that name (`X/build-a#p.gcda`), so nothing is
+    left to find and `UncacheableFlags` refuses it.
+  - **Not knowing the format is not knowing the sections.** An image the walk cannot lay out
+    was scanned whole for plain roots, which a compressed coverage map never holds: a wasm
+    coverage object was portable, and so was a COFF one whose section names were `//` base-64
+    offsets, left as spelled (#1797). Such an image is bound where the NAME of an opaque
+    section occurs in it, and the base-64 offset is decoded.
 - **The debug records stay out of the scan**, for #203's reason: they name the producing
   checkout on every compile with debug info, and counting them would end sharing for
   every debug build.
@@ -2330,6 +2341,14 @@ path HITs across the two checkouts in every spelling.
   verified cross-checkout `cl` hit is never a `HIT` by design -- and, when the debug records
   witness it, `VERIFY-CROSS-CHECKOUT` with `CROSS-CHECKOUT` on stderr, never `VERIFY-MISMATCH`
   or `WRONG OBJECT` (#1787).
+- **And it checks what the hit REPLAYED, not the object alone** (#1707, `Cc::CompareReplay`): a
+  record that lacks a file the fresh compile read is `WRONG DEPENDENCIES`, recorded as
+  `VERIFY-MISMATCH`, whatever the object says -- the object can be right while the build never
+  rebuilds it. Only a path the record LACKS counts, only among those this build answers for
+  (`ReplayedDependencyPaths`), and as a location rather than a spelling: the fresh record takes
+  the road a stored one takes. Output that differs is said and stays a `HIT`, because the key
+  leaves out the compiler's language on purpose and a worker compiles preprocessed text. The
+  depfile is set aside and put back with the object when the fresh compile fails.
 - **Residuals, stated where they apply**: a root reached through an alias neither spelling
   names is not found; and two spellings of ONE root that tokenize alike share the
   portable key, so only an exported root spelled differently keys apart.
@@ -2826,7 +2845,7 @@ zero exit code, and stays that way, because a direct hit never re-records. Batch
   is the unchanged rebuild that must still direct-hit: a launcher refusing every file that names
   `__has_include` passes every other case.
 - **A candidate is present when a compiler could OPEN it, never because a listing names it**
-  (#1792, `manifest-v14`). A link to nothing has a name, and creating its target changes no
+  (#1792, `manifest-v15`). A link to nothing has a name, and creating its target changes no
   listing, so the census recorded the header as there and matched after it appeared: links are
   followed, a directory is not a header, and only a link a candidate goes through costs a system
   call. A `..` is resolved as the LAYOUT's filesystem does -- POSIX follows the link first
@@ -2954,8 +2973,8 @@ without reopening the argument:
   and that sharing is what the launcher exists to provide on that platform. So the
   residue is accepted and stated rather than closed. Coverage, which has the same
   defect, does not share it: the coverage map is a section the root-binding scan
-  cannot read as bytes, so a coverage object on ELF, Mach-O or an ordinary COFF
-  object is bound to its checkout and not replayed into another (#1796), and
+  cannot read as bytes, so a coverage object in any format
+  is bound to its checkout and not replayed into another (#1796), and
   `cmake/Coverage.cmake` refuses every launcher but pace-cc, since ccache and sccache
   have no such scan. Debug info is not bound, because a wrong
   source path in a debugger is a nuisance and a wrong coverage report is a lie that
@@ -3219,8 +3238,8 @@ nobody can account for.
   portably but never dispatched: no MSVC-family worker maps the paths it records itself.
 - **[#1699](https://github.com/LASTRADA-Software/pace/issues/1699)** — `PathCanon`'s comparison case-folds on POSIX layouts, and a prefix-map head's trailing separator
   is lost in the key.
-- **[#1707](https://github.com/LASTRADA-Software/pace/issues/1707)** — the verifier compares only the object, not the depfile or the replayed streams, and the servers
-  count hits on values the launcher then rejects (the store, stale and failed-verify outcomes landed).
+- **[#1707](https://github.com/LASTRADA-Software/pace/issues/1707)** — the servers count hits on values the launcher then rejects; a launcher's refusal never
+  travels back to them (the launcher's own outcomes and the depfile and output checks landed).
 - **[#1708](https://github.com/LASTRADA-Software/pace/issues/1708)** — lower-severity robustness: atomic temp names that can collide across PID namespaces, an object
   stored without checking this run wrote it, `flush_all <delay>` ignored, an in-memory decompression
   failure answered as an empty value.

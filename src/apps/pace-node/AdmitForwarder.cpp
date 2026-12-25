@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "AdmissionResponder.hpp"
 #include "AdmitForwarder.hpp"
+#include "LocalAdmission.hpp"
 #include "NodeCredential.hpp"
 
 #include <Pace/Core/EnumTable.hpp>
@@ -35,8 +36,8 @@ namespace
     /// thing, and the operator's question is *how often does the queue fail to be reached from here*; the
     /// words that ride with it say which.
     ///
-    /// `EndpointBusy`-class on purpose: `pace-cc` reads it as *this answer is not coming*, and compiles
-    /// without the queue at once.
+    /// `EndpointBusy`-class on purpose: where this node has no queue of its own to ask instead, `pace-cc`
+    /// reads it as *this answer is not coming*, and compiles without the queue at once.
     constexpr Cc::SurfaceRefusal ForwardFailed {
         .code = Wire::ErrorCode::EndpointBusy,
         .counter = IMetricsSink::Counter::AdmissionForwardFailed,
@@ -364,6 +365,7 @@ AdmitForwarder::AdmitForwarder(ISchedulingLeaderSource const& leader,
                                IMetricsSink& metrics,
                                HeldChargeRegistry* held,
                                Cc::IAdvertisedEndpointSource const* self,
+                               LocalAdmission* local,
                                ForwardPolicy policy) noexcept:
     _leader { leader },
     _dialer { dialer },
@@ -371,6 +373,7 @@ AdmitForwarder::AdmitForwarder(ISchedulingLeaderSource const& leader,
     _metrics { metrics },
     _held { held },
     _self { self },
+    _local { local },
     _policy { policy }
 {
 }
@@ -387,7 +390,7 @@ bool AdmitForwarder::ForwardsFor(PeerIdentity const& peer, std::uint8_t opRaw) n
 
 bool AdmitForwarder::Relays(ConnectionScope const& scope) noexcept
 {
-    return dynamic_cast<ForwardHold const*>(scope.Held()) != nullptr;
+    return dynamic_cast<ForwardHold const*>(scope.Held()) != nullptr || LocalAdmission::Holds(scope);
 }
 
 std::optional<IMetricsSink::Counter> AdmitForwarder::PeerWatchCounter(std::uint8_t opRaw) const noexcept
@@ -435,23 +438,87 @@ core::async::Task<FrameReply> AdmitForwarder::Answer(std::span<std::byte const> 
         co_return FrameReply { Cc::RefuseWithoutCounter(
             CannotRelay, "a relayed admission lives on its connection, and this caller has none") };
     if (header->opRaw == static_cast<std::uint8_t>(Wire::Op::Admit))
-        co_return co_await RelayAdmit(frame, std::move(peer.scope));
+        co_return co_await AnswerAdmit(frame, std::move(peer.scope));
     co_return co_await RelaySettle(frame, std::move(peer.scope));
 }
 
-core::async::Task<FrameReply> AdmitForwarder::RelayAdmit(std::span<std::byte const> frame,
-                                                         std::shared_ptr<ConnectionScope> scope)
+class AdmitForwarder::LeaderMayAnswer
+{
+  public:
+    /// @param forwarder Whose leader; must outlive this.
+    /// @param asked The leader that granted nothing; empty when none was known.
+    LeaderMayAnswer(AdmitForwarder const& forwarder, std::string asked):
+        _forwarder { &forwarder },
+        _asked { std::move(asked) },
+        _grants { forwarder._grants },
+        _wasUnnamed { _asked.empty() }
+    {
+    }
+
+    /// @return True once the leader is worth asking again.
+    [[nodiscard]] bool operator()()
+    {
+        if (_forwarder->_grants != _grants)
+            return true;
+        auto const named = _forwarder->_leader.LeaderSchedulingEndpoint();
+        if (named.empty() || (_forwarder->_self != nullptr && named == _forwarder->_self->Current()))
+        {
+            _wasUnnamed = true;
+            return false;
+        }
+        return _wasUnnamed || named != _asked;
+    }
+
+  private:
+    AdmitForwarder const* _forwarder;
+    std::string _asked;
+    std::uint64_t _grants; ///< The forwarder's count when the leader granted nothing.
+    bool _wasUnnamed;      ///< Nobody but this node has been named since.
+};
+
+core::async::Task<FrameReply> AdmitForwarder::AnswerAdmit(std::span<std::byte const> frame,
+                                                          std::shared_ptr<ConnectionScope> scope)
 {
     // The liveness of this wait is its pulse, never its length: the endpoint's, towards the client, and
     // the leader's, towards this node (`ExchangeUpstream`).
     scope->JudgeByPulse();
+    while (true)
+    {
+        auto answer = co_await RelayAdmit(frame, scope);
+        if (answer.granted || _local == nullptr || scope->PeerGone().stop_requested())
+            co_return std::move(answer.reply);
+        // A frame this node cannot read is one the leader refused as well: its words stand.
+        auto const header = Wire::DecodeRequestHeader(frame);
+        auto request = Wire::DecodeAdmitPayload(frame.subspan(Wire::RequestHeaderSize));
+        if (!header.has_value() || !request.has_value())
+            co_return std::move(answer.reply);
+        auto waited = co_await _local->Admit(
+            std::move(*request), header->version, scope, LeaderMayAnswer { *this, std::move(answer.asked) });
+        switch (waited.end)
+        {
+            case LocalAdmissionEnd::Granted:
+                co_return FrameReply { Wire::EncodeReply(Wire::Status::Ok, waited.grant) };
+            case LocalAdmissionEnd::PeerGone:
+                co_return FrameReply {};
+            case LocalAdmissionEnd::LeaderReturned:
+                break;
+        }
+    }
+}
 
+core::async::Task<AdmitForwarder::LeaderAnswer> AdmitForwarder::RelayAdmit(std::span<std::byte const> frame,
+                                                                           std::shared_ptr<ConnectionScope> scope)
+{
     // The connection a worker's refusal left held, when this is the `ADMIT` that asks again (Ruling 9);
     // `BeforeFrame` released anything else, so a fresh connection or any other predecessor dials.
     auto link = TakeLink(*scope);
     auto endpoint = link != nullptr ? link->Endpoint() : _leader.LeaderSchedulingEndpoint();
+    auto const asked = endpoint;
+    auto const nothingGranted = [&asked](std::vector<std::byte> refusal) {
+        return LeaderAnswer { .reply = FrameReply { std::move(refusal) }, .granted = false, .asked = asked };
+    };
     if (endpoint.empty())
-        co_return FrameReply { Cc::RefuseWithoutCounter(NoLeaderKnown) };
+        co_return nothingGranted(Cc::RefuseWithoutCounter(NoLeaderKnown));
 
     auto outcome = Cc::CacheOutcome {};
     auto failure = std::string {};
@@ -461,9 +528,9 @@ core::async::Task<FrameReply> AdmitForwarder::RelayAdmit(std::span<std::byte con
         {
             // Never to itself (see the class comment): read per dial, since a redirect can name it too.
             if (_self != nullptr && endpoint == _self->Current())
-                co_return FrameReply { Cc::RefuseWithoutCounter(
+                co_return nothingGranted(Cc::RefuseWithoutCounter(
                     NamedItself,
-                    std::format("the scheduling leader named is this node, at {}, which does not lead", endpoint)) };
+                    std::format("the scheduling leader named is this node, at {}, which does not lead", endpoint)));
             // **Not cancelled when the client leaves**: the dial and the proof run to their own bounds
             // (`ForwardDialBudget`), and the departure is read once they end, below. A launcher that leaves
             // mid-dial costs one connection to the leader that is closed unused, never a held charge.
@@ -477,14 +544,14 @@ core::async::Task<FrameReply> AdmitForwarder::RelayAdmit(std::span<std::byte con
         }
         // Left while the dial ran: nothing was sent, and `link` goes out of scope closing what was opened.
         if (scope->PeerGone().stop_requested())
-            co_return FrameReply {};
+            co_return LeaderAnswer {};
 
         outcome = co_await ExchangeUpstream(
             &_loop, link->Socket(), std::vector<std::byte> { frame.begin(), frame.end() }, scope, _policy.upstreamIdle);
         // Read AFTER the exchange, whichever way it ended: a client that left closed the connection it
         // was parked on, and that reads as a lost leader to anybody who does not ask this first.
         if (scope->PeerGone().stop_requested())
-            co_return FrameReply {};
+            co_return LeaderAnswer {};
 
         if (outcome.kind != Cc::CacheOutcomeKind::Rejected || outcome.code != Wire::ErrorCode::NotLeader)
             break;
@@ -504,7 +571,7 @@ core::async::Task<FrameReply> AdmitForwarder::RelayAdmit(std::span<std::byte con
     }
 
     if (!failure.empty())
-        co_return FrameReply { Cc::Refuse(_metrics, ForwardFailed, failure) };
+        co_return nothingGranted(Cc::Refuse(_metrics, ForwardFailed, failure));
 
     switch (outcome.kind)
     {
@@ -512,9 +579,9 @@ core::async::Task<FrameReply> AdmitForwarder::RelayAdmit(std::span<std::byte con
             auto const grant = Wire::DecodeAdmitGrant(outcome.value);
             // A grant this node cannot read is not relayed: whether the leader now holds a charge for it,
             // and of which kind, is unknowable here, so the connection that would hold it closes (`link`
-            // goes out of scope) -- which releases whatever the leader charged -- and the client fails open.
+            // goes out of scope) -- which releases whatever the leader charged.
             if (!grant.has_value())
-                co_return FrameReply { Cc::Refuse(_metrics, ForwardFailed, UndecodableGrant(endpoint)) };
+                co_return nothingGranted(Cc::Refuse(_metrics, ForwardFailed, UndecodableGrant(endpoint)));
             _metrics.Increment(IMetricsSink::Counter::AdmissionForwarded);
             // A `Stored` answer holds nothing on the leader, so nothing is kept: the connection to it ends
             // with this frame, and the client fetches what the other compile stored.
@@ -526,21 +593,24 @@ core::async::Task<FrameReply> AdmitForwarder::RelayAdmit(std::span<std::byte con
                 link->Holding(HeldFor::Grant);
                 scope->Hold(std::move(link));
             }
-            co_return FrameReply { Wire::EncodeReply(Wire::Status::Ok, outcome.value) };
+            ++_grants;
+            co_return LeaderAnswer { .reply = FrameReply { Wire::EncodeReply(Wire::Status::Ok, outcome.value) },
+                                     .granted = true,
+                                     .asked = asked };
         }
         case Cc::CacheOutcomeKind::Rejected:
             _metrics.Increment(IMetricsSink::Counter::AdmissionForwarded);
-            co_return FrameReply { Relayed(outcome) };
+            co_return nothingGranted(Relayed(outcome));
         case Cc::CacheOutcomeKind::Miss:
         case Cc::CacheOutcomeKind::Transport:
             break;
     }
-    co_return FrameReply { Cc::Refuse(
-        _metrics,
-        ForwardFailed,
-        std::format("the scheduling leader at {} {} before it answered this node's relay",
-                    endpoint,
-                    outcome.transportFailure == Cc::TransportFailure::Silent ? "went silent" : "was lost")) };
+    co_return nothingGranted(
+        Cc::Refuse(_metrics,
+                   ForwardFailed,
+                   std::format("the scheduling leader at {} {} before it answered this node's relay",
+                               endpoint,
+                               outcome.transportFailure == Cc::TransportFailure::Silent ? "went silent" : "was lost")));
 }
 
 core::async::Task<FrameReply> AdmitForwarder::RelaySettle(std::span<std::byte const> frame,
@@ -551,6 +621,11 @@ core::async::Task<FrameReply> AdmitForwarder::RelaySettle(std::span<std::byte co
     auto const request = Wire::DecodeSettlePayload(frame.subspan(Wire::RequestHeaderSize));
     if (!request.has_value())
         co_return FrameReply { Cc::RefuseWithoutCounter(MalformedRequest) };
+    if (LocalAdmission::Holds(*scope))
+    {
+        LocalAdmission::Settle(*scope, *request);
+        co_return FrameReply { Wire::EncodeReply(Wire::Status::Ok, {}) };
+    }
     // Taken whatever it holds: a settle answers the one grant this connection owns, and the connection
     // to the leader must not outlive the frame that settled it unless a worker's refusal keeps it.
     auto link = TakeLink(*scope);

@@ -244,6 +244,26 @@ TEST_CASE("AdmissionQueue.over-budget-runs-alone", "[distributed][admission]")
     CHECK(f.queue.Depth() == 1);
 }
 
+TEST_CASE("AdmissionQueue.a-pump-that-stops-early-keeps-the-head-it-did-not-reach", "[distributed][admission]")
+{
+    Fixture f;
+    f.queue.ReportMachine("m1", Report(8 * GiB, 4));
+    f.queue.ReportMachine("m2", Report(8 * GiB, 4));
+    auto const holders = std::vector { f.Local(8 * GiB, "m1"), f.Local(4 * GiB, "m2") };
+    REQUIRE(Tickets(f.queue.Pump()) == holders);
+    auto const first = f.Local(4 * GiB, "m1");
+    auto const head = f.Local(6 * GiB, "m2");
+    REQUIRE(f.queue.Pump().empty()); // each is its machine's head
+
+    f.queue.Settle(holders.front(), Done);
+    REQUIRE(Tickets(f.queue.Pump(1)) == std::vector<Ticket> { first }); // stops before it reaches `head`
+
+    f.Local(1 * GiB, "m2");
+    CHECK(f.queue.Pump().empty()); // m2's free 4 GiB is still the head's, not the latecomer's
+    f.queue.Settle(holders.back(), Done);
+    CHECK(f.queue.Pump(1).front().ticket == head);
+}
+
 TEST_CASE("AdmissionQueue.over-budget-head-is-not-starved-by-backfill", "[distributed][admission]")
 {
     Fixture f;

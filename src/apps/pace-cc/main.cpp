@@ -75,6 +75,7 @@
 #include "ReactorExchange.hpp"
 #include "RefusalNotice.hpp"
 #include "ReplayGuard.hpp"
+#include "ReplayVerification.hpp"
 #include "ResponseFiles.hpp"
 #include "RootBinding.hpp"
 #include "RootReconciler.hpp"
@@ -1269,6 +1270,63 @@ void AddQueued(std::optional<std::uint64_t>& total, std::optional<std::uint64_t>
         total = total.value_or(0) + *more;
 }
 
+/// What a hit replayed beside its object, and what it takes to put a fresh compile's record in
+/// the same spelling (#1707).
+struct ReplayContext
+{
+    CompileValue const& value;                     ///< The value the hit was served from.
+    PathCanon::Layout const& layout;               ///< This machine's roots.
+    std::filesystem::path const& workingDirectory; ///< What relative paths resolve against.
+    Cc::RootReconciler& reconciler;                ///< Translates the driver's spelling of a root.
+    std::string_view showIncludesMarker;           ///< The prefix this build's include notes carry.
+};
+
+/// Judge what a hit replayed against what the fresh compile that just succeeded wrote, and let a
+/// build that reads its dependencies off the output see the right ones.
+///
+/// The fresh regions take the road a stored one takes -- marker, reconciler, canonical, localized
+/// -- so a spelling only that road changes is never a difference.
+/// @param object What comparing the objects found.
+/// @param cmd The parsed command line; its depfile is the fresh compile's by now.
+/// @param run The fresh compile.
+/// @param replay What the hit replayed.
+/// @return The verdict over everything the hit reproduced.
+[[nodiscard]] Cc::HitComparison VerifyReplay(Cc::HitComparison object,
+                                             Cc::ParsedCommand const& cmd,
+                                             Cc::CompileRun const& run,
+                                             ReplayContext const& replay)
+{
+    auto const grammar = Cc::StreamGrammar(cmd.flavor);
+    std::vector<TextRegion> fresh;
+    for (auto const* stream: { &run.out, &run.err })
+        fresh.push_back(
+            { .grammar = grammar, .bytes = PathCanon::NormalizeIncludeNoteMarker(*stream, replay.showIncludesMarker) });
+    if (!cmd.depPath.empty())
+        if (auto const bytes = Cc::ReadFileBytes(std::filesystem::path { cmd.depPath }))
+            fresh.push_back({ .grammar = PathCanon::Grammar::GccDepfile,
+                              .bytes = std::string { reinterpret_cast<char const*>(bytes->data()), bytes->size() } });
+    for (auto& region: fresh)
+        region.bytes = PathCanon::LocalizeRegion(
+            PathCanon::CanonicalizeRegion(
+                replay.reconciler.Region(region.bytes, region.grammar), region.grammar, replay.layout),
+            region.grammar,
+            replay.layout);
+
+    std::vector<TextRegion> served;
+    served.reserve(replay.value.textRegions.size());
+    for (auto const& region: replay.value.textRegions)
+        served.push_back(
+            { .grammar = region.grammar, .bytes = PathCanon::LocalizeRegion(region.bytes, region.grammar, replay.layout) });
+
+    auto const difference = Cc::CompareReplay(served, fresh, cmd.source, replay.layout, replay.workingDirectory);
+    // Ninja's `deps = msvc` takes the record from the output, and the hit's has gone out already.
+    // It adds up every note it reads, so the fresh output after it completes the record.
+    if (difference.missingDependency.has_value() && PathCanon::CarriesIncludeNotes(grammar))
+        ReplayStreams(Cc::CollapseNotePaths(run.out, grammar, replay.showIncludesMarker),
+                      Cc::CollapseNotePaths(run.err, grammar, replay.showIncludesMarker));
+    return Cc::JudgeReplay(std::move(object), difference);
+}
+
 /// Compile the translation unit again and compare it against the object a hit put
 /// on disk.
 ///
@@ -1290,12 +1348,14 @@ void AddQueued(std::optional<std::uint64_t>& total, std::optional<std::uint64_t>
 /// @param rate One hit in this many is checked; `VerificationOff` checks none.
 /// @param checkout This compile's checkout, which says whose paths a path-record-only
 ///        difference carries (#1787).
+/// @param replay What the hit replayed beside the object, judged once the fresh compile is in.
 /// @return What the comparison found, and what it turned on.
 [[nodiscard]] Cc::HitComparison VerifyServedObject(Cc::ParsedCommand const& cmd,
                                                    std::span<std::string const> argv,
                                                    std::string const& key,
                                                    unsigned rate,
-                                                   Cc::CheckoutRoots const& checkout)
+                                                   Cc::CheckoutRoots const& checkout,
+                                                   ReplayContext const& replay)
 {
     if (!Cc::ShouldVerifyHit(key, rate))
         return { .verdict = Cc::HitVerdict::NotChecked, .comparison = std::nullopt, .detail = {} };
@@ -1319,6 +1379,15 @@ void AddQueued(std::optional<std::uint64_t>& total, std::optional<std::uint64_t>
     for (auto const& file: Cc::ExtraOutputFilesOf(cmd))
     {
         auto path = Pace::PathFromNarrowText(file.path);
+        if (!path.has_value())
+            return { .verdict = Cc::HitVerdict::Inconclusive, .comparison = std::nullopt, .detail = {} };
+        outputs.emplace_back(std::move(*path));
+    }
+    // The depfile too: the compile below rewrites it, and a failed one may leave it empty beside
+    // the served object it is about to put back (#1707).
+    if (!cmd.depPath.empty())
+    {
+        auto path = Pace::PathFromNarrowText(cmd.depPath);
         if (!path.has_value())
             return { .verdict = Cc::HitVerdict::Inconclusive, .comparison = std::nullopt, .detail = {} };
         outputs.emplace_back(std::move(*path));
@@ -1428,7 +1497,9 @@ void AddQueued(std::optional<std::uint64_t>& total, std::optional<std::uint64_t>
             removeAll(firstFreshAll);
         }
     }
-    return comparison;
+    // Last, so the object's own verdict is settled: the record judged is the one on disk now,
+    // which a second compile of the same source wrote just as the first did.
+    return VerifyReplay(std::move(comparison), cmd, run, replay);
 }
 
 /// Report a verification, and say nothing when there is nothing to say.
@@ -1446,7 +1517,8 @@ void ReportVerification(InvocationRecord const& record, Cc::HitComparison const&
     // asked. On Windows every hit is "identical apart from the clock" (#493), so
     // printing that unconditionally would put a line on every hit of every build and
     // teach a reader to filter exactly the stream the loud case arrives on.
-    if (comparison.comparison == Cc::ObjectComparison::EquivalentApartFromVolatile)
+    if (comparison.verdict == Cc::HitVerdict::Matched
+        && comparison.comparison == Cc::ObjectComparison::EquivalentApartFromVolatile)
         Note(record.verbose, std::format("verified the hit for key {}: identical apart from {}", key, comparison.detail));
 
     auto const line = Cc::DescribeVerdict(comparison, key);
@@ -1470,6 +1542,7 @@ void ReportVerification(InvocationRecord const& record, Cc::HitComparison const&
 /// @param key The portable key this compile looked up.
 /// @param fetched What the lookup served, and from which key.
 /// @param checkout This compile's checkout, for the verifier.
+/// @param replay What the hit replayed beside the object, for the verifier.
 /// @return 0, the exit code of a served compile.
 [[nodiscard]] int FinishServedHit(InvocationRecord& record,
                                   Config const& cfg,
@@ -1477,13 +1550,14 @@ void ReportVerification(InvocationRecord const& record, Cc::HitComparison const&
                                   std::span<std::string const> argv,
                                   std::string const& key,
                                   Cc::FetchedObject const& fetched,
-                                  Cc::CheckoutRoots const& checkout)
+                                  Cc::CheckoutRoots const& checkout,
+                                  ReplayContext const& replay)
 {
     // Before the trace, so a build log reads in the order the events happened: the
     // hit, then what verifying it found. Off unless `PACE_VERIFY` names a rate, in
     // which case this costs a whole compile (#423). The SERVED key, because that is the
     // entry an operator reading a `WRONG OBJECT` line has to go and look at.
-    auto const comparison = VerifyServedObject(cmd, argv, fetched.servedKey, cfg.verifyRate, checkout);
+    auto const comparison = VerifyServedObject(cmd, argv, fetched.servedKey, cfg.verifyRate, checkout, replay);
     ReportVerification(record, comparison, fetched.servedKey);
     TraceOutcome(record,
                  Cc::OutcomeOfServedHit(comparison.verdict),
@@ -2273,6 +2347,7 @@ struct MaterializedHit
 /// @param key              The object key to serve.
 /// @param layout           This machine's roots, for localizing the replayed text.
 /// @param workingDirectory The directory this compile runs in.
+/// @param reconciler       Translates a driver's spelling into this build's, for the verifier.
 /// @param checkout         This compile's checkout, for following a root-bound marker.
 /// @return The exit code to return on a hit, or nullopt when not served.
 [[nodiscard]] std::optional<int> TryServeFromCache(InvocationRecord& record,
@@ -2282,6 +2357,7 @@ struct MaterializedHit
                                                    std::string const& key,
                                                    PathCanon::Layout const& layout,
                                                    std::filesystem::path const& workingDirectory,
+                                                   Cc::RootReconciler& reconciler,
                                                    Cc::CheckoutRoots const& checkout)
 {
     auto const payload = FetchRaw(record, cfg, "direct-mode object fetch", key);
@@ -2320,7 +2396,18 @@ struct MaterializedHit
         return std::nullopt;
 
     record.valueBytes = Cc::RestoredValueBytes(*decoded);
-    return FinishServedHit(record, cfg, cmd, argv, key, fetched, checkout);
+    return FinishServedHit(record,
+                           cfg,
+                           cmd,
+                           argv,
+                           key,
+                           fetched,
+                           checkout,
+                           ReplayContext { .value = *decoded,
+                                           .layout = layout,
+                                           .workingDirectory = workingDirectory,
+                                           .reconciler = reconciler,
+                                           .showIncludesMarker = cfg.showIncludesMarker });
 }
 
 /// Whether `RecordManifest` offered a manifest to the cache, so a caller's own line can say so
@@ -2865,7 +2952,8 @@ void NoteNoManifest(InvocationRecord const& record, std::string_view reason)
     record.directMs = MsSince(directStarted);
     // Follow the manifest's pointer to the object, which is stored exactly once
     // under its ordinary preprocessed key.
-    auto served = TryServeFromCache(record, cfg, cmd, argv, manifest->objectKey, layout, workingDirectory, checkout);
+    auto served =
+        TryServeFromCache(record, cfg, cmd, argv, manifest->objectKey, layout, workingDirectory, reconciler, checkout);
     if (served.has_value())
     {
         record.directHit = true;
@@ -3991,7 +4079,19 @@ FetchStep CachedCompile::ServeHit(Cc::CacheOutcome const& outcome)
             // is. Both paths, because a wrong object served through either is the
             // same defect and a feature that covered one would be a feature an
             // operator could not rely on (#423).
-            return FetchStep { .decided = true, .result = FinishServedHit(record, cfg, cmd, argv, key, fetched, checkout) };
+            return FetchStep { .decided = true,
+                               .result = FinishServedHit(record,
+                                                         cfg,
+                                                         cmd,
+                                                         argv,
+                                                         key,
+                                                         fetched,
+                                                         checkout,
+                                                         ReplayContext { .value = *decoded,
+                                                                         .layout = layout,
+                                                                         .workingDirectory = workingDirectory,
+                                                                         .reconciler = reconciler,
+                                                                         .showIncludesMarker = cfg.showIncludesMarker }) };
         }
         if (!Cc::StoresResult(action))
         {

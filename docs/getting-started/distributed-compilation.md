@@ -598,7 +598,8 @@ start it with `--admin-listen` and these count the outcomes.
 | `pace_admission_requeued_after_kill_total` | Compiles asked for again after a worker, or the asking machine's own compile ceiling, killed their compiler for memory. The queue places such a compile only on a machine whose configured budget holds what it is now estimated to need. One requeue per compile; a second kill compiles locally. |
 | `pace_admission_never_fits_total` | Requeued killed compiles that no reported machine's configured budget can hold: each ran alone on its own machine, outside the compile ceiling. A steady rise names translation units larger than any machine's budget. |
 | `pace_admission_forwarded_total` | Queue requests (an admit, a settle) this node relayed to the leader for a launcher on this machine and got the leader's answer to. Written by a node while it does not lead -- a learner, or a voter following another -- and present, reading zero, on the leader: its launchers are answered by its own queue, and it relays again the moment another node takes over. Absent only on a node that runs no consensus. |
-| `pace_admission_forward_failed_total` | Queue requests this node could not relay: the leader could not be reached or proved no identity, went silent or was lost before it answered, or moved more often than a request follows it (twice). The launcher was refused `EndpointBusy` and compiles without the queue, so a steady rise means this machine's builds are running unprotected from the OOM kills the queue prevents. |
+| `pace_admission_forward_failed_total` | Queue requests this node could not relay: the leader could not be reached or proved no identity, went silent or was lost before it answered, or moved more often than a request follows it (twice). This node's own queue then answers the launcher, against this machine's slots and memory budget (the next row), so a steady rise means this machine's builds are not being distributed. |
+| `pace_admission_answered_here_total` | Queue requests this node answered from its own machine's slots and memory budget because no leader was known, none could be reached, or the leader refused. Brief during an election; a rate that lasts is a machine cut off from its fleet. |
 | `pace_admission_forward_abandoned_total` | Relayed queue requests whose launcher left before the leader's answer reached it. The relay's connection to the leader closes with it, and the leader releases the request and counts it in `pace_admission_abandoned_total`. |
 | `pace_admission_queue_depth` | A gauge: requests waiting for admission right now. Absent on a node that schedules nothing. |
 | `pace_admission_charged_bytes{machine}` | A gauge: memory the leader has charged to admitted compiles on each machine, the machine named by its identity key in hex. A machine with nothing charged has no sample. |
@@ -863,12 +864,10 @@ the driver names when asked (`-print-resource-dir`), because they borrow the VC
 toolset and the SDK rather than owning them — so two machines with different
 SDKs or VS languages installed still match. A clang targeting anything else
 carries every directory its `-v` search list names, as GCC does — except the
-machine's own `/usr/local/include` and `/usr/include`, which hold its libraries
-(glibc, every `-devel` package, hand installs) rather than its compiler. On Fedora,
-where this was measured, two machines therefore need the same compiler packages,
-not the same `-devel` set. Debian and Ubuntu also list `/usr/include/<multiarch>`,
-which is still folded, so there two machines still need matching `-dev` sets
-([#1783](https://github.com/LASTRADA-Software/pace/issues/1783)). None of them
+machine's own `/usr/local/include` and `/usr/include`, and Debian and Ubuntu's
+`/usr/include/<multiarch>`, which hold its libraries (glibc, every `-devel` or
+`-dev` package, hand installs) rather than its compiler. Two machines therefore
+need the same compiler packages, not the same library packages. None of them
 derives its fingerprint from `INCLUDE`, which is set per developer command
 prompt and never inherited by a service — so a worker installed as a service
 matches the launchers that talk to it.
