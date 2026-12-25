@@ -661,7 +661,8 @@ is where they are explained one by one.
 | `pace_admission_requeued_after_kill_total` | Compiles asked for again after their compiler was killed for memory, placed only where their estimate fits a machine's configured budget. |
 | `pace_admission_never_fits_total` | Requeued killed compiles no machine's configured budget can hold, run alone on their own machine outside the compile ceiling. |
 | `pace_admission_forwarded_total` | Queue requests this node, which does not lead, relayed to the leader for a launcher on this machine. |
-| `pace_admission_forward_failed_total` | Queue requests this node could not relay to the leader; the launcher compiled without the queue. |
+| `pace_admission_forward_failed_total` | Queue requests this node could not relay to the leader; its own queue answered the launcher instead. |
+| `pace_admission_answered_here_total` | Queue requests this node answered from its own slots and memory budget, because no leader answered. Lasting longer than an election, it is a machine cut off from its fleet. |
 | `pace_admission_forward_abandoned_total` | Relayed queue requests whose launcher left before the leader answered. |
 | `pace_dispatch_worker_registrations_total` | Workers registering. A steady rise means heartbeats are not arriving. |
 | `pace_dispatch_worker_registrations_malformed_total` | A peer named its toolchain, endpoint or version in bytes that are not UTF-8 and was refused. |

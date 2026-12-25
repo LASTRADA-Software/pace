@@ -674,13 +674,14 @@ is refused `lease-endpoint-mismatch` by whatever answers there. `reason` is one 
 request was granted the machine that asked: `0` it asked to (every other grant says this), `1` no
 worker serves its toolchain, `2` every worker that does was excluded, `3` none had room, `6` only
 workers on the machine that asked serve it -- a leader never places a compile there, since that is
-the local compile plus a transfer -- those four for a dispatchable request only -- and, for any
+the local compile plus a transfer, `7` the fleet's queue gave no answer, so the asking machine's own
+node admitted it (#1818) -- those five for a dispatchable request only -- and, for any
 request, local-only included, `4` *never fits*:
 a compile asked for after a kill whose estimate exceeds every reported machine's configured budget,
 run alone here and outside the compile ceiling; and `5` *runs alone*: its estimate exceeds this
 machine's whole budget, which some other machine's holds, so it runs here alone -- outside the
 ceiling once a kill taught that estimate. Neither `5` nor any reason but `4` moves
-`pace_admission_never_fits_total`. `6` exists from version 19: a version-18 launcher would refuse it
+`pace_admission_never_fits_total`. `6` and `7` exist from version 19: a version-18 launcher would refuse them
 as past its last value, compile **unadmitted** and close the connection that held its grant, so a
 request that arrived at version 18 is answered `1` instead, which compiles it on the machine that
 asked under its grant just the same. Every byte is pinned: an `AdmitKind`, `GrantKind`,

@@ -2341,6 +2341,14 @@ path HITs across the two checkouts in every spelling.
   verified cross-checkout `cl` hit is never a `HIT` by design -- and, when the debug records
   witness it, `VERIFY-CROSS-CHECKOUT` with `CROSS-CHECKOUT` on stderr, never `VERIFY-MISMATCH`
   or `WRONG OBJECT` (#1787).
+- **And it checks what the hit REPLAYED, not the object alone** (#1707, `Cc::CompareReplay`): a
+  record that lacks a file the fresh compile read is `WRONG DEPENDENCIES`, recorded as
+  `VERIFY-MISMATCH`, whatever the object says -- the object can be right while the build never
+  rebuilds it. Only a path the record LACKS counts, only among those this build answers for
+  (`ReplayedDependencyPaths`), and as a location rather than a spelling: the fresh record takes
+  the road a stored one takes. Output that differs is said and stays a `HIT`, because the key
+  leaves out the compiler's language on purpose and a worker compiles preprocessed text. The
+  depfile is set aside and put back with the object when the fresh compile fails.
 - **Residuals, stated where they apply**: a root reached through an alias neither spelling
   names is not found; and two spellings of ONE root that tokenize alike share the
   portable key, so only an exported root spelled differently keys apart.
@@ -3217,8 +3225,8 @@ nobody can account for.
   portably but never dispatched: no MSVC-family worker maps the paths it records itself.
 - **[#1699](https://github.com/LASTRADA-Software/pace/issues/1699)** — `PathCanon`'s comparison case-folds on POSIX layouts, and a prefix-map head's trailing separator
   is lost in the key.
-- **[#1707](https://github.com/LASTRADA-Software/pace/issues/1707)** — the verifier compares only the object, not the depfile or the replayed streams, and the servers
-  count hits on values the launcher then rejects (the store, stale and failed-verify outcomes landed).
+- **[#1707](https://github.com/LASTRADA-Software/pace/issues/1707)** — the servers count hits on values the launcher then rejects; a launcher's refusal never
+  travels back to them (the launcher's own outcomes and the depfile and output checks landed).
 - **[#1708](https://github.com/LASTRADA-Software/pace/issues/1708)** — lower-severity robustness: atomic temp names that can collide across PID namespaces, an object
   stored without checking this run wrote it, `flush_all <delay>` ignored, an in-memory decompression
   failure answered as an empty value.

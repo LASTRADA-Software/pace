@@ -32,6 +32,7 @@
 #include "LiveNodeConfig.hpp"
 #include "LiveStatsResponder.hpp"
 #include "LiveStatsSources.hpp"
+#include "LocalAdmission.hpp"
 #include "MachineBudget.hpp"
 #include "McpActionTools.hpp"
 #include "McpEndpoint.hpp"
@@ -686,24 +687,27 @@ struct RouteParts
 }
 
 /// The relay a launcher's `ADMIT` reaches on a node that does not lead (#1728): the connection it dials
-/// to the leader and the forwarder that speaks over it. Two members of one object so that the pair is
-/// declared where the surface that routes to it can be destroyed first, and the forwarder -- which
-/// borrows the dialer -- is destroyed before it.
+/// to the leader, this machine's own queue for when no leader answers (#1818), and the forwarder that asks
+/// both. Members of one object so that they are declared where the surface that routes to them can be
+/// destroyed first, and the forwarder -- which borrows the other two -- is destroyed before them.
 struct AdmissionRelay
 {
     std::optional<Node::ProvenSchedulerDialer> dialer;
+    std::optional<Node::LocalAdmission> local;
     std::optional<Node::AdmitForwarder> forwarder;
 };
 
 /// What `StartAdmissionRelay` reads, none of it owned.
 struct AdmissionRelayParts
 {
-    NodeConfig const& cfg;                                      ///< The configuration the node runs under.
-    std::optional<Node::NodeProofClient> const& prover;         ///< The identity prover; engaged on every start.
-    Node::NodeIoLoop& nodeIo;                                   ///< The loop the relay dials and waits on.
-    Node::KnownSchedulingLeader const& leader;                  ///< Where the leader is, as last learned.
-    IMetricsSink& metrics;                                      ///< Where the relay counts.
-    Node::HeldChargeRegistry& held;                             ///< The machine's ledger of held charges.
+    NodeConfig const& cfg;                              ///< The configuration the node runs under.
+    std::optional<Node::NodeProofClient> const& prover; ///< The identity prover; engaged on every start.
+    Node::NodeIoLoop& nodeIo;                           ///< The loop the relay dials and waits on.
+    Node::KnownSchedulingLeader const& leader;          ///< Where the leader is, as last learned.
+    IMetricsSink& metrics;                              ///< Where the relay counts.
+    Node::HeldChargeRegistry& held;                     ///< The machine's ledger of held charges.
+    /// This machine's budget and what it holds, `held` included: what its own queue admits against.
+    Node::LocalAdmission::MachineReportSource machine;
     Cc::IAdvertisedEndpointSource const* announced;             ///< This node's own `0xFC` endpoint, never dialled.
     std::optional<Node::SchedulingRedirectResponder>& redirect; ///< The redirect surface, when this node has one.
     Node::SchedulerTier* tier;                                  ///< The scheduler tier, when this node runs one.
@@ -730,8 +734,10 @@ void StartAdmissionRelay(AdmissionRelay& relay, AdmissionRelayParts const& parts
     if (!parts.prover.has_value())
         throw std::logic_error { "forwarding admission needs the identity prover, which every start builds" };
     relay.dialer.emplace(*parts.prover, parts.nodeIo.Connector(), parts.nodeIo.Reactor());
+    relay.local.emplace(
+        parts.nodeIo.Reactor(), parts.metrics, parts.held, parts.machine, Node::CompileEstimateDefaultOf(parts.cfg));
     relay.forwarder.emplace(
-        parts.leader, *relay.dialer, parts.nodeIo.Reactor(), parts.metrics, &parts.held, parts.announced);
+        parts.leader, *relay.dialer, parts.nodeIo.Reactor(), parts.metrics, &parts.held, parts.announced, &*relay.local);
     if (parts.redirect.has_value())
         parts.redirect->ForwardAdmissionWith(*relay.forwarder);
     if (parts.tier != nullptr)
@@ -1816,6 +1822,17 @@ void StartAdmissionQueue(std::optional<Node::AdmissionResponder>& responder,
                                               .leader = knownSchedulingLeader,
                                               .metrics = metrics,
                                               .held = leaseCharges,
+                                              // The presence round's own derivation, read afresh per grant: a
+                                              // reload and the pressure watcher reach this queue as they reach
+                                              // the leader's.
+                                              .machine =
+                                                  [&endpointConfig, &capacity, &machineHeld, &publishedPressure] {
+                                                      return Node::MachineBudgetOf(
+                                                          endpointConfig.Current(),
+                                                          capacity.Current(),
+                                                          machineHeld.Held(),
+                                                          publishedPressure.Current().value_or(Node::MachinePressure {}));
+                                                  },
                                               .announced = &announced,
                                               .redirect = schedulingRedirect,
                                               .tier = schedulerTier.get() });

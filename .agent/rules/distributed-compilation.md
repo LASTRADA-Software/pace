@@ -4155,6 +4155,20 @@ Each rule below is a shape a plausible simpler design gets wrong, and none of th
   charged to no machine. `PACE_SCHEDULER` keeps one meaning, where a `LEASE` goes when no queue
   answers, and a plan is refused for a remembered-unreachable endpoint only when EVERY place it could
   be spent was unreached (`Cc::PlanUnreachableAt`).
+- **No answer from the fleet's queue is answered by the launcher's OWN node, never by a refusal**
+  (#1818, `Node::LocalAdmission`). A follower with no leader to relay to used to refuse, and a refused
+  launcher compiles holding nothing: a build's whole `-j` at once, on a machine whose node knew its
+  slots and budget -- on the workstation that reported it, 9,973 compiles. So whatever the leader did
+  short of granting (unknown, unreached, silent, moving, or refusing) sends the request to the node's own
+  `AdmissionQueue`, with no placement source and the same rules. Three things there are load-bearing.
+  **One grant per machine report** (`Pump(1)`): what a leader granted before it went, and the worker's
+  own compiles, are in no ledger of this queue and reach it only through the report, so several grants
+  against one reading admit several compiles into one free slot. **A waiting request goes back to a leader
+  that returns, and is not sent to ask at every look** (`LeaderMayAnswer`): the leader that just failed is
+  usually still named, and each ask costs a dial. **`AdmitForwarder::Relays` covers this queue's hold as
+  well as a relay's**, or a voter elected mid-compile routes the settle to its scheduler, which holds
+  nothing for it. The trade accepted: a launcher that used to try a `LEASE` at `PACE_SCHEDULER` after
+  the refusal now compiles here under its grant, so a leader reachable only that way is not used.
 - **A launcher fails OPEN only where no queue ANSWERED.** An unreachable, refusing or unreadable
   node costs the build nothing, and a launcher whose FETCH already found the node unreachable does
   not dial it again: on Windows a refused loopback connect can take the whole connect budget. The

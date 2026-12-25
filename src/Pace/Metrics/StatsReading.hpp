@@ -572,22 +572,22 @@ struct CounterSoleWriter
 /// a row silently absent from the attribution and indistinguishable from one nobody had
 /// considered, cannot recur by omission ([#1501](https://github.com/LASTRADA-Software/pace/issues/1501)).
 ///
-/// **How the rows are attributed**, since a scan for `Increment(Counter::X)` finds only 72
-/// of them and would have rendered the other 184 absent -- the same defect as the bug, three
+/// **How the rows are attributed**, since a scan for `Increment(Counter::X)` finds only 73
+/// of them and would have rendered the other 185 absent -- the same defect as the bug, three
 /// times larger. The rows are written by five mechanisms, and reading only `SurfaceRefusal`
-/// tables (the obvious reading of *written through `Refuse(row)`*) reaches 152 of the 184 and
+/// tables (the obvious reading of *written through `Refuse(row)`*) reaches 153 of the 185 and
 /// leaves 32 looking unwritten:
 ///
 /// | mechanism | rows |
 /// |---|---|
-/// | a `.counter` table row, spent by `Refuse(row)`, `RefuseAs` or an outcome table's reader | 153 |
+/// | a `.counter` table row, spent by `Refuse(row)`, `RefuseAs` or an outcome table's reader | 154 |
 /// | a `LeaseToken.hpp` outcome row's `workerCounter` | 10 |
 /// | returned by a classifier for its caller to spend | 6 |
 /// | a named member of a counter table (`CacheTierProfile`, the pressure watcher's level table) | 20 |
-/// | `Increment(Counter::X)` directly | 72 |
+/// | `Increment(Counter::X)` directly | 73 |
 ///
-/// The column sums past the row count because five rows are written two ways -- and the 152 above is not
-/// the 153 here: 153 rows HAVE a refusal row, and 152 of those have no increment site, which is
+/// The column sums past the row count because five rows are written two ways -- and the 153 above is not
+/// the 154 here: 154 rows HAVE a refusal row, and 153 of those have no increment site, which is
 /// what a `SurfaceRefusal`-only reading would reach. Two figures one apart, measuring different
 /// things, is exactly how a census comes to be quoted wrong, so both are asserted.
 ///
@@ -1073,6 +1073,8 @@ inline constexpr std::array CounterSoleWriterTable {
     CounterSoleWriter { .counter = IMetricsSink::Counter::AdmissionForwardFailed,
                         .surface = MetricsSurface::AdmissionForwarding },
     CounterSoleWriter { .counter = IMetricsSink::Counter::AdmissionForwardAbandoned,
+                        .surface = MetricsSurface::AdmissionForwarding },
+    CounterSoleWriter { .counter = IMetricsSink::Counter::AdmissionAnsweredHere,
                         .surface = MetricsSurface::AdmissionForwarding },
     CounterSoleWriter { .counter = IMetricsSink::Counter::McpRequestsRefusedNotLoopback,
                         .surface = MetricsSurface::NodeMcp },

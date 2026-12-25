@@ -431,7 +431,7 @@ launcher's cache key is made of. Before `apps/pace-cc/`, `CompileCache/`.
   place, dedup is woken by STORE, and a worker failure settles `NotStored`.
 - Every node sends its `MachineBudget`, `--slots=0` included, and that is not a worker registration;
   a failover admits nothing on a machine before its report, charging `max(charged, held)`.
-- Every non-leader, voter or learner, forwards `Admit`/`Settle` inline to the leader, never to itself.
+- Every non-leader forwards `Admit`/`Settle` to the leader, never to itself; unanswered, its OWN queue admits (#1818).
 - A heartbeat age is a duration on a report, never a `TimePoint` on `WorkerInfo` — a raw instant
   breaks every `ManualClock` test.
 - A CoW store file is claimed exclusively at `Open` and a second opener is refused by name

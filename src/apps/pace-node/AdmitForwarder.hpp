@@ -40,6 +40,8 @@ class ConnectionScope;
 namespace Pace::Node
 {
 
+class LocalAdmission;
+
 /// @file AdmitForwarder.hpp
 /// The follower's half of the fleet compile queue (#1728): a node that does not lead -- a learner, or a
 /// voter following another (Ruling 10) -- relays the admission exchange a launcher on ITS machine opens
@@ -207,16 +209,19 @@ struct ForwardPolicy
 /// judgement: an upstream silent for `ForwardPolicy::upstreamIdle` is dropped and the client refused, so a dead
 /// leader behind this node's healthy pulse is noticed rather than masked.
 ///
-/// **Failure fails open, promptly.** A leader that cannot be dialled or proven, a connection lost or
-/// silent before the reply, and a leader that moved more often than a request follows it are each
-/// answered `EndpointBusy` -- one counted row, `AdmissionForwardFailed` -- so `pace-cc` compiles without
-/// the queue instead of waiting. A `NotLeader` that names a new leader is followed transparently, at
-/// most `MaxForwardHops` times, before any grant; the request loses its place in the queue, as the spec
+/// **No grant from the leader means this machine's own queue** (#1818, `LocalAdmission`). A leader that is
+/// not known, cannot be dialled or proven, is lost or silent before the reply, moved more often than a
+/// request follows it, or answered with a refusal has admitted nothing, and a launcher told so compiles
+/// holding nothing -- a build's whole `-j` at once. So the request waits for this machine's own slots and
+/// memory instead, and goes back to the leader when one may answer again (`LeaderMayAnswer`). Each failure is
+/// still counted, `AdmissionForwardFailed`. Without a local queue (null) the launcher is refused as it was:
+/// `EndpointBusy` for a failure, the leader's own words for a refusal. A `NotLeader` that names a new leader is followed
+/// transparently, at most `MaxForwardHops` times, before any grant; the request loses its place in the queue, as the spec
 /// accepts for a failover. After a grant an upstream loss ends the client connection. A grant that does
 /// not decode is the same failure, never relayed: this node cannot tell what it would be holding.
 ///
 /// **Never to itself.** A leader endpoint, or a redirect, naming the endpoint THIS node announces is
-/// answered `NotLeader` naming nobody rather than dialled: a node that has just stopped leading may
+/// no leader at all rather than dialled: a node that has just stopped leading may
 /// still be named for a moment, and a relay to itself would come straight back. The router that sends
 /// a request here asks the mirror question (`SchedulerResponder`): a request on a connection that
 /// proved this machine's own key is never forwarded again, whatever its spelling of the address.
@@ -244,6 +249,8 @@ class AdmitForwarder final: public IFrameResponder
     ///        (`HeldChargeRegistry`); null for a node that reports none. Must outlive every connection.
     /// @param self The `0xFC` endpoint this node announces, read per dial, so a leader or a redirect
     ///        naming it is refused rather than dialled; null where nothing is announced. Must outlive this.
+    /// @param local This machine's own queue, for a request no leader answered; null to refuse it instead.
+    ///        Must outlive this.
     /// @param policy The cadence and the bound on the leader's silence.
     AdmitForwarder(ISchedulingLeaderSource const& leader,
                    IUpstreamDialer& dialer,
@@ -251,6 +258,7 @@ class AdmitForwarder final: public IFrameResponder
                    IMetricsSink& metrics,
                    HeldChargeRegistry* held,
                    Cc::IAdvertisedEndpointSource const* self,
+                   LocalAdmission* local,
                    ForwardPolicy policy = {}) noexcept;
 
     /// @param opRaw A verb, as received.
@@ -262,11 +270,11 @@ class AdmitForwarder final: public IFrameResponder
     /// @return True when this relays @p opRaw from @p peer: a served verb, from this machine.
     [[nodiscard]] static bool ForwardsFor(PeerIdentity const& peer, std::uint8_t opRaw) noexcept;
 
-    /// Whether @p scope holds a connection to the leader this forwarder left there -- a grant awaiting
-    /// its `SETTLE`, or a ticket a worker refused awaiting its `ADMIT` -- so its next frame is this
-    /// forwarder's to relay, whoever leads by then.
+    /// Whether @p scope holds something this forwarder left there -- a connection to the leader, with a
+    /// grant awaiting its `SETTLE` or a ticket a worker refused awaiting its `ADMIT`, or a grant of this
+    /// machine's own queue -- so its next frame is this forwarder's to answer, whoever leads by then.
     /// @param scope A client connection's scope.
-    /// @return True while the connection holds such a link.
+    /// @return True while the connection holds either.
     [[nodiscard]] static bool Relays(ConnectionScope const& scope) noexcept;
 
     /// Relay one `ADMIT` or `SETTLE`.
@@ -365,12 +373,34 @@ class AdmitForwarder final: public IFrameResponder
     }
 
   private:
-    /// Relay an `ADMIT`, dialling the leader when the connection has no upstream yet.
+    /// What asking the leader came to.
+    struct LeaderAnswer
+    {
+        FrameReply reply;     ///< What to answer the client, unless this machine's own queue decides instead.
+        bool granted {};      ///< The leader admitted it: `reply` is its grant, and nothing else decides.
+        std::string asked {}; ///< The leader this node named when it asked; empty when it knew none.
+    };
+
+    /// Tells a request waiting in this machine's own queue when the leader is worth asking again.
+    ///
+    /// Not merely *a leader is named*: the one that just failed is usually still named, and asking it once per
+    /// look would spend a dial each time. So: another leader is named, one is named after none was, or some
+    /// other request has been granted since -- the same leader, answering again.
+    class LeaderMayAnswer;
+
+    /// Answer an `ADMIT`: from the leader, else from this machine's own queue.
     /// @param frame The request; must outlive the task.
     /// @param scope The client connection's scope.
     /// @return The reply.
-    [[nodiscard]] core::async::Task<FrameReply> RelayAdmit(std::span<std::byte const> frame,
-                                                           std::shared_ptr<ConnectionScope> scope);
+    [[nodiscard]] core::async::Task<FrameReply> AnswerAdmit(std::span<std::byte const> frame,
+                                                            std::shared_ptr<ConnectionScope> scope);
+
+    /// Relay an `ADMIT`, dialling the leader when the connection has no upstream yet.
+    /// @param frame The request; must outlive the task.
+    /// @param scope The client connection's scope.
+    /// @return What the leader answered, or why it did not.
+    [[nodiscard]] core::async::Task<LeaderAnswer> RelayAdmit(std::span<std::byte const> frame,
+                                                             std::shared_ptr<ConnectionScope> scope);
 
     /// Relay a `SETTLE` over the upstream connection the client connection holds.
     /// @param frame The request; must outlive the task.
@@ -385,7 +415,9 @@ class AdmitForwarder final: public IFrameResponder
     IMetricsSink& _metrics;                     ///< Where the counters go.
     HeldChargeRegistry* _held;                  ///< Where a forwarded local lease is recorded; may be null.
     Cc::IAdvertisedEndpointSource const* _self; ///< This node's own endpoint, never dialled; may be null.
+    LocalAdmission* _local;                     ///< This machine's own queue; may be null.
     ForwardPolicy _policy;                      ///< The cadence and the bound on the leader's silence.
+    std::uint64_t _grants {};                   ///< Grants relayed so far: a leader that answers.
 };
 
 } // namespace Pace::Node

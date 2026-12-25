@@ -191,6 +191,7 @@ set(_pace_cc_sources
     RefusalNotice.cpp
     ResponseFiles.cpp
     ReplayGuard.cpp
+    ReplayVerification.cpp
     ReachabilityMemo.cpp
     RootBinding.cpp
     RootReconciler.cpp
@@ -340,6 +341,7 @@ if(PACE_BUILD_TESTS)
         RefusalNotice_test.cpp
         ResponseFiles_test.cpp
         ReplayGuard_test.cpp
+        ReplayVerification_test.cpp
         ReachabilityMemo_test.cpp
         RootBinding_test.cpp
         StreamGrammar_test.cpp
