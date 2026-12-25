@@ -76,9 +76,9 @@ only prevents a wrong action is half a rule while the right one is unstated
 belongs here is the part that constrains the code.
 
 **One code, two events, and WHERE decides which.** `Open` is not a scan: it reads
-the two meta slots, walks the free list and looks up two reserved keys — the
-in-flight-conversion marker and the format marker — and `Replay()` is deliberately
-a no-op. **The free-list walk is LIVE on every store, under every durability** (#1624; it was every
+the two meta slots, walks the free list and looks up three reserved keys — the
+in-flight-conversion marker, the format marker and the store state — and no record
+is enumerated. **The free-list walk is LIVE on every store, under every durability** (#1624; it was every
 batched store until then), and this paragraph said the opposite until the file-growth fix:
 `FilePageStore` writes the list with every meta and overrides the `freeRoot` that `CommitTxn` still pins to
 `None`, so the walk reads real pages and its `Corrupt` refusals are reachable by damage.
@@ -86,7 +86,7 @@ A free-list LINK past the end of the file is one of them; an ENTRY past the end 
 because the store now truncates its free tail after a durable flush and both surviving
 metas may still name the cut ids. No list page a surviving meta names is ever cut, which
 is what keeps the link check a damage check. So the reach that can refuse is the meta
-slots, the free-list chain and the two reserved keys. Damage inside that reach refuses the process to start, and damage
+slots, the free-list chain and the three reserved keys. Damage inside that reach refuses the process to start, and damage
 anywhere else is found per key while the process serves. Both `pace-kv` and
 `pace-node` treat a store that will not open as **fatal**, on purpose
 — the operator named a path, and coming up without it delivers less than was
@@ -153,7 +153,8 @@ under a different break:
   the entry below for the year this was two rules that disagreed.
 
   The fixtures still SEED with `Batched` and state it, and the reason is the
-  store's SHAPE rather than the property. Measured, seeding two sessions of five
+  store's SHAPE rather than the property. They flush by hand between generations, since a
+  session's first write now flushes on its own. Measured before that, seeding two sessions of five
   `Set`s at each durability: `Batched` gives A at txn 11 and B at txn 6, one slot
   per generation; `Fsync` gives A at 10 and B at 11, **both inside generation
   2**, which collapses the "live commit against previous commit" the rows are
@@ -297,8 +298,8 @@ either (#175).
 `RecordFormats()`.** That table *is* the migration policy stated as data: bumping
 `CurrentFormatVersion` without adding a row is the decision to discard every
 existing store, and a decision made by deleting a line is one somebody makes on
-purpose. Two `static_assert`s hold the table to the version — it ends at
-`CurrentFormatVersion`, and every row sits at its own index from the first,
+purpose. Two `static_assert`s hold the table to the version — it ends one short of
+`CurrentFormatVersion`, which `ParseRecord` reads and nothing converts from, and every row sits at its own index from the first,
 checked row by row. Arithmetic on the ends is not enough: `{3, 5, 5}` has the
 right first version, last version and length, and silently cannot read v4.
 
@@ -482,6 +483,53 @@ a **round trip** — the code is fed back through `ClassifyLockFailure` and must
 condition `EWOULDBLOCK`/`EAGAIN` and `ERROR_SHARING_VIOLATION` and a named one would make the
 case a statement about the host it was written on.
 
+## What a restart must not undo
+
+<!-- agent-tripwire: What a restart must not undo is ON DISK -->
+
+Three promises this tier made were kept in memory, and each was broken by a restart that lost
+nothing else (#1690, #1703, #1704). Format 5 is the three of them.
+
+**The flush generation and a CAS ceiling are one reserved record, `StoreStateKey`.** A flush
+raises a number and leaves the records, so a store that forgets the number serves everything the
+flush purged. A CAS token is a promise that nobody else holds it, so a store that starts again
+at 1 lets a client overwrite a value it never read.
+
+- **The record is staged in the SAME transaction as the write that needs it** (`StageStoreState`),
+  so no crash keeps an entry and loses the reservation its token came from, **and then
+  flushed**: under `Batched` a commit is not durable, and the answer a client already has is.
+  That is one flush per `FLUSH`, one per session, and one per `CasReservation` tokens.
+- **Tokens are reserved in blocks and a reopened store starts AT the ceiling**, never at the
+  highest token stored plus one. That figure would need a scan of the store at `Open`, and it
+  would still be wrong: the client may hold a token whose entry has since been deleted.
+- **A state the disk refused is not an error the caller sees, and is not forgotten either.**
+  `_durableState` moves only when the flush succeeded, so the next write or the next expiry
+  sweep stages it again.
+- **Every opened store carries the record**, which is what `ReservedKeys()`'s column claims and
+  `itemCount` depends on. One missing it is `Corrupt`.
+
+**An expiry is stored as a wall-clock instant, because a steady clock restarts with the machine.**
+Everything above this tier speaks steady time and still does: `WallClockOffset` is sampled once
+per open store and applied where a record is encoded and parsed. Once per SESSION rather than
+per record, so an expiry round-trips exactly and a stepped clock moves nothing that is being
+served. What is left is the wall clock being wrong, in two directions: a suspend or a forward
+step during a session ends a TTL early at the next start, which is a miss; **a start whose wall
+clock reads earlier than the one the record was written under extends it**, and nothing on disk
+can tell that apart from no time having passed.
+
+**The conversion carries over what the old build would have served, not what it should have.**
+An older store does not say which generation was live, nor whether the machine has rebooted since
+a TTL was written. So every record lands in the first generation -- a flush from before the
+conversion has to be repeated -- and a TTL a reboot had already extended stays extended. The
+alternative was to drop entries on a guess. Normalising the generation is not cosmetic: a record
+numbered ABOVE the live one survives the next flush.
+
+**Nothing that can fail stands between the tree dropping a key and the mirror agreeing** (#1749).
+The ticket named the reclaim log, which cannot throw (`IReclaimLog::Record` is `noexcept`). What
+could was one step earlier: `EraseEntry` frees the overflow chain after its commit, and freeing
+allocates. `FreeChain` is `noexcept` now and stops early instead, leaking the tail as it does
+behind a damaged page.
+
 ## What a reopened store can name
 
 <!-- agent-tripwire: The LRU mirror holds what this SESSION touched -->
@@ -574,13 +622,8 @@ not support. It undercounts, which is the honest direction.
 
 <!-- agent-tripwire: none: deferred work, tracked as GitHub issues; AGENT.md tripwires rules, not residuals -->
 
-- **[#1690](https://github.com/LASTRADA-Software/pace/issues/1690)** — `flush_all` is undone by a restart: the live generation starts at 1 on every open and is never
-  persisted, so purged values come back. Persisting it is a format change (a reserved record), which
-  is why it was not folded into the fix batch that filed it.
 - **[#1702](https://github.com/LASTRADA-Software/pace/issues/1702)** — a failed batched flush can leave the failed write's meta pending, so shutdown writes a tree
   whose pages are already on the free list.
-- **[#1703](https://github.com/LASTRADA-Software/pace/issues/1703)** — CAS tokens restart at 1 on reopen while stored records keep theirs.
-- **[#1704](https://github.com/LASTRADA-Software/pace/issues/1704)** — TTLs are stored on the boot-relative `steady_clock`, so a reboot extends every stored TTL.
 - **[#1633](https://github.com/LASTRADA-Software/pace/issues/1633)** — under Fsync, a
   meta that `CommitMetaLocked` has written whose fsync then FAILS leaves `_lastDurableSlot`
   where it was, and `CowTree::AbortTxn` returns that transaction's pages to `_freeList`. The

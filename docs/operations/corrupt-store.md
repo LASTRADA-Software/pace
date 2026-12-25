@@ -34,14 +34,14 @@ That depends entirely on **where** the damage is, and the two answers are
 different events.
 
 Opening a store is not a scan. It reads the two meta slots, walks the free list,
-and looks up two reserved keys — the in-flight-conversion marker and the format
-marker. Nothing enumerates the records.
+and looks up three reserved keys — the in-flight-conversion marker, the format
+marker and the store's own state. Nothing enumerates the records.
 
 **The free-list walk is real.** The store writes its list of free pages at every
 commit, under every `--storage-durability` setting, and `Open` follows that chain: a
 link in it that points past the end of the file, or loops, refuses the store with
 `Corrupt`. Everything below about `Corrupt` is therefore about the **meta slots, the
-free-list chain and the two reserved keys**. A free-list *entry* past the end of the
+free-list chain and the three reserved keys**. A free-list *entry* past the end of the
 file is not damage: the store cuts free pages off the end of its file after a durable
 commit, and the last list written may still name them.
 

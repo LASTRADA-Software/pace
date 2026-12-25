@@ -16,6 +16,7 @@
 #include <expected>
 #include <format>
 #include <limits>
+#include <new>
 #include <optional>
 #include <ranges>
 #include <span>
@@ -164,44 +165,18 @@ namespace
         return true;
     }
 
-    /// Convert a steady-clock TimePoint to a microsecond count for storage.
-    /// `core::platform::SteadyTimePoint::max()` (never expires) is stored as INT64_MAX.
-    [[nodiscard]] std::int64_t TimePointToMicros(core::platform::SteadyTimePoint tp)
+    /// `lhs + rhs`, held at the ends of the range instead of overflowing.
+    /// @param lhs Any value; may come off disk.
+    /// @param rhs Any value.
+    /// @return The saturated sum.
+    [[nodiscard]] constexpr std::int64_t SaturatingAdd(std::int64_t lhs, std::int64_t rhs) noexcept
     {
-        if (tp == core::platform::SteadyTimePoint::max())
-            return std::numeric_limits<std::int64_t>::max();
-        if (tp == core::platform::SteadyTimePoint::min())
-            return std::numeric_limits<std::int64_t>::min();
-        return std::chrono::duration_cast<std::chrono::microseconds>(tp.time_since_epoch()).count();
-    }
-
-    [[nodiscard]] core::platform::SteadyTimePoint MicrosToTimePoint(std::int64_t v)
-    {
-        if (v == std::numeric_limits<std::int64_t>::max())
-            return core::platform::SteadyTimePoint::max();
-        if (v == std::numeric_limits<std::int64_t>::min())
-            return core::platform::SteadyTimePoint::min();
-
-        // Clamped, because this number comes off DISK and the clock counts in
-        // nanoseconds: constructing the time point multiplies by a thousand, and
-        // a microsecond count that does not fit overflows a signed integer --
-        // undefined behaviour rather than a wrong timestamp, on a path any
-        // damaged record can reach. UBSan trips on it, which is how it was
-        // found: the first test to feed the parser arbitrary bytes reached it
-        // immediately.
-        //
-        // The sentinels above are the only values that MEAN anything at the
-        // extremes, so anything else out there is a damaged field, and the
-        // nearest representable instant is a better answer than a trap.
-        constexpr auto MaxMicros =
-            std::chrono::duration_cast<std::chrono::microseconds>(core::platform::SteadyTimePoint::duration::max()).count();
-        constexpr auto MinMicros =
-            std::chrono::duration_cast<std::chrono::microseconds>(core::platform::SteadyTimePoint::duration::min()).count();
-        if (v >= MaxMicros)
-            return core::platform::SteadyTimePoint::max();
-        if (v <= MinMicros)
-            return core::platform::SteadyTimePoint::min();
-        return core::platform::SteadyTimePoint { std::chrono::microseconds { v } };
+        using Limits = std::numeric_limits<std::int64_t>;
+        if (rhs > 0 && lhs > Limits::max() - rhs)
+            return Limits::max();
+        if (rhs < 0 && lhs < Limits::min() - rhs)
+            return Limits::min();
+        return lhs + rhs;
     }
 
     [[nodiscard]] CowTree::BytesView KeyView(std::string_view sv) noexcept
@@ -341,6 +316,54 @@ namespace
 
 } // namespace
 
+CowTreeStorage::WallClockOffset CowTreeStorage::WallClockOffset::Sample(Options const& options) noexcept
+{
+    using std::chrono::duration_cast;
+    using std::chrono::microseconds;
+    auto const wall = duration_cast<microseconds>(options.wallClock.now().time_since_epoch()).count();
+    auto const steady = duration_cast<microseconds>(options.steadyClock->now().time_since_epoch()).count();
+    return { .micros = wall - steady };
+}
+
+std::int64_t CowTreeStorage::WallClockOffset::ToStored(core::platform::SteadyTimePoint when) const noexcept
+{
+    if (when == core::platform::SteadyTimePoint::max())
+        return std::numeric_limits<std::int64_t>::max();
+    if (when == core::platform::SteadyTimePoint::min())
+        return std::numeric_limits<std::int64_t>::min();
+    return SaturatingAdd(std::chrono::duration_cast<std::chrono::microseconds>(when.time_since_epoch()).count(), micros);
+}
+
+core::platform::SteadyTimePoint CowTreeStorage::WallClockOffset::FromStored(std::int64_t stored) const noexcept
+{
+    if (stored == std::numeric_limits<std::int64_t>::max())
+        return core::platform::SteadyTimePoint::max();
+    if (stored == std::numeric_limits<std::int64_t>::min())
+        return core::platform::SteadyTimePoint::min();
+
+    // Clamped, because this number comes off DISK and the clock counts in
+    // nanoseconds: constructing the time point multiplies by a thousand, and
+    // a microsecond count that does not fit overflows a signed integer --
+    // undefined behaviour rather than a wrong timestamp, on a path any
+    // damaged record can reach. UBSan trips on it, which is how it was
+    // found: the first test to feed the parser arbitrary bytes reached it
+    // immediately.
+    //
+    // The sentinels above are the only values that MEAN anything at the
+    // extremes, so anything else out there is a damaged field, and the
+    // nearest representable instant is a better answer than a trap.
+    constexpr auto MaxMicros =
+        std::chrono::duration_cast<std::chrono::microseconds>(core::platform::SteadyTimePoint::duration::max()).count();
+    constexpr auto MinMicros =
+        std::chrono::duration_cast<std::chrono::microseconds>(core::platform::SteadyTimePoint::duration::min()).count();
+    auto const steady = SaturatingAdd(stored, -micros);
+    if (steady >= MaxMicros)
+        return core::platform::SteadyTimePoint::max();
+    if (steady <= MinMicros)
+        return core::platform::SteadyTimePoint::min();
+    return core::platform::SteadyTimePoint { std::chrono::microseconds { steady } };
+}
+
 CowTreeStorage::CowTreeStorage(Options options) noexcept:
     _options { std::move(options) }
 {
@@ -391,6 +414,7 @@ std::expected<std::unique_ptr<CowTreeStorage>, StorageError> CowTreeStorage::Ope
 
 std::expected<void, StorageError> CowTreeStorage::Initialize()
 {
+    _wallOffset = WallClockOffset::Sample(_options);
     _tree = std::make_unique<CowTree::CowTree>(*_store);
     if (auto const r = _tree->Open(); !r.has_value())
         return std::unexpected(TranslateError(r.error(), "CowTree::Open"));
@@ -405,7 +429,7 @@ std::expected<void, StorageError> CowTreeStorage::Initialize()
     _storeKeyBytes = _tree->KeyBytes();
     if (auto const r = EnsureFormatVersion(); !r.has_value())
         return std::unexpected(r.error());
-    if (auto const r = Replay(); !r.has_value())
+    if (auto const r = LoadStoreState(); !r.has_value())
         return std::unexpected(r.error());
     _stats.bytesLimit = _options.maxBytes;
     return {};
@@ -422,8 +446,9 @@ namespace
 
         /// Whether a store this build has successfully OPENED is holding this record.
         ///
-        /// True for the format marker: `EnsureFormatVersion` stamps a brand-new store and
-        /// refuses every store carrying none, so an opened store always has exactly it.
+        /// True for the format marker and the store state: `EnsureFormatVersion` stamps both
+        /// into a brand-new store, the conversion writes both, and a store missing either is
+        /// refused, so an opened store always has exactly one of each.
         ///
         /// False for the migration marker -- and that is a CONSEQUENCE of the same
         /// function rather than a fact about the marker itself: an interrupted conversion
@@ -445,6 +470,7 @@ namespace
         return std::array {
             ReservedKey { .key = CowTreeStorage::FormatMarkerKey, .onEveryOpenedStore = true },
             ReservedKey { .key = CowTreeStorage::MigrationMarkerKey, .onEveryOpenedStore = false },
+            ReservedKey { .key = CowTreeStorage::StoreStateKey, .onEveryOpenedStore = true },
         };
     }
 
@@ -494,6 +520,10 @@ namespace
         /// prevent it.
         std::uint32_t toVersion { 0 };
 
+        /// The highest CAS token among the records already converted. The run that
+        /// finishes sets the store's CAS ceiling from it, and by then has not read them.
+        std::uint64_t highestCas { 0 };
+
         /// The last key that run converted. Everything at or below it is
         /// already in the new layout.
         std::vector<std::byte> lastKey;
@@ -516,6 +546,13 @@ namespace
         if (!ReadLe<std::uint32_t>(cursor, progress.fromVersion) || !ReadLe<std::uint32_t>(cursor, progress.toVersion))
             return std::unexpected(
                 MakeError(StorageErrorCode::Corrupt, "migration marker is too short to hold its versions"));
+        // Another version's marker is refused on its versions alone, and what follows them is
+        // that version's own layout.
+        if (progress.toVersion != CowTreeStorage::CurrentFormatVersion)
+            return progress;
+        if (!ReadLe<std::uint64_t>(cursor, progress.highestCas))
+            return std::unexpected(
+                MakeError(StorageErrorCode::Corrupt, "migration marker is too short to hold its CAS high-water mark"));
         progress.lastKey.assign(cursor.begin(), cursor.end());
         return progress;
     }
@@ -525,15 +562,18 @@ namespace
     /// never claim more progress than was made.
     /// @param txn         An open write transaction.
     /// @param fromVersion The version being converted from.
+    /// @param highestCas  The highest CAS token among the records converted so far.
     /// @param lastKey     The last key converted.
     /// @return Empty on success.
     [[nodiscard]] std::expected<void, StorageError> WriteMigrationProgress(CowTree::WriteTxn& txn,
                                                                            std::uint32_t fromVersion,
+                                                                           std::uint64_t highestCas,
                                                                            std::span<std::byte const> lastKey)
     {
         std::vector<std::byte> value;
         AppendLe<std::uint32_t>(value, fromVersion);
         AppendLe<std::uint32_t>(value, CowTreeStorage::CurrentFormatVersion);
+        AppendLe<std::uint64_t>(value, highestCas);
         value.insert(value.end(), lastKey.begin(), lastKey.end());
         if (auto const put =
                 txn.Put(KeyView(CowTreeStorage::MigrationMarkerKey), CowTree::BytesView { value.data(), value.size() });
@@ -625,9 +665,72 @@ std::expected<void, StorageError> CowTreeStorage::EnsureFormatVersion()
     auto txn = _tree->BeginWrite();
     if (auto const stamped = StampFormatVersion(txn); !stamped.has_value())
         return std::unexpected(stamped.error());
+    if (auto const written = WriteStoreState(txn, StoreState {}); !written.has_value())
+        return std::unexpected(written.error());
     if (auto const c = txn.Commit(); !c.has_value())
         return std::unexpected(TranslateError(c.error(), "format-marker commit"));
     return {};
+}
+
+std::expected<void, StorageError> CowTreeStorage::WriteStoreState(CowTree::WriteTxn& txn, StoreState const& state)
+{
+    std::vector<std::byte> value;
+    AppendLe<std::uint64_t>(value, state.generation);
+    AppendLe<std::uint64_t>(value, state.casCeiling);
+    if (auto const put = txn.Put(KeyView(StoreStateKey), CowTree::BytesView { value.data(), value.size() });
+        !put.has_value())
+        return std::unexpected(TranslateError(put.error(), "store-state write"));
+    return {};
+}
+
+std::expected<void, StorageError> CowTreeStorage::LoadStoreState()
+{
+    auto reader = _tree->BeginRead();
+    auto const record = reader.Get(KeyView(StoreStateKey));
+    if (!record.has_value())
+        return std::unexpected(TranslateError(record.error(), "store-state read"));
+    if (!record->has_value())
+        return std::unexpected(MakeError(StorageErrorCode::Corrupt, "the store state record is missing"));
+
+    CowTree::BytesView cursor { (*record)->data(), (*record)->size() };
+    StoreState state;
+    if (!ReadLe<std::uint64_t>(cursor, state.generation) || !ReadLe<std::uint64_t>(cursor, state.casCeiling))
+        return std::unexpected(MakeError(StorageErrorCode::Corrupt, "the store state record is too short"));
+    _durableState = state;
+    _liveGeneration = state.generation;
+    _nextCas = state.casCeiling;
+    return {};
+}
+
+std::expected<std::optional<CowTreeStorage::StoreState>, StorageError> CowTreeStorage::StageStoreState(
+    CowTree::WriteTxn& txn) const
+{
+    // `_nextCas` is one past the last token taken, so equality still means every token taken
+    // is below the ceiling.
+    auto const covered = _nextCas <= _durableState.casCeiling;
+    if (covered && _liveGeneration == _durableState.generation)
+        return std::optional<StoreState> {};
+    StoreState const state { .generation = _liveGeneration,
+                             .casCeiling = covered ? _durableState.casCeiling : _nextCas + CasReservation };
+    if (auto const written = WriteStoreState(txn, state); !written.has_value())
+        return std::unexpected(written.error());
+    return state;
+}
+
+void CowTreeStorage::ConfirmStoreState(std::optional<StoreState> const& staged)
+{
+    if (staged.has_value() && _store->Flush().has_value())
+        _durableState = *staged;
+}
+
+void CowTreeStorage::PersistStoreState()
+{
+    auto txn = _tree->BeginWrite();
+    auto const staged = StageStoreState(txn);
+    if (!staged.has_value() || !staged->has_value())
+        return;
+    if (txn.Commit().has_value())
+        ConfirmStoreState(*staged);
 }
 
 std::expected<CowTreeStorage::MigrationReport, CowTreeStorage::MigrationFailure> CowTreeStorage::Migrate(
@@ -679,19 +782,27 @@ std::expected<CowTreeStorage::MigrationReport, CowTreeStorage::MigrationFailure>
             return refused(TranslateError(
                 store.error(), std::format("cannot open the store: {}", CowTree::ToStringView(store.error().cause))));
     }
-    return MigrateStore(**store);
+    return MigrateStore(**store, options);
 }
 
 std::expected<CowTreeStorage::MigrationReport, CowTreeStorage::MigrationFailure> CowTreeStorage::MigrateStore(
     CowTree::IPageStore& store)
 {
+    return MigrateStore(store, Options {});
+}
+
+std::expected<CowTreeStorage::MigrationReport, CowTreeStorage::MigrationFailure> CowTreeStorage::MigrateStore(
+    CowTree::IPageStore& store, Options const& options)
+{
     auto rewriting = false;
-    return ConvertStore(store, rewriting).transform_error([&rewriting](StorageError error) {
-        return MigrationFailure { .error = std::move(error), .rewriting = rewriting };
-    });
+    return ConvertStore(store, WallClockOffset::Sample(options), rewriting)
+        .transform_error([&rewriting](StorageError error) {
+            return MigrationFailure { .error = std::move(error), .rewriting = rewriting };
+        });
 }
 
 std::expected<CowTreeStorage::MigrationReport, StorageError> CowTreeStorage::ConvertStore(CowTree::IPageStore& store,
+                                                                                          WallClockOffset offset,
                                                                                           bool& rewriting)
 {
     CowTree::CowTree tree { store };
@@ -713,6 +824,7 @@ std::expected<CowTreeStorage::MigrationReport, StorageError> CowTreeStorage::Con
     // now a mixture of both layouts.
     std::optional<std::uint32_t> sourceVersion;
     std::optional<std::vector<std::byte>> resume;
+    std::uint64_t highestCas = 0;
     if (progress->has_value())
     {
         // Only a conversion heading where THIS build writes may be resumed.
@@ -723,6 +835,7 @@ std::expected<CowTreeStorage::MigrationReport, StorageError> CowTreeStorage::Con
             return std::unexpected(ForeignConversion((*progress)->fromVersion, (*progress)->toVersion));
         sourceVersion = (*progress)->fromVersion;
         resume = (*progress)->lastKey;
+        highestCas = (*progress)->highestCas;
     }
     else
     {
@@ -801,13 +914,19 @@ std::expected<CowTreeStorage::MigrationReport, StorageError> CowTreeStorage::Con
             if (IsReservedKey(key))
                 return true;
 
-            auto const parsed = row->parse(value);
+            auto parsed = row->parse(value);
             if (!parsed.has_value())
             {
                 failure = parsed.error();
                 return false;
             }
-            auto const record = ReEncodeRecord(*parsed, value);
+            highestCas = std::max(highestCas, parsed->entry.cas);
+            // One generation for all of them. The layouts before v5 did not record which one was
+            // live, and a build reading them restarted at the first, so every record was served
+            // whatever its number -- and one numbered ABOVE the store's generation would survive
+            // the next flush.
+            parsed->entry.generation = StoreState {}.generation;
+            auto const record = ReEncodeRecord(*parsed, value, offset);
             if (auto const put = txn.Put(key, CowTree::BytesView { record.data(), record.size() }); !put.has_value())
             {
                 failure = TranslateError(put.error(), "migration write");
@@ -832,7 +951,7 @@ std::expected<CowTreeStorage::MigrationReport, StorageError> CowTreeStorage::Con
             break;
         }
 
-        if (auto const recorded = WriteMigrationProgress(txn, *sourceVersion, lastKey); !recorded.has_value())
+        if (auto const recorded = WriteMigrationProgress(txn, *sourceVersion, highestCas, lastKey); !recorded.has_value())
             return std::unexpected(recorded.error());
         if (auto const c = txn.Commit(); !c.has_value())
             return std::unexpected(TranslateError(c.error(), "migration commit"));
@@ -858,6 +977,11 @@ std::expected<CowTreeStorage::MigrationReport, StorageError> CowTreeStorage::Con
         return std::unexpected(TranslateError(erased.error(), "migration-marker erase"));
     if (auto const stamped = StampFormatVersion(txn); !stamped.has_value())
         return std::unexpected(stamped.error());
+    // A whole reservation above the highest token still stored, not one above it: a client may
+    // hold a higher one, from an entry since deleted.
+    StoreState const state { .casCeiling = highestCas + CasReservation };
+    if (auto const written = WriteStoreState(txn, state); !written.has_value())
+        return std::unexpected(written.error());
     if (auto const c = txn.Commit(); !c.has_value())
         return std::unexpected(TranslateError(c.error(), "migration commit"));
 
@@ -874,15 +998,19 @@ namespace
 {
     /// Append the leaf-record header every record starts with: the kind tag,
     /// the codec, and the fields `ReadCommonHeader` reads back.
-    void AppendCommonHeader(std::vector<std::byte>& out, std::uint8_t kind, CompressionCodec codec, CacheEntry const& entry)
+    void AppendCommonHeader(std::vector<std::byte>& out,
+                            std::uint8_t kind,
+                            CompressionCodec codec,
+                            CacheEntry const& entry,
+                            CowTreeStorage::WallClockOffset offset)
     {
         AppendLe<std::uint8_t>(out, kind);
         AppendLe<std::uint8_t>(out, static_cast<std::uint8_t>(codec));
         AppendLe<std::uint32_t>(out, entry.flags);
         AppendLe<std::uint64_t>(out, entry.cas);
-        AppendLe<std::int64_t>(out, TimePointToMicros(entry.expiry));
+        AppendLe<std::int64_t>(out, offset.ToStored(entry.expiry));
         AppendLe<std::uint64_t>(out, entry.generation);
-        AppendLe<std::int64_t>(out, TimePointToMicros(entry.lastAccess));
+        AppendLe<std::int64_t>(out, offset.ToStored(entry.lastAccess));
         AppendLe<std::uint8_t>(out, entry.stale ? std::uint8_t { 1 } : std::uint8_t { 0 });
     }
 } // namespace
@@ -890,17 +1018,18 @@ namespace
 std::vector<std::byte> CowTreeStorage::EncodeInline(CacheEntry const& entry,
                                                     CompressionCodec codec,
                                                     std::span<std::byte const> stored,
-                                                    std::uint64_t originalLen)
+                                                    std::uint64_t originalLen,
+                                                    WallClockOffset offset)
 {
     std::vector<std::byte> out;
     out.reserve(1 + 1 + 4 + 8 + 8 + 8 + 8 + 1 + 4 + 4 + stored.size());
-    AppendCommonHeader(out, RecordKindInline, codec, entry);
+    AppendCommonHeader(out, RecordKindInline, codec, entry, offset);
     AppendLe<std::uint32_t>(out, static_cast<std::uint32_t>(stored.size()));
     AppendLe<std::uint32_t>(out, static_cast<std::uint32_t>(originalLen));
-    auto const offset = out.size();
-    out.resize(offset + stored.size());
+    auto const valueAt = out.size();
+    out.resize(valueAt + stored.size());
     if (!stored.empty())
-        std::memcpy(out.data() + offset, stored.data(), stored.size());
+        std::memcpy(out.data() + valueAt, stored.data(), stored.size());
     return out;
 }
 
@@ -908,11 +1037,12 @@ std::vector<std::byte> CowTreeStorage::EncodeOverflowDescriptor(CacheEntry const
                                                                 CompressionCodec codec,
                                                                 CowTree::PageId root,
                                                                 std::uint64_t storedLen,
-                                                                std::uint64_t originalLen)
+                                                                std::uint64_t originalLen,
+                                                                WallClockOffset offset)
 {
     std::vector<std::byte> out;
     out.reserve(1 + 1 + 4 + 8 + 8 + 8 + 8 + 1 + 8 + 8 + 8);
-    AppendCommonHeader(out, RecordKindOverflow, codec, entry);
+    AppendCommonHeader(out, RecordKindOverflow, codec, entry, offset);
     AppendLe<std::uint64_t>(out, storedLen);
     AppendLe<std::uint64_t>(out, originalLen);
     AppendLe<std::uint64_t>(out, root.value);
@@ -928,8 +1058,11 @@ namespace
     /// fields that are not.
     /// @param cursor Advanced past the common header.
     /// @param entry  Filled in.
+    /// @param offset Zero for a layout that stored steady readings.
     /// @return False when the record runs out before the header does.
-    [[nodiscard]] bool ReadCommonHeader(CowTree::BytesView& cursor, CacheEntry& entry) noexcept
+    [[nodiscard]] bool ReadCommonHeader(CowTree::BytesView& cursor,
+                                        CacheEntry& entry,
+                                        CowTreeStorage::WallClockOffset offset) noexcept
     {
         if (!ReadLe<std::uint32_t>(cursor, entry.flags))
             return false;
@@ -938,13 +1071,13 @@ namespace
         std::int64_t expiryUs = 0;
         if (!ReadLe<std::int64_t>(cursor, expiryUs))
             return false;
-        entry.expiry = MicrosToTimePoint(expiryUs);
+        entry.expiry = offset.FromStored(expiryUs);
         if (!ReadLe<std::uint64_t>(cursor, entry.generation))
             return false;
         std::int64_t lastAccessUs = 0;
         if (!ReadLe<std::int64_t>(cursor, lastAccessUs))
             return false;
-        entry.lastAccess = MicrosToTimePoint(lastAccessUs);
+        entry.lastAccess = offset.FromStored(lastAccessUs);
         std::uint8_t staleByte = 0;
         if (!ReadLe<std::uint8_t>(cursor, staleByte))
             return false;
@@ -954,9 +1087,10 @@ namespace
 
 } // namespace
 
-std::expected<CowTreeStorage::ParsedRecord, StorageError> CowTreeStorage::ParseRecord(CowTree::BytesView raw)
+std::expected<CowTreeStorage::ParsedRecord, StorageError> CowTreeStorage::ParseRecord(CowTree::BytesView raw,
+                                                                                      WallClockOffset offset)
 {
-    // v4: u8 kind, u8 codec, <common header>, then
+    // v5: u8 kind, u8 codec, <common header>, then
     //     inline   -> u32 stored_len, u32 original_len, [stored bytes]
     //     overflow -> u64 stored_len, u64 original_len, u64 root_page_id
     auto cursor = raw;
@@ -968,7 +1102,7 @@ std::expected<CowTreeStorage::ParsedRecord, StorageError> CowTreeStorage::ParseR
     if (!ReadLe<std::uint8_t>(cursor, codecByte))
         return std::unexpected(MakeError(StorageErrorCode::Corrupt));
     parsed.codec = static_cast<CompressionCodec>(codecByte);
-    if (!ReadCommonHeader(cursor, parsed.entry))
+    if (!ReadCommonHeader(cursor, parsed.entry, offset))
         return std::unexpected(MakeError(StorageErrorCode::Corrupt));
 
     if (kind == RecordKindInline)
@@ -1000,6 +1134,11 @@ std::expected<CowTreeStorage::ParsedRecord, StorageError> CowTreeStorage::ParseR
     return std::unexpected(MakeError(StorageErrorCode::Corrupt));
 }
 
+std::expected<CowTreeStorage::ParsedRecord, StorageError> CowTreeStorage::ParseRecordV4(CowTree::BytesView raw)
+{
+    return ParseRecord(raw, WallClockOffset {});
+}
+
 std::expected<CowTreeStorage::ParsedRecord, StorageError> CowTreeStorage::ParseRecordV3(CowTree::BytesView raw)
 {
     // v3: u8 kind, <common header>, then
@@ -1015,7 +1154,7 @@ std::expected<CowTreeStorage::ParsedRecord, StorageError> CowTreeStorage::ParseR
     std::uint8_t kind = 0;
     if (!ReadLe<std::uint8_t>(cursor, kind))
         return std::unexpected(MakeError(StorageErrorCode::Corrupt));
-    if (!ReadCommonHeader(cursor, parsed.entry))
+    if (!ReadCommonHeader(cursor, parsed.entry, WallClockOffset {}))
         return std::unexpected(MakeError(StorageErrorCode::Corrupt));
 
     // EXACT lengths, where the current reader only checks there is enough. This
@@ -1058,17 +1197,17 @@ std::span<CowTreeStorage::RecordFormat const> CowTreeStorage::RecordFormats() no
 {
     static constexpr std::array formats {
         RecordFormat { .version = PreMarkerFormatVersion, .parse = &CowTreeStorage::ParseRecordV3 },
-        RecordFormat { .version = CurrentFormatVersion, .parse = &CowTreeStorage::ParseRecord },
+        RecordFormat { .version = 4, .parse = &CowTreeStorage::ParseRecordV4 },
     };
 
-    // The table ends at the version this build writes, and covers every one
-    // down to its first without a gap. Checked row by row rather than by
+    // The table ends one short of the version this build writes -- which `ParseRecord` reads
+    // and nothing converts from -- and covers every one down to its first without a gap. Checked row by row rather than by
     // arithmetic on the first and last: {3, 5, 5} has the right first version,
     // the right last version and the right length, and silently cannot read a
     // v4 store. Anchored on the extent rather than on any row's name, so
     // adding a reader without bumping the version -- or the reverse -- fails
     // here rather than at the first store nobody can open.
-    static_assert(formats.back().version == CurrentFormatVersion);
+    static_assert(formats.back().version + 1 == CurrentFormatVersion);
     static_assert(std::ranges::all_of(std::views::iota(std::size_t { 0 }, formats.size()),
                                       [](std::size_t i) { return formats[i].version == formats.front().version + i; }));
 
@@ -1077,15 +1216,21 @@ std::span<CowTreeStorage::RecordFormat const> CowTreeStorage::RecordFormats() no
 
 bool CowTreeStorage::CanRead(std::uint32_t version) noexcept
 {
+    if (version == CurrentFormatVersion)
+        return true;
     auto const formats = RecordFormats();
     return std::ranges::find(formats, version, &RecordFormat::version) != formats.end();
 }
 
-std::vector<std::byte> CowTreeStorage::ReEncodeRecord(ParsedRecord const& parsed, CowTree::BytesView raw)
+std::vector<std::byte> CowTreeStorage::ReEncodeRecord(ParsedRecord const& parsed,
+                                                      CowTree::BytesView raw,
+                                                      WallClockOffset offset)
 {
     if (parsed.overflow)
-        return EncodeOverflowDescriptor(parsed.entry, parsed.codec, parsed.root, parsed.totalLen, parsed.originalLen);
-    return EncodeInline(parsed.entry, parsed.codec, raw.subspan(parsed.inlineOffset, parsed.inlineLen), parsed.originalLen);
+        return EncodeOverflowDescriptor(
+            parsed.entry, parsed.codec, parsed.root, parsed.totalLen, parsed.originalLen, offset);
+    return EncodeInline(
+        parsed.entry, parsed.codec, raw.subspan(parsed.inlineOffset, parsed.inlineLen), parsed.originalLen, offset);
 }
 
 std::size_t CowTreeStorage::InlineValueLimit() const noexcept
@@ -1211,45 +1356,39 @@ std::expected<std::vector<std::byte>, StorageError> CowTreeStorage::ReadOverflow
     return out;
 }
 
-void CowTreeStorage::FreeChain(CowTree::PageId root)
+void CowTreeStorage::FreeChain(CowTree::PageId root) noexcept
 {
-    auto cursor = root;
-    std::uint64_t visited = 0;
-    // A legitimate chain can't exceed the configured max value's worth of
-    // pages; the bound also stops a corrupt `next` cycle from looping forever.
-    auto const payloadPerPage = std::max<std::size_t>(1, _store->PageSize() - OverflowPageHeaderSize);
-    auto const cap = static_cast<std::uint64_t>(_options.maxValueBytes / payloadPerPage) + 4;
-    while (cursor && visited < cap)
+    // Reading a page copies it and freeing one may grow a list, so either can run out of
+    // memory. The rest of the chain then stays allocated, as it does behind a damaged page.
+    try
     {
-        ++visited;
-        // Validate the page (CRC + bounds) BEFORE trusting its `next` link.
-        // A torn/corrupt overflow page must never steer Free() into a page that
-        // belongs to a different live key — that page would be handed to a later
-        // Allocate and overwritten, corrupting the other value. On a validation
-        // failure we stop: a damaged chain leaks its own tail at worst, which is
-        // strictly safer than freeing foreign pages.
-        auto page = ReadOverflowPage(cursor);
-        if (!page.has_value())
-            return;
-        auto const next = page->next;
-        std::ignore = _store->Free(cursor);
-        cursor = CowTree::PageId { next };
+        auto cursor = root;
+        std::uint64_t visited = 0;
+        // A legitimate chain can't exceed the configured max value's worth of
+        // pages; the bound also stops a corrupt `next` cycle from looping forever.
+        auto const payloadPerPage = std::max<std::size_t>(1, _store->PageSize() - OverflowPageHeaderSize);
+        auto const cap = static_cast<std::uint64_t>(_options.maxValueBytes / payloadPerPage) + 4;
+        while (cursor && visited < cap)
+        {
+            ++visited;
+            // Validate the page (CRC + bounds) BEFORE trusting its `next` link.
+            // A torn/corrupt overflow page must never steer Free() into a page that
+            // belongs to a different live key — that page would be handed to a later
+            // Allocate and overwritten, corrupting the other value. On a validation
+            // failure we stop: a damaged chain leaks its own tail at worst, which is
+            // strictly safer than freeing foreign pages.
+            auto page = ReadOverflowPage(cursor);
+            if (!page.has_value())
+                return;
+            auto const next = page->next;
+            std::ignore = _store->Free(cursor);
+            cursor = CowTree::PageId { next };
+        }
     }
-}
-
-std::expected<void, StorageError> CowTreeStorage::Replay()
-{
-    // For now, we don't enumerate the tree on Open — we trust that
-    // Get() will fetch entries on demand. The LRU mirror starts empty,
-    // and entries enter it when they're first accessed or written.
-    // This means restart loses eviction order (LRU resets) but data is
-    // preserved.
-    //
-    // Tracking CAS continuity across restarts: scan the tree to find
-    // the max CAS used and set _nextCas accordingly. For simplicity we
-    // skip this; new entries get fresh CAS tokens, which is acceptable
-    // since CAS only needs to be unique within a session.
-    return {};
+    catch (std::bad_alloc const&)
+    {
+        return;
+    }
 }
 
 std::expected<std::optional<CowTreeStorage::StoredRef>, StorageError> CowTreeStorage::ReadStoredRef(
@@ -1261,7 +1400,7 @@ std::expected<std::optional<CowTreeStorage::StoredRef>, StorageError> CowTreeSto
         return std::unexpected(TranslateError(got.error()));
     if (!got->has_value())
         return std::optional<StoredRef> {};
-    auto parsed = ParseRecord(CowTree::BytesView { (*got)->data(), (*got)->size() });
+    auto parsed = ParseRecord(CowTree::BytesView { (*got)->data(), (*got)->size() }, _wallOffset);
     if (!parsed.has_value())
         return std::unexpected(parsed.error());
     return StoredRef { .overflow = parsed->overflow, .root = parsed->root, .originalLen = parsed->originalLen };
@@ -1277,7 +1416,7 @@ std::expected<std::optional<CacheEntry>, StorageError> CowTreeStorage::LoadEntry
         return std::unexpected(TranslateError(got.error()));
     if (!got->has_value())
         return std::optional<CacheEntry> {};
-    auto parsed = ParseRecord(CowTree::BytesView { (*got)->data(), (*got)->size() });
+    auto parsed = ParseRecord(CowTree::BytesView { (*got)->data(), (*got)->size() }, _wallOffset);
     if (!parsed.has_value())
         return std::unexpected(parsed.error());
     // Stops here deliberately: `ParsedRecord::entry` already carries every field
@@ -1296,7 +1435,7 @@ std::expected<std::optional<CowTreeStorage::LoadedEntry>, StorageError> CowTreeS
         return std::unexpected(TranslateError(got.error()));
     if (!got->has_value())
         return std::optional<LoadedEntry> {};
-    auto parsed = ParseRecord(CowTree::BytesView { (*got)->data(), (*got)->size() });
+    auto parsed = ParseRecord(CowTree::BytesView { (*got)->data(), (*got)->size() }, _wallOffset);
     if (!parsed.has_value())
         return std::unexpected(parsed.error());
     auto entry = std::move(parsed->entry);
@@ -1382,11 +1521,12 @@ std::expected<void, StorageError> CowTreeStorage::StoreEntry(std::string_view ke
             FreeChain(newChain);
             return std::unexpected(TranslateError(r.error(), "overflow SyncData"));
         }
-        encoded = EncodeOverflowDescriptor(entry, codec, newChain, static_cast<std::uint64_t>(stored.size()), originalLen);
+        encoded = EncodeOverflowDescriptor(
+            entry, codec, newChain, static_cast<std::uint64_t>(stored.size()), originalLen, _wallOffset);
     }
     else
     {
-        encoded = EncodeInline(entry, codec, stored, originalLen);
+        encoded = EncodeInline(entry, codec, stored, originalLen, _wallOffset);
     }
 
     auto txn = _tree->BeginWrite();
@@ -1398,6 +1538,13 @@ std::expected<void, StorageError> CowTreeStorage::StoreEntry(std::string_view ke
         if (newChain)
             FreeChain(newChain);
         return std::unexpected(TranslateError(put.error()));
+    }
+    auto const staged = StageStoreState(txn);
+    if (!staged.has_value())
+    {
+        if (newChain)
+            FreeChain(newChain);
+        return std::unexpected(staged.error());
     }
     // **Accounted BEFORE the commit, because the commit is what writes the meta.**
     // Updating after it meant every meta carried the PREVIOUS write's totals, so a
@@ -1414,7 +1561,7 @@ std::expected<void, StorageError> CowTreeStorage::StoreEntry(std::string_view ke
     if (put->has_value())
     {
         auto const& oldRecord = **put;
-        if (auto const oldParsed = ParseRecord(CowTree::BytesView { oldRecord.data(), oldRecord.size() });
+        if (auto const oldParsed = ParseRecord(CowTree::BytesView { oldRecord.data(), oldRecord.size() }, _wallOffset);
             oldParsed.has_value())
         {
             replaced = true;
@@ -1442,6 +1589,7 @@ std::expected<void, StorageError> CowTreeStorage::StoreEntry(std::string_view ke
             FreeChain(newChain);
         return std::unexpected(TranslateError(r.error()));
     }
+    ConfirmStoreState(*staged);
     // Committed: the new value is durable, so an old overflow chain named by the
     // displaced record (if any) is now unreferenced and can be reclaimed. (CoW
     // correctness: never free the old data before the new value is durable.)
@@ -1617,12 +1765,17 @@ bool CowTreeStorage::EvictColdSlice(std::size_t& budget, std::uint64_t ceiling, 
     // Gathered under a read snapshot and erased after it is gone. `ForEach` does not
     // tolerate a commit inside the walk, which is the same constraint the migration
     // slices are shaped around.
-    std::vector<std::string> victims;
+    struct ColdVictim
+    {
+        std::string key;
+        bool flushed {}; ///< A flush had already made it invisible.
+    };
+    std::vector<ColdVictim> victims;
     std::vector<std::byte> lastKey;
     bool reachedEnd = true;
     {
         auto reader = _tree->BeginRead();
-        auto const visit = [&](CowTree::BytesView key, CowTree::BytesView) {
+        auto const visit = [&](CowTree::BytesView key, CowTree::BytesView value) {
             lastKey.assign(key.begin(), key.end());
             if (!IsReservedKey(key))
             {
@@ -1630,7 +1783,13 @@ bool CowTreeStorage::EvictColdSlice(std::size_t& budget, std::uint64_t ceiling, 
                 // Present in the mirror means touched this session, so it is warm and
                 // the `_lru` loop below owns it.
                 if (!_index.contains(view))
-                    victims.emplace_back(view);
+                {
+                    auto const parsed = ParseRecord(value, _wallOffset);
+                    victims.push_back(ColdVictim {
+                        .key = std::string { view },
+                        .flushed = parsed.has_value() && parsed->entry.generation < _liveGeneration,
+                    });
+                }
             }
             if (victims.size() >= ColdVictimSliceKeys)
             {
@@ -1658,7 +1817,7 @@ bool CowTreeStorage::EvictColdSlice(std::size_t& budget, std::uint64_t ceiling, 
     // past the pages those strays held.
     std::size_t consumed = 0;
     std::size_t erased = 0;
-    for (auto const& key: victims)
+    for (auto const& [key, flushed]: victims)
     {
         // The slice's bound stops it exactly as fitting does: the cursor below follows what
         // was CONSUMED, so the victims left standing are the first ones the next slice takes.
@@ -1668,10 +1827,11 @@ bool CowTreeStorage::EvictColdSlice(std::size_t& budget, std::uint64_t ceiling, 
         --budget;
         if (auto const r = EraseEntry(key); !r.has_value())
             continue;
-        // Reported unconditionally, where the mirror path asks about the generation
-        // first: a flush erases the tree, so an entry a walk can still see was never
-        // flushed and there is no second event to avoid naming.
-        RecordReclaim(_reclaim, MutationKind::Evict, key);
+        // Not reported when a flush already made it invisible, as in `EvictToFit` below: a
+        // flush raises the generation and leaves the records, across a restart too, so what
+        // this walk finds may well be one.
+        if (!flushed)
+            RecordReclaim(_reclaim, MutationKind::Evict, key);
         ++_stats.evictions;
         // Deliberately NOT counted in `evictedUnfetched`. That bit lives on the mirror
         // node and a cold entry has none, so whether it was ever read is not something
@@ -1693,7 +1853,7 @@ bool CowTreeStorage::EvictColdSlice(std::size_t& budget, std::uint64_t ceiling, 
         // Strictly after the last victim taken, so the next walk starts at the first one
         // left. A victim whose erase failed was taken too: retrying it every call would
         // spin on a key the disk will not let go of.
-        auto const& last = victims[consumed - 1];
+        auto const& last = victims[consumed - 1].key;
         auto const bytes = std::as_bytes(std::span { last.data(), last.size() });
         _coldCursor.assign(bytes.begin(), bytes.end());
     }
@@ -1759,13 +1919,16 @@ std::size_t CowTreeStorage::EvictToFit(std::size_t maxRecords, std::uint64_t cei
         }
         if (!victim->fetched)
             ++_stats.evictedUnfetched;
+        auto const flushed = victim->generation < _liveGeneration;
+        // The mirror first, the report last: the tree has already dropped the key, so nothing
+        // that can fail may stand between that and the mirror agreeing (#1749).
+        EraseNode(victim);
+        ++_stats.evictions;
         // Not reported when a flush already made this invisible: FLUSHDB fired
         // its own event, and `evicted` on top of it names a second thing that
         // did not happen. Same rule as the in-memory tier's EvictToFit.
-        if (victim->generation >= _liveGeneration)
+        if (!flushed)
             RecordReclaim(_reclaim, MutationKind::Evict, keyCopy);
-        EraseNode(victim);
-        ++_stats.evictions;
         ++erased;
         remainingAttempts = _lru.size();
     }
@@ -1831,7 +1994,7 @@ std::expected<CasToken, StorageError> CowTreeStorage::UpdateRecordMetadata(std::
         return std::unexpected(TranslateError(got.error()));
     if (!got->has_value())
         return std::unexpected(MakeError(StorageErrorCode::KeyNotFound));
-    auto parsed = ParseRecord(CowTree::BytesView { (*got)->data(), (*got)->size() });
+    auto parsed = ParseRecord(CowTree::BytesView { (*got)->data(), (*got)->size() }, _wallOffset);
     if (!parsed.has_value())
         return std::unexpected(parsed.error());
     auto& entry = parsed->entry;
@@ -1858,7 +2021,8 @@ std::expected<CasToken, StorageError> CowTreeStorage::UpdateRecordMetadata(std::
         valueSize = static_cast<std::size_t>(parsed->originalLen);
         mutate(entry);
         entry.cas = _nextCas++;
-        encoded = EncodeOverflowDescriptor(entry, parsed->codec, parsed->root, parsed->totalLen, parsed->originalLen);
+        encoded =
+            EncodeOverflowDescriptor(entry, parsed->codec, parsed->root, parsed->totalLen, parsed->originalLen, _wallOffset);
     }
     else
     {
@@ -1870,7 +2034,7 @@ std::expected<CasToken, StorageError> CowTreeStorage::UpdateRecordMetadata(std::
         valueSize = static_cast<std::size_t>(parsed->originalLen);
         mutate(entry);
         entry.cas = _nextCas++;
-        encoded = EncodeInline(entry, parsed->codec, storedBytes, parsed->originalLen);
+        encoded = EncodeInline(entry, parsed->codec, storedBytes, parsed->originalLen, _wallOffset);
     }
 
     auto txn = _tree->BeginWrite();
@@ -1880,8 +2044,12 @@ std::expected<CasToken, StorageError> CowTreeStorage::UpdateRecordMetadata(std::
     auto put = txn.Put(KeyView(key), CowTree::BytesView { encoded.data(), encoded.size() });
     if (!put.has_value())
         return std::unexpected(TranslateError(put.error()));
+    auto const staged = StageStoreState(txn);
+    if (!staged.has_value())
+        return std::unexpected(staged.error());
     if (auto const r = txn.Commit(); !r.has_value())
         return std::unexpected(TranslateError(r.error()));
+    ConfirmStoreState(*staged);
     // Metadata-only change: preserve the LRU `fetched` bit (matching
     // InMemoryLruStorage::Touch / MarkStale).
     TouchOrInsert(key, valueSize, AccessKind::Preserve);
@@ -2224,11 +2392,18 @@ void CowTreeStorage::FlushWithGeneration(core::platform::SteadyTimePoint effecti
     ++_liveGeneration;
     _flushEffectiveAt = effectiveAt;
     ++_stats.cmdFlush;
+    // Recorded now, not at the next write: a flush purges a poisoned cache, and a restart
+    // brought every purged value back while this was in memory only (#1690).
+    PersistStoreState();
 }
 
 PurgeOutcome CowTreeStorage::PurgeExpired(core::platform::SteadyTimePoint now, PurgeBudget budget)
 {
     CORE_ZONE_SCOPED_N("CowTreeStorage::PurgeExpired");
+
+    // A flush whose record would not commit is retried here, so an idle store does not keep
+    // it in memory only. Writes nothing when there is nothing outstanding.
+    PersistStoreState();
 
     // Walk the LRU mirror from wherever the last sweep stopped, collect keys
     // whose stored entry is expired or stale-generation, then erase them on
