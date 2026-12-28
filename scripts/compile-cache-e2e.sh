@@ -979,6 +979,106 @@ if cmp -s "${workdir}/relative-1.o" "${reldir}/build/r.o"; then
 fi
 echo "   relative paths reach the manifest, and an edit to one re-keys"
 
+# --- 7b: a header direct mode only ASKED about, behind a symbolic link (#1792) --
+# `__has_include` answering false opens nothing, so the manifest records what it asked about and
+# a hit looks again. The look was by NAME: a link to nothing counted as a header that is there,
+# and `..` after a link was resolved by spelling, so in both cases the header could appear and
+# the old object was still served. Unit tests hold the lookup to a scripted disk; only this
+# shows that the lookup and a real compiler agree about a real link.
+#
+# The Windows fixture has the by-name legs and not these: a link there needs elevation, and
+# Win32 resolves `..` by spelling, so the second case does not exist on it.
+linkdir="${workdir}/linked-probe"
+mkdir -p "${linkdir}/src" "${linkdir}/build" "${linkdir}/actual/include"
+if ! ln -s ../generated/opt.hpp "${linkdir}/src/opt.hpp" 2>/dev/null \
+    || ! ln -s ../actual/include "${linkdir}/src/alias" 2>/dev/null; then
+    echo "== linked probes: SKIPPED, this filesystem does not support symlinks =="
+else
+    export PACE_SOURCE_DIR="$linkdir" PACE_BINARY_DIR="${linkdir}/build"
+    # A project header, so the manifest has something to record beside the source.
+    echo "#pragma once" > "${linkdir}/src/base.hpp"
+    # Where the climb leads by spelling, which no POSIX compiler reads: watching it instead of
+    # the real one is the defect.
+    echo '#error "a compiler followed the spelling"' > "${linkdir}/src/climbed.hpp"
+
+    # Compile src/$1.cpp, which probes the header named $2, and require the object to say $3 and
+    # the launcher's log to hold $4.
+    linked_probe() {
+        local name="$1" operand="$2" want="$3" expect="$4"
+        local log="${workdir}/linked-${name}-${want}.log"
+        # Written once, so the source's own content and times never explain a miss.
+        [[ -f "${linkdir}/src/${name}.cpp" ]] || cat > "${linkdir}/src/${name}.cpp" <<SRC
+#include "base.hpp"
+#if __has_include("${operand}")
+extern char const mark[] = "MARK-${name}-present-END";
+#else
+extern char const mark[] = "MARK-${name}-absent-END";
+#endif
+SRC
+        rm -f "${linkdir}/build/${name}.o" "${linkdir}/build/${name}.d"
+        "$launcher" "$compiler" -std=c++23 -MD -MF "${linkdir}/build/${name}.d" \
+            -c "${linkdir}/src/${name}.cpp" -o "${linkdir}/build/${name}.o" 2> "$log" \
+            || { cat "$log"; fail "linked probe ${name}: the compile returned non-zero"; }
+        grep -qF "$expect" "$log" \
+            || { cat "$log"; fail "linked probe ${name}: the launcher did not say '${expect}'"; }
+        grep -qa "MARK-${name}-${want}-END" "${linkdir}/build/${name}.o" \
+            || { cat "$log"; fail "linked probe ${name}: the object does not say the header is ${want}"; }
+    }
+
+    echo "== linked probes: a header that appears behind a link re-compiles =="
+    # The second compile of each is the control: a launcher that recorded no manifest over a link
+    # would pass the third.
+    linked_probe dangling "opt.hpp" absent "STORED"
+    linked_probe dangling "opt.hpp" absent "direct mode: the manifest validated"
+    mkdir -p "${linkdir}/generated"
+    echo "#pragma once" > "${linkdir}/generated/opt.hpp"
+    linked_probe dangling "opt.hpp" present "MISS"
+
+    linked_probe climbing "alias/../climbed.hpp" absent "STORED"
+    linked_probe climbing "alias/../climbed.hpp" absent "direct mode: the manifest validated"
+    echo "#pragma once" > "${linkdir}/actual/climbed.hpp"
+    linked_probe climbing "alias/../climbed.hpp" present "MISS"
+    echo "   a link to nothing and a climb out of a link are both looked up as the compiler does"
+
+    # A header the compiler DID open through `link/..` (#1828). Collapsed by spelling it names
+    # src/read.hpp, which exists here and is not what was read: hashing that one validated the
+    # manifest across an edit to the real header, and the replayed depfile named it too.
+    echo "== linked headers: an edit to one read through a link re-compiles =="
+    echo '#define V "one"' > "${linkdir}/actual/read.hpp"
+    echo '#define V "decoy"' > "${linkdir}/src/read.hpp"
+    cat > "${linkdir}/src/read.cpp" <<'SRC'
+#include "alias/../read.hpp"
+extern char const mark[] = "MARK-read-" V "-END";
+SRC
+    # Compile it spelled $1 (absolute or relative), requiring $2 in the object, $3 in the log and
+    # -- where the source is relative -- a depfile naming a path that leads to the real header.
+    linked_header() {
+        local spelling="$1" want="$2" expect="$3"
+        local log="${workdir}/linked-header.log" prefix="${linkdir}/" named
+        [[ "$spelling" == absolute ]] || prefix=""
+        rm -f "${linkdir}/build/read.o" "${linkdir}/build/read.d"
+        ( cd "$linkdir" && "$rel_launcher" "$rel_compiler" -std=c++23 -MD -MF "${prefix}build/read.d" \
+            -c "${prefix}src/read.cpp" -o "${prefix}build/read.o" ) 2> "$log" \
+            || { cat "$log"; fail "linked header (${spelling}): the compile returned non-zero"; }
+        grep -qF "$expect" "$log" \
+            || { cat "$log"; fail "linked header (${spelling}): the launcher did not say '${expect}'"; }
+        grep -qa "MARK-read-${want}-END" "${linkdir}/build/read.o" \
+            || { cat "$log"; fail "linked header (${spelling}): the object was not built from '${want}'"; }
+        named="$(tr -s ' \\\n' '\n' < "${linkdir}/build/read.d" | grep 'read\.hpp$')" \
+            || fail "linked header (${spelling}): the depfile names no read.hpp"
+        ( cd "$linkdir" && [[ "$named" -ef "actual/read.hpp" ]] ) \
+            || fail "linked header (${spelling}): the depfile names ${named}, which is not the header that was read"
+    }
+    for spelling in absolute relative; do
+        echo '#define V "one"' > "${linkdir}/actual/read.hpp"
+        linked_header "$spelling" one "pace-cc: "
+        linked_header "$spelling" one "direct mode: the manifest validated"
+        echo "#define V \"${spelling}\"" > "${linkdir}/actual/read.hpp"
+        linked_header "$spelling" "$spelling" "MISS"
+    done
+    echo "   the header behind the link is the one hashed, and the one the depfile names"
+fi
+
 # --- 8: the cache is never load-bearing -------------------------------------
 # With no daemon reachable the build must still succeed, uncached.
 #

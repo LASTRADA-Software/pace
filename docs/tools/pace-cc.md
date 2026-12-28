@@ -1368,7 +1368,7 @@ Two things this is **not**:
   through direct mode, and neither is a UTF-16 source; it is cached by its
   preprocessed text instead, which costs a preprocess per compile, and
   `PACE_VERBOSE` names the file. A probe inside the compiler's own headers is
-  not followed, and neither is a probed path that goes through a symbolic link.
+  not followed.
 - Diagnostics-stream paths outside the include grammar are not yet localized.
 - Toolchain and system dependency paths are in neither the key nor the
   existence check, by design: they are the producing machine's spelling, the

@@ -1768,7 +1768,7 @@ TEST_CASE("The manifest digests are pinned, so changing them is deliberate")
     // to disagree about what was hashed.
     std::vector<std::string> const args { "/O2", "<SRCROOT>/src/a.cpp" };
     auto const manifestKey = ComputeManifestKey("<SRCROOT>/src/a.cpp", args, "cl-19.51", {});
-    CHECK(manifestKey == "73d909b9c0503e257809a0ad667017fd");
+    CHECK(manifestKey == "1dd53e07bdfbf0abe2870a5676d5f150");
 
     // And the generations it has retired stay retired. This is the half the vector
     // above cannot cover: a v5 manifest is only safe because no launcher carrying
@@ -1805,6 +1805,10 @@ TEST_CASE("The manifest digests are pinned, so changing them is deliberate")
         // Retired with `objkey-v11` (root-bound objects stored as portable): a v13 manifest points
         // at an object of the generation before it. Only the tag moved.
         { .key = "manifest-v13", .digest = "ed480edfc6215ff99923f67194f6c4bb" },
+        // Retired by #1792 and #1828: a v14 census counted a link to nothing as a header that is
+        // there, and a v14 manifest could hash the file a header's spelling collapses to rather
+        // than the one the compiler read. Only the tag moved.
+        { .key = "manifest-v14", .digest = "73d909b9c0503e257809a0ad667017fd" },
     });
     RequireNoRetiredDigest<std::string_view>(manifestKey, Retired);
 

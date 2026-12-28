@@ -2534,7 +2534,7 @@ void NoteNoManifest(InvocationRecord const& record, std::string_view reason)
                                               ProbesByContent const& keyedProbes)
 {
     auto const workingDirectoryText = workingDirectory.string();
-    auto const resolvedSource = reconciler.Directory(cmd.source);
+    auto const resolvedSource = reconciler.Source(cmd.source);
     auto const canonicalSource = Cc::CanonicalSourceToken(resolvedSource, layout, workingDirectoryText);
     if (!canonicalSource.has_value())
     {
@@ -2889,8 +2889,7 @@ void NoteNoManifest(InvocationRecord const& record, std::string_view reason)
     // source they did, one resolving it and the other not. The reconciliation is
     // part of that derivation: a driver's spelling has to collapse to the build's
     // on both sides, or the two tokens differ again by another route.
-    auto const canonicalSource =
-        Cc::CanonicalSourceToken(reconciler.Directory(cmd.source), layout, workingDirectory.string());
+    auto const canonicalSource = Cc::CanonicalSourceToken(reconciler.Source(cmd.source), layout, workingDirectory.string());
     if (!canonicalSource.has_value())
         // Deliberately silent, unlike RecordManifest's identical guard. Being the
         // same derivation from the same inputs, this refuses exactly when the
@@ -3913,7 +3912,7 @@ FetchStep CachedCompile::ComputeKey()
         witness.Snapshot(keyedPaths, *inputFiles);
         if (cfg.direct)
         {
-            keyedPaths.push_back(Cc::ResolveAgainst(reconciler.Directory(cmd.source), workingDirectoryText, layout));
+            keyedPaths.push_back(Cc::ResolveAgainst(reconciler.Source(cmd.source), workingDirectoryText, layout));
             keyedProbes = ProbesOfKeyedFiles(keyedPaths);
         }
     }
@@ -4572,6 +4571,35 @@ std::optional<int> CachedCompile::AdmitAndCompile()
     if (cfg.addr.empty() || cfg.srcRoot.empty() || cfg.buildTree.empty())
         return Warn(record, "missing PACE_ADDR/SOURCE_DIR/BINARY_DIR");
 
+    // Read once here rather than wherever a relative path needs placing. Three
+    // consumers need exactly this value — the replay guard, the manifest's own
+    // recording, and the manifest key's source token — and reading it three times
+    // is three chances for them to disagree about what a relative path means.
+    //
+    // current_path() through its error_code overload, and "." when even that
+    // fails: the throwing overload would abort a launcher whose whole contract is
+    // that a cache problem never breaks a build, and "." resolves a relative
+    // dependency exactly as the compiler's own working directory would.
+    //
+    // Then re-spelled in the layout's vocabulary. getcwd(3) answers with the
+    // kernel's RESOLVED path, so a build under a symlinked prefix (macOS `/tmp`,
+    // any symlinked `/home`) reports a working directory that shares no string
+    // prefix with the roots it is actually inside — and every root test here is a
+    // prefix comparison. See AnchorWorkingDirectory.
+    std::error_code cwdError;
+    auto workingDirectory = std::filesystem::current_path(cwdError);
+    if (cwdError)
+        workingDirectory = ".";
+    // Kept before anchoring, for the root binding: anchoring re-spells the directory in
+    // the LAYOUT's vocabulary, and under a relative export (`.`) that vocabulary is
+    // relative -- the anchored directory is `.` in every checkout, which is what bound
+    // every checkout to one key.
+    auto const processDirectory = workingDirectory.string();
+    workingDirectory = Cc::AnchorWorkingDirectory(processDirectory,
+                                                  { .sourceRoot = Cc::WithoutTrailingSeparator(cfg.srcRoot),
+                                                    .buildTree = Cc::WithoutTrailingSeparator(cfg.buildTree),
+                                                    .dependencyRoot = Cc::WithoutTrailingSeparator(cfg.depsRoot) });
+
     // One layout, and it is the build system's own spelling — every consumer of it
     // below either tokenizes against it or emits from it, and both want that form.
     // The reconciler holds the resolved spellings and is the only thing that sees
@@ -4581,7 +4609,11 @@ std::optional<int> CachedCompile::AdmitAndCompile()
     // The host's narrow-text policy goes in here and nowhere else, because this is
     // the one object every path a compiler emitted passes through. It is read from
     // the platform at exactly this call site so everything it reaches stays pure.
-    Cc::RootReconciler reconciler { cfg.srcRoot, cfg.buildTree, PathResolver(), Pace::HostNarrowTextPolicy(), cfg.depsRoot };
+    Cc::RootReconciler reconciler {
+        cfg.srcRoot,    cfg.buildTree,
+        PathResolver(), Pace::HostNarrowTextPolicy(),
+        cfg.depsRoot,   workingDirectory.is_absolute() ? workingDirectory.string() : processDirectory
+    };
     PathCanon::Layout const& layout = reconciler.Layout();
 
     // Asked before ANYTHING else the cache does, direct mode included, and that
@@ -4699,32 +4731,6 @@ std::optional<int> CachedCompile::AdmitAndCompile()
     // serve, keeps the banner alone. See CacheCompilerId.
     auto const toolchainStamp = Cc::CacheCompilerId(compilerBanner, targetTriple);
 
-    // Read once here rather than wherever a relative path needs placing. Three
-    // consumers need exactly this value — the replay guard, the manifest's own
-    // recording, and the manifest key's source token — and reading it three times
-    // is three chances for them to disagree about what a relative path means.
-    //
-    // current_path() through its error_code overload, and "." when even that
-    // fails: the throwing overload would abort a launcher whose whole contract is
-    // that a cache problem never breaks a build, and "." resolves a relative
-    // dependency exactly as the compiler's own working directory would.
-    //
-    // Then re-spelled in the layout's vocabulary. getcwd(3) answers with the
-    // kernel's RESOLVED path, so a build under a symlinked prefix (macOS `/tmp`,
-    // any symlinked `/home`) reports a working directory that shares no string
-    // prefix with the roots it is actually inside — and every root test here is a
-    // prefix comparison. See AnchorWorkingDirectory.
-    std::error_code cwdError;
-    auto workingDirectory = std::filesystem::current_path(cwdError);
-    if (cwdError)
-        workingDirectory = ".";
-    // Kept before anchoring, for the root binding: anchoring re-spells the directory in
-    // the LAYOUT's vocabulary, and under a relative export (`.`) that vocabulary is
-    // relative -- the anchored directory is `.` in every checkout, which is what bound
-    // every checkout to one key.
-    auto const processDirectory = workingDirectory.string();
-    workingDirectory = Cc::AnchorWorkingDirectory(workingDirectory.string(), layout);
-
     // Which checkout this compile ran in, for the root binding: both roots and the working
     // directory, absolute and resolved -- and the directory as `$PWD` spells it too, which
     // is what a compiler absolutizing against it writes and `getcwd(3)` never answers.
@@ -4734,9 +4740,13 @@ std::optional<int> CachedCompile::AdmitAndCompile()
 
     // Where this compile looks for headers, for the shadow census a manifest records and a hit
     // re-takes (#1754): the command line's include directories and the include-search environment.
-    auto const searchDirectories = Cc::HeaderSearchDirectories(
-        argv.subspan(1), driver.family, workingDirectory.string(), layout, compilerEnvironment.includeSearch);
     auto const directoryListing = Cc::MakeDiskDirectoryListing();
+    auto const searchDirectories = Cc::HeaderSearchDirectories(argv.subspan(1),
+                                                               driver.family,
+                                                               workingDirectory.string(),
+                                                               layout,
+                                                               compilerEnvironment.includeSearch,
+                                                               *directoryListing);
 
     if (cfg.direct && !SourceReferencesVolatileMacro(cmd.source))
         if (auto served = TryDirectMode(record,
@@ -4767,10 +4777,8 @@ std::optional<int> CachedCompile::AdmitAndCompile()
     // so the witness's entry for it is the one `KeyedHash` is asked about.
     auto const inputFiles = Cc::MakeDiskInputFiles();
     auto const workingDirectoryText = workingDirectory.string();
-    auto witness =
-        Cc::InputWitness::Begin(Cc::ResolveAgainst(reconciler.Directory(cmd.source), workingDirectoryText, layout),
-                                *inputFiles,
-                                WitnessHashing(cfg));
+    auto witness = Cc::InputWitness::Begin(
+        Cc::ResolveAgainst(reconciler.Source(cmd.source), workingDirectoryText, layout), *inputFiles, WitnessHashing(cfg));
     Cc::WitnessedManifestContent const keyedContent { witness, *inputFiles };
 
     // Planned whenever there is a queue to ask, not only when a scheduler is named: the queue at the
