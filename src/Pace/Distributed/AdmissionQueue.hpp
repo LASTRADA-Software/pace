@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -231,8 +232,12 @@ class AdmissionQueue
     [[nodiscard]] Ticket Enqueue(QueueRequest request);
 
     /// Admits whatever fits, in FIFO order with backfill.
+    /// @param atMost The most requests to charge in this pump; the rest keep their place. For an owner whose
+    ///        machine report counts charges this ledger does not hold: `max(charged, held)` sees such a charge
+    ///        only through a report, so that owner reports again after every grant rather than admit several
+    ///        against one reading (`LocalAdmission`). A `Stored` answer charges nothing and is not counted.
     /// @return The admissions made, in grant order.
-    [[nodiscard]] std::vector<Decision> Pump();
+    [[nodiscard]] std::vector<Decision> Pump(std::size_t atMost = std::numeric_limits<std::size_t>::max());
 
     /// Records a machine's own statement; replaces the previous one.
     /// @param machine The reporting machine.
@@ -373,6 +378,11 @@ class AdmissionQueue
     /// @param chargedBytes What the request is charged.
     /// @return True when the machine is pressed and the request could not run there even were it idle.
     [[nodiscard]] bool BarredWhilePressed(MachineId const& machine, bool placed, std::uint64_t chargedBytes) const;
+
+    /// Another compile of this key is running where this one's cache is: wait for its store.
+    /// @param entry A queued request; moved to that compile's waiters when there is one.
+    /// @return True when it was moved and is this pump's no longer.
+    [[nodiscard]] bool JoinedInflight(Entry& entry);
 
     /// Whether a pressed, reported @p machine takes a request now: it offers a slot, the request is no
     /// `BarredWhilePressed` one, and the machine is idle or the request fits the room it reports.

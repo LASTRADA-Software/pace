@@ -876,6 +876,15 @@ namespace
                           .families = DriverFamily::Gnu,
                           .match = FlagMatch::Prefix,
                           .reason = "-B replaces the programs the driver runs under the same banner" },
+        // Under `-fprofile-dir` gcc writes the working directory into the object, and this strips
+        // a prefix off it: `X/build-a#p.gcda`, measured on gcc 13. What is left names no root, so
+        // the root-binding scan cannot see it, and a second build directory was served the
+        // first's object (#1799).
+        UncacheableFlag { .spelling = "-fprofile-prefix-path=",
+                          .families = DriverFamily::Gnu,
+                          .match = FlagMatch::Prefix,
+                          .reason = "-fprofile-prefix-path leaves a build directory in the object in a form the "
+                                    "launcher cannot recognise" },
         UncacheableFlag { .spelling = "-Wp,-MD",
                           .families = DriverFamily::Gnu,
                           .match = FlagMatch::Prefix,

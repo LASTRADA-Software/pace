@@ -666,7 +666,10 @@ TEST_CASE("This build's live-stats layout is the pinned one", "[metrics][livesta
     //
     // Moved again when `dispatch_leases_own_machine_only_total` joined beside `all_excluded` (#1745). Clients
     // and nodes upgrade together. Read off the built test, never computed by hand.
-    CHECK(StatsReadingLayout == 0x6831d2dbbbb0b32fULL);
+    //
+    // Moved again when `admission_answered_here_total` joined the forwarder's rows (#1818). Clients and nodes
+    // upgrade together. Read off the built test, never computed by hand.
+    CHECK(StatsReadingLayout == 0x43275a1b69e1a59cULL);
 }
 
 TEST_CASE("A truncated or padded reading is refused and never half-read", "[metrics][livestats]")

@@ -5,6 +5,7 @@
 #include "AdmitForwarder.hpp"
 #include "FrameEndpoint.hpp"
 #include "HeldCharges.hpp"
+#include "LocalAdmission.hpp"
 #include "NodeConfig.hpp"
 #include "NodeIoLoop.hpp"
 #include "NodeProofClient.hpp"
@@ -543,6 +544,33 @@ inline constexpr ForwardPolicy QuickPulse { .progressInterval = 20ms };
 /// The leader as every case's fixture names it, and the identity it proves.
 inline constexpr std::string_view LeaderMachine = "scheduler";
 
+/// This machine's own queue as a case states the machine: its limits, and whatever @p held records on it.
+/// @param local Receives the queue.
+/// @param io The node's loop.
+/// @param metrics Where it counts.
+/// @param held What the machine holds; read into every report, as production's is.
+/// @param machine The machine's slots, budget and pressure; what it holds is ignored.
+inline void QueueOwnMachine(std::optional<LocalAdmission>& local,
+                            NodeIoLoop& io,
+                            IMetricsSink& metrics,
+                            HeldChargeRegistry& held,
+                            Distributed::MachineReport const& machine)
+{
+    local.emplace(
+        io.Reactor(),
+        metrics,
+        held,
+        [&held, machine] {
+            auto report = machine;
+            auto const now = held.Held();
+            report.heldSlots = now.slots;
+            report.heldBytes = now.bytes;
+            return report;
+        },
+        64 * MiB,
+        20ms);
+}
+
 /// A node that runs no scheduler -- a learner -- with the forwarder wired, serving on a loopback port.
 struct Follower
 {
@@ -550,9 +578,12 @@ struct Follower
     /// @param policy Its pulse and its bound on the leader's silence.
     /// @param provingAs The machine it proves itself as, through the production dialer
     ///        (`ProvenSchedulerDialer`); nothing to dial plainly and record what it dials.
+    /// @param machine This machine's limits, for a node with a queue of its own; nothing for one that refuses
+    ///        what no leader answered.
     explicit Follower(std::string_view leaderEndpoint,
                       ForwardPolicy policy = QuickPulse,
-                      std::optional<std::string_view> provingAs = std::nullopt)
+                      std::optional<std::string_view> provingAs = std::nullopt,
+                      std::optional<Distributed::MachineReport> machine = std::nullopt)
     {
         knownLeader.Publish(leaderEndpoint);
         dialer.Attach(*io);
@@ -564,7 +595,10 @@ struct Follower
             provenDialer.emplace(*proof, io->Connector(), io->Reactor());
             upstream = &*provenDialer;
         }
-        forwarder.emplace(knownLeader, *upstream, io->Reactor(), metrics, &held, &self, policy);
+        if (machine.has_value())
+            QueueOwnMachine(local, *io, metrics, held, *machine);
+        forwarder.emplace(
+            knownLeader, *upstream, io->Reactor(), metrics, &held, &self, local.has_value() ? &*local : nullptr, policy);
         redirect.ForwardAdmissionWith(*forwarder);
     }
 
@@ -592,6 +626,7 @@ struct Follower
     std::optional<NodeProofClient> proof;
     std::optional<ProvenSchedulerDialer> provenDialer;
     SchedulingRedirectResponder redirect { membership, knownLeader };
+    std::optional<LocalAdmission> local;
     std::optional<AdmitForwarder> forwarder;
 
     /// Declared LAST so it is destroyed FIRST, as the leader fixture's is: the reactor goes before the

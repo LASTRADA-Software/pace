@@ -1600,6 +1600,9 @@ class IMetricsSink
         AdmissionForwarded,
         AdmissionForwardFailed,
         AdmissionForwardAbandoned,
+        /// Requests the fleet's queue gave no answer to, answered by this machine's own (#1818): a grant against its
+        /// own slots and memory, or another compile's stored object.
+        AdmissionAnsweredHere,
 
         /// MCP requests refused `403` because the connection's peer was not on this machine. The MCP
         /// surface binds loopback only and is refused at startup otherwise, so a rise here means an

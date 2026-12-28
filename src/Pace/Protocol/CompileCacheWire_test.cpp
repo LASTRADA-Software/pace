@@ -6774,7 +6774,8 @@ TEST_CASE("The admission enums have their specified bytes", "[wire][admission]")
     CHECK(static_cast<std::uint8_t>(LocalGrantReason::NeverFits) == 4);
     CHECK(static_cast<std::uint8_t>(LocalGrantReason::RunsAlone) == 5);
     CHECK(static_cast<std::uint8_t>(LocalGrantReason::OwnMachineOnly) == 6);
-    CHECK(static_cast<std::uint8_t>(LocalGrantReason::Last) == 7);
+    CHECK(static_cast<std::uint8_t>(LocalGrantReason::NoFleetQueue) == 7);
+    CHECK(static_cast<std::uint8_t>(LocalGrantReason::Last) == 8);
 }
 
 TEST_CASE("The wire speaks 19 and still answers 18", "[wire][admission][machine-budget]")
@@ -6795,6 +6796,8 @@ TEST_CASE("A grant says OwnMachineOnly to a 19 asker and NoWorker to an 18 one",
     // here under its grant, as OwnMachineOnly is.
     CHECK(LocalGrantReasonAt(LocalGrantReason::OwnMachineOnly, 19) == LocalGrantReason::OwnMachineOnly);
     CHECK(LocalGrantReasonAt(LocalGrantReason::OwnMachineOnly, 18) == LocalGrantReason::NoWorker);
+    CHECK(LocalGrantReasonAt(LocalGrantReason::NoFleetQueue, 19) == LocalGrantReason::NoFleetQueue);
+    CHECK(LocalGrantReasonAt(LocalGrantReason::NoFleetQueue, 18) == LocalGrantReason::NoWorker);
     for (auto const reason: { LocalGrantReason::Asked,
                               LocalGrantReason::NoWorker,
                               LocalGrantReason::AllExcluded,

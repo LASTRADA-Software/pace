@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "PhysicalJoin.hpp"
 #include "RootReconciler.hpp"
 
 #include <algorithm>
@@ -166,7 +167,8 @@ RootReconciler::RootReconciler(std::string_view sourceRoot,
                                std::string_view buildTree,
                                IPathResolver& resolver,
                                NarrowTextPolicy policy,
-                               std::string_view dependencyRoot):
+                               std::string_view dependencyRoot,
+                               std::string_view workingDirectory):
     _resolver { resolver },
     _asGiven { .sourceRoot = WithoutTrailingSeparator(std::string { sourceRoot }),
                .buildTree = WithoutTrailingSeparator(std::string { buildTree }),
@@ -175,6 +177,7 @@ RootReconciler::RootReconciler(std::string_view sourceRoot,
                 .buildTree = resolver.ResolveDirectory(_asGiven.buildTree),
                 .dependencyRoot =
                     _asGiven.dependencyRoot.empty() ? std::string {} : resolver.ResolveDirectory(_asGiven.dependencyRoot) },
+    _workingDirectory { WithoutTrailingSeparator(std::string { workingDirectory }) },
     _policy { policy }
 {
 }
@@ -227,7 +230,52 @@ std::string RootReconciler::Path(std::string_view path)
         // branching keeps one translation path for both hosts.
         path = *decoded;
     }
-    return Translate(path, Depth::LeafAsSpelled);
+    return Translate(Climbed(path), Depth::LeafAsSpelled);
+}
+
+std::string RootReconciler::Source(std::string_view path)
+{
+    return Translate(Climbed(path), Depth::Whole);
+}
+
+std::string RootReconciler::Climbed(std::string_view path)
+{
+    if (!path.contains("..") || PathCanon::IsWindowsLayout(_asGiven))
+        return std::string { path };
+    bool const absolute = path.starts_with('/');
+    std::string_view const base = absolute ? std::string_view { "/" } : std::string_view { _workingDirectory };
+    // Nothing to judge a relative path from, or a host whose absolute paths are not `/...`.
+    if (!base.starts_with('/'))
+        return std::string { path };
+
+    auto const resolved = [this](std::string const& directory) -> std::optional<std::string> {
+        return _resolver.ResolveDirectory(directory);
+    };
+    auto joined = JoinPhysically(base, path, resolved);
+    if (!joined.has_value() || joined->crossed == 0)
+        return std::string { path };
+
+    // The compiler writes the spelling it was handed into the object. One under a root is a
+    // spelling the root scan knows, and a relative one names no checkout. Any other is an alias
+    // of every root some prefix of it leads into, and the SHORTEST such prefix is the needle
+    // that finds them all.
+    if (absolute && PathCanon::Canonicalize(path, _asGiven) == path)
+        for (auto const& root: ReconciledRoots)
+        {
+            std::size_t end = path.find('/', 1);
+            while (end != std::string_view::npos)
+            {
+                auto const prefix = path.substr(0, end);
+                auto const leadsTo = JoinPhysically(base, prefix, resolved);
+                if (leadsTo.has_value() && LiesIn(_resolver.ResolveDirectory(leadsTo->path), _resolved.*root.root))
+                {
+                    _aliases.Add(root.part, std::string { prefix });
+                    break;
+                }
+                end = path.find('/', end + 1);
+            }
+        }
+    return std::move(joined->path);
 }
 
 std::string RootReconciler::Directory(std::string_view path)

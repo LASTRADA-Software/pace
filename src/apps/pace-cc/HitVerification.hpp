@@ -90,6 +90,19 @@ enum class HitVerdict : std::uint8_t
     /// recorded at all -- under `/pathmap` they are not, and a difference there is content)
     /// and the served ones do not (so it was not built here, which would make it stale).
     ForeignBuildPath,
+    /// Compiled again, and the dependency record the hit replayed does not name a file this
+    /// compile read (#1707). The object may be right; the build would then never rebuild it when
+    /// that file changes, which is a wrong object one edit later. The build keeps the fresh
+    /// record. See `CompareReplay`.
+    WrongDependencies,
+    /// Compiled again, the object and the dependency record are right, and the compiler's OUTPUT
+    /// differs from what the hit replayed (#1707).
+    ///
+    /// Said, and still a hit. Output depends on things the key leaves out on purpose -- the
+    /// language the compiler speaks, a worker compiling preprocessed text -- so a different
+    /// warning text is no evidence against the entry, and calling it a wrong one would teach a
+    /// reader to ignore the verdicts that are.
+    OutputDiffers,
 };
 
 /// Whether an object's DEBUG records name this compile's checkout --

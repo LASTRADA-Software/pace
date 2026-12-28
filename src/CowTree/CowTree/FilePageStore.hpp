@@ -93,6 +93,15 @@ struct OpenRefusal
 /// to the file: it is kernel state on the open file description (POSIX `flock`)
 /// or on the handle (the Windows share mode), so a file written by a build that
 /// takes it is byte-identical to one written by a build that does not.
+///
+/// **A failed meta write or a failed fsync POISONS the store** (#1633): that call reports its own
+/// error, and every later call that touches the file answers CowTreeError::Poisoned until the store
+/// is reopened. The destructor then writes nothing either. After such a failure what is on the disk
+/// is unknown -- the refused meta may have landed, and a kernel may drop the pages an fsync could not
+/// write and answer the NEXT fsync with success -- so no page is known to be reusable and no retry
+/// proves anything. Nothing having been written since, the next `Open` recovers whichever meta
+/// validates, over a tree nobody overwrote. A failed PAGE write is not one of these: no meta names
+/// that page, so the store carries on.
 class FilePageStore final: public IPageStore
 {
   public:
@@ -228,6 +237,25 @@ class FilePageStore final: public IPageStore
     /// Test helper: how many `fsync`/equivalent calls have been issued.
     [[nodiscard]] std::size_t FsyncCallCount() const noexcept;
 
+    /// Failure-injection knobs, in the shape of `InMemoryPageStore::FaultPlan`: 0 disables a knob,
+    /// N > 0 fails the Nth matching operation after the plan was set, once.
+    struct FaultPlan
+    {
+        /// Fail the Nth data-page or free-list-page write. Nothing reaches the file, as on a full disk.
+        std::size_t failNthPageWrite { 0 };
+
+        /// Fail the Nth meta-slot write AFTER its bytes reached the file: the worst case a failed write
+        /// permits, since an error says nothing about how much of the page landed.
+        std::size_t failNthMetaWrite { 0 };
+
+        /// Fail the Nth fsync. What was written before it stays in the file, as it may on a real disk.
+        std::size_t failNthFsync { 0 };
+    };
+
+    /// Test helper: configure failure injection. The next matching operation observes the plan.
+    /// @param plan Fault-injection plan.
+    void SetFaultPlanForTest(FaultPlan plan) noexcept;
+
     /// Test helper: simulate a hard crash. Drops the OS handle WITHOUT
     /// flushing any buffered group-commit batch and suppresses the
     /// destructor's graceful flush and close-time restate, so the unflushed
@@ -331,11 +359,19 @@ class FilePageStore final: public IPageStore
     /// Write `data.size()` bytes from `data` to `offset`.
     [[nodiscard]] auto WriteAt(std::uint64_t offset, BytesView data) const -> std::expected<void, CowTreeError>;
 
-    /// Fsync the backing file according to durability mode.
+    /// Write one data or free-list page: `WriteAt` at the page's offset, behind the fault plan.
+    /// @param id   Destination page.
+    /// @param data Page contents.
+    /// @return Empty on success; the underlying I/O error otherwise.
+    [[nodiscard]] auto WritePageLocked(PageId id, BytesView data) -> std::expected<void, CowTreeError>;
+
+    /// Fsync the backing file, poisoning the store when it fails: folded in here, so no caller can
+    /// report the failure and forget the poison.
     [[nodiscard]] auto Fsync() -> std::expected<void, CowTreeError>;
 
     /// Encode `meta` (forcing the on-disk page size) and write it to `slot`.
-    /// Does NOT fsync. Caller must hold `_ioMutex`.
+    /// Does NOT fsync. A failure poisons the store, since how much of the slot landed is unknown.
+    /// Caller must hold `_ioMutex`.
     /// @param slot Destination meta slot.
     /// @param meta Meta record to encode and persist.
     /// @return Empty on success; the underlying I/O error otherwise.
@@ -502,6 +538,13 @@ class FilePageStore final: public IPageStore
 
     /// A page was freed since the last list this store made durable; a clean close persists it (F1).
     bool _freeSetChanged { false };
+
+    /// A meta write or an fsync failed, so what the disk holds is unknown; see the class comment.
+    /// Never cleared: only a reopen, which reads the disk, can answer it.
+    bool _poisoned { false };
+
+    /// Failures still to inject; see `SetFaultPlanForTest`.
+    FaultPlan _faults;
 
     mutable std::mutex _ioMutex;
 };

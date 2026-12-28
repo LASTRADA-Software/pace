@@ -435,6 +435,41 @@ leak, and a disk budget starts under any durability (#1624):
   records no `dataPages`, so nothing in this build can reclaim them either. Do not describe the
   footprint as exact on a store with that history.
 
+## What a store does after a write failed
+
+<!-- agent-tripwire: A failed meta write or fsync POISONS the store until it is reopened -->
+
+**Two kinds of failure, told apart by whether the disk's state is still KNOWN.**
+
+- **A failed PAGE write is survivable.** No meta names the page, so the last durable world is whole and the
+  store carries on -- a full disk refuses writes and recovers when there is room.
+- **A failed meta write or a failed fsync poisons the store** (#1633): `CowTreeError::Poisoned` from every
+  later call that touches the file, a destructor that writes nothing, and a reopen as the only way back.
+  Three facts make each softer answer wrong:
+  - The refused meta may be ON the disk, with a higher `txnId` than anything durable, while
+    `CowTree::AbortTxn` hands its pages back for reuse. A crash after the next transaction's pages, and
+    before its meta, recovered a tree over overwritten pages. Reproduced, not only traced.
+  - **A second fsync proves nothing.** A kernel may mark the pages it could not write as clean and answer
+    the next fsync with success, so a retry commits a meta over data that never reached the disk. That is
+    why a failed DATA fsync poisons too, although no slot has been written yet.
+  - Under Batched the current tree is on pages that fsync covered, and a page evicted from the cache reads
+    back as whatever the disk held before. A tree page has no checksum and an overflow page's CRC covers
+    that page alone, so READS are refused as well: a miss is cheap and another key's bytes are not.
+- **The poison is set INSIDE `Fsync` and `WriteSlotLocked`**, never by their callers, so no path can report
+  the failure and forget it.
+- **What it costs**: that store refuses until its process restarts, and a Batched store loses the commits since
+  its last flush -- what a crash would have cost. With shards it is one shard. The memory tier above it still
+  answers what it holds.
+
+**A commit that FAILED never leaves its meta buffered** (#1702). Under Batched the 64th commit flushes inside
+`WriteMeta`, so a flush that fails fails that commit, whose pages are then freed. Its meta used to stay in
+`_pendingMeta`, and a clean close wrote it: a refused write came back after a restart, over pages the same
+meta listed as free. **What goes back is the PREVIOUS meta, never nothing**: the 63 commits before it were
+acknowledged and are still owed a flush.
+
+`FilePageStore::FaultPlan` injects all of these. A crash case must stop BETWEEN a later transaction's pages and
+its meta: let that transaction commit and it overwrites the suspect slot, and the case passes with no fix.
+
 ## What a refused `Open` can say
 
 <!-- agent-tripwire: A refused `Open` carries the **errno it classified** -->
@@ -503,8 +538,10 @@ at 1 lets a client overwrite a value it never read.
   highest token stored plus one. That figure would need a scan of the store at `Open`, and it
   would still be wrong: the client may hold a token whose entry has since been deleted.
 - **A state the disk refused is not an error the caller sees, and is not forgotten either.**
-  `_durableState` moves only when the flush succeeded, so the next write or the next expiry
-  sweep stages it again.
+  `_durableState` moves only when the flush succeeded, so after a refused PAGE write the next
+  write or the next expiry sweep stages it again. A refused meta write or fsync poisons the store
+  instead (#1633): it serves nothing until it is reopened, and it reopens on the last state it can
+  prove, so a flush refused that way may have to be repeated.
 - **Every opened store carries the record**, which is what `ReservedKeys()`'s column claims and
   `itemCount` depends on. One missing it is `Corrupt`.
 
@@ -617,18 +654,3 @@ not support. It undercounts, which is the honest direction.
   through `Platform/AllocatorPolicy`. Setting the threshold explicitly is what turns off the dynamic adjustment
   of both it and the trim threshold. A failure is said at Info and is never fatal. Under a sanitizer, which
   replaces the allocator, the setting is refused and the test skips.
-
-## Open work
-
-<!-- agent-tripwire: none: deferred work, tracked as GitHub issues; AGENT.md tripwires rules, not residuals -->
-
-- **[#1702](https://github.com/LASTRADA-Software/pace/issues/1702)** — a failed batched flush can leave the failed write's meta pending, so shutdown writes a tree
-  whose pages are already on the free list.
-- **[#1633](https://github.com/LASTRADA-Software/pace/issues/1633)** — under Fsync, a
-  meta that `CommitMetaLocked` has written whose fsync then FAILS leaves `_lastDurableSlot`
-  where it was, and `CowTree::AbortTxn` returns that transaction's pages to `_freeList`. The
-  next commit's list pages and data pages may then be written into pages that the possibly
-  persisted, higher-`txnId` meta references, so an I/O error followed by a crash can revive a
-  root over clobbered pages. The window predates #1624 for data pages; #1624 adds list pages to
-  it. Filed rather than fixed in that change because the likely remedy -- poisoning the store
-  after any fsync failure that follows a slot write -- changes the store's failure semantics.

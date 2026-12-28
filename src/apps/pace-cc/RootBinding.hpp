@@ -134,7 +134,13 @@ namespace Pace::Cc
 ///   wrong-looking-right side.
 /// - **A `?` in the object matches any single character of a root.** `cl` without
 ///   `/utf-8` writes `?` for a root character its code page cannot hold.
-/// - **A format the walk cannot lay out is scanned WHOLE**, header, symbols and all.
+/// - **A `#` is a separator and a `~` a drive's colon**: gcc mangles the working directory so
+///   into the `.gcda` name an object carries under `-fprofile-dir` (#1799). With
+///   `-fprofile-prefix-path=` it strips a prefix off that name first, which leaves no root to
+///   find, so such a compile is refused by `UncacheableFlags` instead.
+/// - **A format the walk cannot lay out is scanned WHOLE**, header, symbols and all, and is
+///   bound outright where the NAME of an unreadable section occurs in it: a wasm object's
+///   coverage map is a zlib stream like any other's (#1797).
 ///
 /// What it deliberately does NOT scan are debug records -- `.debug$S`, `.debug$T`,
 /// `.chks64`, DWARF. They name the producing checkout on every compile with debug info,

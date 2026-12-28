@@ -1552,13 +1552,19 @@ inline constexpr EnumTable<IMetricsSink::Counter, CounterDescriptor> CounterTabl
     { .counter = IMetricsSink::Counter::AdmissionForwardFailed,
       .prometheusName = "pace_admission_forward_failed_total",
       .help = "Queue requests this node could not relay: the leader could not be reached or proved no identity, "
-              "stopped answering, or moved more often than a request follows it. The launcher was refused and "
-              "compiles without the queue.",
+              "stopped answering, or moved more often than a request follows it. This node's own queue answers the "
+              "launcher instead (pace_admission_answered_here_total).",
       .type = MetricType::Counter },
     { .counter = IMetricsSink::Counter::AdmissionForwardAbandoned,
       .prometheusName = "pace_admission_forward_abandoned_total",
       .help = "Relayed queue requests whose launcher left before the leader's answer reached it. The relay's "
               "connection to the leader is closed with it, which releases the request there.",
+      .type = MetricType::Counter },
+    { .counter = IMetricsSink::Counter::AdmissionAnsweredHere,
+      .prometheusName = "pace_admission_answered_here_total",
+      .help = "Queue requests this node answered from its own machine's slots and memory budget, because no leader "
+              "was known, none could be reached, or the leader refused. A rate that lasts longer than an election is "
+              "a machine cut off from its fleet.",
       .type = MetricType::Counter },
     { .counter = IMetricsSink::Counter::McpRequestsRefusedNotLoopback,
       .prometheusName = "pace_mcp_requests_refused_not_loopback_total",

@@ -348,7 +348,21 @@ bool AdmissionQueue::AdmitsWhilePressed(MachineId const& machine,
     return report.has_value() && report->slots > 0 && !BarredWhilePressed(machine, placed, chargedBytes) && idleOrFits;
 }
 
-std::vector<Decision> AdmissionQueue::Pump()
+bool AdmissionQueue::JoinedInflight(Entry& entry)
+{
+    auto const& request = entry.request;
+    if (!request.storable || request.estimate.cacheKey.empty())
+        return false;
+    auto const [first, last] = _inflightByKey.equal_range(request.estimate.cacheKey);
+    auto const owner = std::ranges::find_if(
+        first, last, [&](auto const& item) { return _sharesCache(_inflight.at(item.second).machine, request.caller); });
+    if (owner == last)
+        return false;
+    _inflight.at(owner->second).waiters.push_back(std::move(entry));
+    return true;
+}
+
+std::vector<Decision> AdmissionQueue::Pump(std::size_t atMost)
 {
     /// A machine an entry may run on; `placement` is engaged for a worker.
     struct Target
@@ -371,23 +385,21 @@ std::vector<Decision> AdmissionQueue::Pump()
         return found != _ledgers.end() && found->second.report.has_value() && !found->second.refused;
     };
 
+    std::size_t charged = 0;
     for (auto& entry: _queue)
     {
-        auto const& request = entry.request;
-
-        // Another compile of this key is running where this one's cache is: wait for its store.
-        if (request.storable && !request.estimate.cacheKey.empty())
+        if (charged == atMost)
         {
-            auto const [first, last] = _inflightByKey.equal_range(request.estimate.cacheKey);
-            auto const owner = std::ranges::find_if(first, last, [&](auto const& item) {
-                return _sharesCache(_inflight.at(item.second).machine, request.caller);
-            });
-            if (owner != last)
-            {
-                _inflight.at(owner->second).waiters.push_back(std::move(entry));
-                continue;
-            }
+            // Not looked at, so nothing is known against its place: a head stays one, or stopping early would
+            // cost it the memory it has been holding back.
+            if (_headTickets.contains(entry.ticket))
+                heads.insert(entry.ticket);
+            remaining.push_back(std::move(entry));
+            continue;
         }
+        if (JoinedInflight(entry))
+            continue;
+        auto const& request = entry.request;
 
         // Reported candidates in placement order, then the caller: the CPU never idles while the
         // caller has room. Never a worker on the caller's own machine: that is the local compile again, plus a
@@ -469,6 +481,7 @@ std::vector<Decision> AdmissionQueue::Pump()
                 .ranAlone = chargedBytes > BudgetOf(ledger),
                 .neverFits = neverFits,
             });
+            ++charged;
             continue;
         }
 

@@ -513,7 +513,8 @@ class CowTreeStorage final: public IStorage
     ///
     /// Flushed rather than left to the group-commit window: a token a client already holds and
     /// a flush an operator was told about are promises a crash must not take back. A flush that
-    /// fails leaves `_durableState` as it was, so the next write stages the record again.
+    /// fails leaves `_durableState` as it was; on a file it has also stopped the store until it is
+    /// reopened (#1633), so what the next write stages again is a commit the disk refused.
     /// @param staged What `StageStoreState` returned.
     void ConfirmStoreState(std::optional<StoreState> const& staged);
 

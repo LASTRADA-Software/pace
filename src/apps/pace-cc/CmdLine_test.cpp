@@ -3288,7 +3288,8 @@ TEST_CASE("A compile depending on what the key cannot see is not cached, and say
                              "-fpass-plugin=x.so",
                              "-specs=my.specs",
                              "--specs=my.specs",
-                             "-B/opt/gcc" })
+                             "-B/opt/gcc",
+                             "-fprofile-prefix-path=/home/ci/co" })
     {
         INFO("flag: " << flag);
         auto const cmd = Parse({ "g++", "-c", flag, "a.cpp", "-o", "a.o" });
@@ -3299,6 +3300,10 @@ TEST_CASE("A compile depending on what the key cannot see is not cached, and say
     // The controls: a NAMED architecture is what the key already hashes, and the clang-cl
     // pass-through of a refused flag is refused too.
     CHECK(Parse({ "g++", "-c", "-march=x86-64-v3", "a.cpp", "-o", "a.o" }).ParsedOk());
+    // #1799: `-fprofile-dir` alone leaves a whole path in the object, which the root-binding
+    // scan finds; it is stripping a prefix off that path that leaves nothing to find.
+    CHECK(Parse({ "g++", "-c", "-fprofile-arcs", "-fprofile-dir=X", "a.cpp", "-o", "a.o" }).ParsedOk());
+    CHECK(Parse({ "g++", "-c", "-fprofile-prefix-map=/home/ci/co=.", "a.cpp", "-o", "a.o" }).ParsedOk());
     CHECK_FALSE(Parse({ "clang-cl", "/c", "/clang:-march=native", "a.cpp", "/Foa.obj" }).ParsedOk());
 }
 

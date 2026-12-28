@@ -213,6 +213,17 @@ std::string DescribeVerdict(HitComparison const& comparison, std::string_view ke
                                           "another checkout or on another machine, which the cache shares by design "
                                           "(#203). Using the freshly compiled one; the cached entry is kept",
                                           key));
+        case HitVerdict::WrongDependencies:
+            return withDetail(std::format("pace-cc: WRONG DEPENDENCIES served for key {} -- the cached dependency "
+                                          "record lacks a file this compile reads, so a change to it would not have "
+                                          "rebuilt this object. Using the freshly compiled object and its record; the "
+                                          "cached entry is wrong and this build is unaffected",
+                                          key));
+        case HitVerdict::OutputDiffers:
+            return withDetail(std::format("pace-cc: DIFFERENT OUTPUT replayed for key {} -- the cached object and its "
+                                          "dependencies are right, and the compiler's messages are not the ones this "
+                                          "compile prints. The cached entry is kept",
+                                          key));
         case HitVerdict::Nondeterministic:
             // Not a finding about the cache either (#1758): the compiler disagreed with
             // ITSELF, so the served object's difference proves nothing. Said, so a reader

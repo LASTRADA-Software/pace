@@ -480,6 +480,10 @@ struct IncludeSearchRoots
     /// key's target, which `DiscoverTargetTriple` asks for per invocation.
     std::string targetTriple;
 
+    /// The multiarch directory name the same output states (`ParseMultiarchName`); empty on a
+    /// distribution without one, and for every mechanism but `IncludeDiscovery::GnuVerbose`.
+    std::string multiarch {};
+
     /// False ONLY when a mechanism that has to run the driver could not run it.
     ///
     /// True where nothing is spawned at all -- `IncludeDiscovery::None`, and
@@ -527,7 +531,8 @@ struct SystemIncludeDirectory
 ///
 /// Recognised by EQUALITY of resolved paths, never containment: libstdc++ resolves to
 /// `/usr/include/c++/<version>`, nested under a row, and must stay folded. Debian's
-/// `/usr/include/<multiarch>` is likewise not a row and stays folded (#1783).
+/// `/usr/include/<multiarch>` -- glibc's and every `-dev` package's per-architecture headers --
+/// is each row's directory again under the name the DRIVER states (`ParseMultiarchName`, #1783).
 ///
 /// Exactly the native paths, never a sysroot's spelling of them, and that is the narrow
 /// direction: a sysroot is more than headers to a driver (Apple clang derives
@@ -539,7 +544,22 @@ inline constexpr std::array<SystemIncludeDirectory, 2> SystemIncludeDirectories 
     { .path = "/usr/include", .origin = "NATIVE_SYSTEM_HEADER_DIR" },
 } };
 
-/// Whether @p root is one of `SystemIncludeDirectories`, judged by what both resolve to.
+/// The multiarch directory name a GNU-family driver states in its `-E -v` output.
+///
+/// Debian and Ubuntu keep architecture-dependent headers in `/usr/include/<multiarch>`, and
+/// both drivers name that directory on the frontend line the include probe already prints, so
+/// this costs no spawn: gcc as `-imultiarch x86_64-linux-gnu`, clang (which refuses
+/// `-print-multiarch`) as `-internal-externc-isystem /usr/include/x86_64-linux-gnu`, the option
+/// it reserves for the platform's C headers -- libstdc++ arrives as `-internal-isystem`.
+///
+/// Read rather than derived from the target triple: clang targets `x86_64-pc-linux-gnu` there,
+/// and an i686 gcc's directory is `i386-linux-gnu`.
+/// @param verboseOutput What the driver printed under `-E -v`.
+/// @return The name, a single path component; empty when the driver states none.
+[[nodiscard]] std::string ParseMultiarchName(std::string_view verboseOutput);
+
+/// Whether @p root is one of `SystemIncludeDirectories`, or its @p multiarch subdirectory, judged
+/// by what both resolve to.
 ///
 /// Resolved rather than compared as text, because neither spelling is stable: gcc lists
 /// libstdc++ as `/usr/lib/gcc/<target>/<version>/../../../../include/c++/<version>`, and
@@ -548,10 +568,13 @@ inline constexpr std::array<SystemIncludeDirectory, 2> SystemIncludeDirectories 
 /// the direction that keeps a tree folded rather than drops one on a guess.
 /// @param host The machine's filesystem.
 /// @param root A root as the driver listed it.
-/// @return True when it resolves to the same directory as a table row does.
-[[nodiscard]] bool IsSystemIncludeRoot(IToolchainHost& host, std::string_view root);
+/// @param multiarch The multiarch name the driver stated; empty when it stated none.
+/// @return True when it resolves to the same directory as a table row, or a row's multiarch
+///         subdirectory, does.
+[[nodiscard]] bool IsSystemIncludeRoot(IToolchainHost& host, std::string_view root, std::string_view multiarch);
 
-/// @p discovered with every root `IsSystemIncludeRoot` recognises removed, order kept.
+/// @p discovered with every root `IsSystemIncludeRoot` recognises removed, order kept. The
+/// multiarch name is the one @p discovered carries.
 /// @param host The machine's filesystem.
 /// @param discovered What discovery answered.
 /// @return The same answer -- target and `answered` included -- over the toolchain's roots.

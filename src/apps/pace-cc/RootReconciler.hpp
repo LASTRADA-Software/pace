@@ -74,11 +74,16 @@ class RootReconciler
     /// @param policy     How this host reads narrow text a TOOL wrote. Defaulted to
     ///                   "bytes are bytes", which is POSIX and is what every caller
     ///                   that is not handling a compiler's own output wants.
+    /// @param dependencyRoot The dependency root, or empty.
+    /// @param workingDirectory The compile's working directory, absolute, in this build's
+    ///                   spelling where it has one: what a RELATIVE path that climbs is judged
+    ///                   from (`Path`). Empty leaves such a path as spelled.
     RootReconciler(std::string_view sourceRoot,
                    std::string_view buildTree,
                    IPathResolver& resolver,
                    NarrowTextPolicy policy = {},
-                   std::string_view dependencyRoot = {});
+                   std::string_view dependencyRoot = {},
+                   std::string_view workingDirectory = {});
 
     /// Reconcile one path naming a FILE — an include note, a depfile entry.
     ///
@@ -90,6 +95,11 @@ class RootReconciler
     /// reads narrow bytes as UTF-8 does not mis-name a file, it THROWS. A path this
     /// process cannot read as text is returned verbatim and untranslated, and
     /// counted -- see `UnreadablePaths()`.
+    ///
+    /// And where a path that climbs out of a symbolic link becomes the path it leads to, on a
+    /// POSIX layout (#1828): everything downstream collapses `..` by spelling, and for
+    /// `link/../x.h` that names another file. Only such a path is respelled. A relative one
+    /// comes back absolute, because its own spelling is what does not say where it leads.
     /// @param path The path as the compiler spelled it.
     /// @return The same location in this build's spelling, or `path` unchanged.
     [[nodiscard]] std::string Path(std::string_view path);
@@ -106,6 +116,12 @@ class RootReconciler
     /// @param path The path as the build system spelled it.
     /// @return The same location in this build's spelling, or `path` unchanged.
     [[nodiscard]] std::string Directory(std::string_view path);
+
+    /// Reconcile the translation unit's own path: `Directory`'s complete resolution, after the
+    /// climb out of a link `Path` follows -- the source is hashed as a header is.
+    /// @param path The source as the command line spelled it.
+    /// @return The same location in this build's spelling, or `path` unchanged.
+    [[nodiscard]] std::string Source(std::string_view path);
 
     /// The boundary every DEPENDENCY LIST crosses, in place: each path reconciled to this
     /// build's spelling, then `..`-collapsed (`PathCanon::CollapseRelativeSegments`), then --
@@ -263,6 +279,13 @@ class RootReconciler
     /// @return The as-given spelling of the same location.
     [[nodiscard]] std::string Translate(std::string_view original, Depth depth);
 
+    /// @p path with every climb out of a symbolic link followed, or @p path itself when it has
+    /// none. A spelling outside this build's roots that leads into one is recorded as an alias,
+    /// for `RecordAlias`' reason: an object naming it must not be judged portable.
+    /// @param path A path as emitted.
+    /// @return The path it leads to.
+    [[nodiscard]] std::string Climbed(std::string_view path);
+
     /// Record the ancestor of @p original that spells a root, for a path resolution has
     /// just mapped onto one: the alias the key is about to accept, handed to the scan
     /// (`Aliases`). `Translate` maps the path only when this returns true, which is what
@@ -291,6 +314,7 @@ class RootReconciler
     IPathResolver& _resolver;
     PathCanon::Layout _asGiven;
     PathCanon::Layout _resolved;
+    std::string _workingDirectory;
     NarrowTextPolicy _policy;
     RootAliasList _aliases;
     std::size_t _unreadablePaths { 0 };

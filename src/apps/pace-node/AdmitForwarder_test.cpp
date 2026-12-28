@@ -94,7 +94,7 @@ struct VoterFollower
         knownLeader.Publish(leaderEndpoint);
         Demote(node, leaderEndpoint);
         dialer.Attach(*node.io);
-        forwarder.emplace(knownLeader, dialer, node.io->Reactor(), node.metrics, &node.held, &self, QuickPulse);
+        forwarder.emplace(knownLeader, dialer, node.io->Reactor(), node.metrics, &node.held, &self, nullptr, QuickPulse);
         node.responder.ForwardAdmissionWith(*forwarder);
     }
 
@@ -655,7 +655,7 @@ TEST_CASE("AdmitForwarder.a-leader-answers-its-own-launchers-and-relays-nothing"
     std::optional<AdmitForwarder> forwarder;
     Queue leader;
     dialer.Attach(*leader.io);
-    forwarder.emplace(knownLeader, dialer, leader.io->Reactor(), leader.metrics, &leader.held, &self, QuickPulse);
+    forwarder.emplace(knownLeader, dialer, leader.io->Reactor(), leader.metrics, &leader.held, &self, nullptr, QuickPulse);
     leader.responder.ForwardAdmissionWith(*forwarder);
     leader.Report(1024 * MiB, 2);
     auto const port = leader.Serve();

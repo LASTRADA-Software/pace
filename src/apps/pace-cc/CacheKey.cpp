@@ -472,7 +472,15 @@ std::string ComputeKey(KeyInputs const& inputs)
     // that keeps its markers. Every key moves, so the tag moves with them rather than leaving
     // a v9 cache whose entries no current key can reach to be explained later. `manifest-v12`
     // moves with it, in the lock-step ComputeManifestKey records.
-    KeyDigest digest { "objkey-v10" };
+    //
+    // v11 retires the objects the root-binding scan stored as portable while they named a
+    // checkout: a gcc `-fprofile-dir` object, whose `.gcda` path is mangled (#1799), and a
+    // coverage object in a format the walk could not lay out or under a base-64 section name
+    // (#1797). The fix judges at STORE time, and a hit never stores, so an entry already filed
+    // under a portable key would be served to every checkout for good; nothing in a value says
+    // which ones are wrong. v7's argument. This construction is unchanged and the golden vector
+    // moved for the tag alone; `manifest-v14` moves with it.
+    KeyDigest digest { "objkey-v11" };
     digest.Field(inputs.compilerId);
     digest.Field(inputs.preprocessed);
     for (auto const& arg: inputs.relativizedArgs)

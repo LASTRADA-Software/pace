@@ -527,6 +527,47 @@ namespace
                   });
     }
 
+    /// How a frontend option carries the multiarch name. Private, never transmitted.
+    enum class MultiarchForm : std::uint8_t
+    {
+        Name,            ///< The value IS the name.
+        SystemDirectory, ///< The value is a system include directory's subdirectory of that name.
+    };
+
+    /// One frontend option a driver states its multiarch directory with.
+    struct MultiarchOption
+    {
+        std::string_view option; ///< The option, whose value is the next argument.
+        MultiarchForm form;      ///< What that value is.
+    };
+
+    /// gcc's spelling, then clang's.
+    constexpr auto MultiarchOptions = std::to_array<MultiarchOption>({
+        { .option = "-imultiarch", .form = MultiarchForm::Name },
+        { .option = "-internal-externc-isystem", .form = MultiarchForm::SystemDirectory },
+    });
+
+    /// The multiarch name one option value states, or empty.
+    ///
+    /// Shaped like a triple or refused, which also keeps it one path component. A directory
+    /// counts only directly under a `SystemIncludeDirectories` row as clang spells it, so
+    /// `/usr/include` itself and a sysroot's directories state nothing.
+    /// @param value The option's value.
+    /// @param form How the option carries the name.
+    /// @return The name, as a view into @p value.
+    [[nodiscard]] std::string_view MultiarchNameIn(std::string_view value, MultiarchForm form)
+    {
+        if (form == MultiarchForm::SystemDirectory)
+        {
+            auto const slash = value.rfind('/');
+            if (slash == std::string_view::npos
+                || !std::ranges::contains(SystemIncludeDirectories, value.substr(0, slash), &SystemIncludeDirectory::path))
+                return {};
+            value.remove_prefix(slash + 1);
+        }
+        return LooksLikeTargetTriple(value) ? value : std::string_view {};
+    }
+
     /// Where the shared VS headers live, relative to the Visual Studio root.
     ///
     /// Present in a developer prompt's `INCLUDE` and easy to miss: leaving it out
@@ -1121,7 +1162,30 @@ IncludeSearchRoots FingerprintIncludeRoots(IProcessRunner& runner,
     return {};
 }
 
-bool IsSystemIncludeRoot(IToolchainHost& host, std::string_view root)
+std::string ParseMultiarchName(std::string_view verboseOutput)
+{
+    return FirstLineAnswering(verboseOutput, [](std::string_view line) -> std::string {
+        // A filter before tokenizing, as `ParseDriverTargetTriple` has; the exact token
+        // match below is what decides.
+        if (!std::ranges::any_of(MultiarchOptions, [&](MultiarchOption const& row) { return line.contains(row.option); }))
+            return {};
+
+        // Every occurrence, because clang repeats the option and the entry naming the
+        // multiarch directory is not promised to come first.
+        std::string_view option;
+        for (auto const token: SplitDriverLine(line))
+        {
+            for (auto const& row: MultiarchOptions)
+                if (option == row.option)
+                    if (auto const name = MultiarchNameIn(token, row.form); !name.empty())
+                        return std::string { name };
+            option = token;
+        }
+        return {};
+    });
+}
+
+bool IsSystemIncludeRoot(IToolchainHost& host, std::string_view root, std::string_view multiarch)
 {
     // The rows are POSIX paths, and on a host where a leading `/` is drive-relative they
     // name whatever the current drive holds there -- not the directory a driver meant.
@@ -1136,13 +1200,17 @@ bool IsSystemIncludeRoot(IToolchainHost& host, std::string_view root)
         return false;
 
     return std::ranges::any_of(SystemIncludeDirectories, [&](SystemIncludeDirectory const& row) {
-        return host.ResolveDirectory(row.path) == resolved;
+        // EQUALITY with the one subdirectory the driver named, never containment: libstdc++'s
+        // own `<multiarch>/c++/<version>` root lies beneath it and stays folded.
+        return host.ResolveDirectory(row.path) == resolved
+               || (!multiarch.empty() && host.ResolveDirectory(JoinPath(row.path, multiarch)) == resolved);
     });
 }
 
 IncludeSearchRoots WithoutSystemIncludeRoots(IToolchainHost& host, IncludeSearchRoots discovered)
 {
-    std::erase_if(discovered.roots, [&host](std::string const& root) { return IsSystemIncludeRoot(host, root); });
+    std::erase_if(discovered.roots,
+                  [&](std::string const& root) { return IsSystemIncludeRoot(host, root, discovered.multiarch); });
     return discovered;
 }
 
@@ -1271,6 +1339,7 @@ IncludeSearchRoots DiscoverIncludePaths(IProcessRunner& runner,
             // Read from stderr, which is where every GNU-family driver prints it.
             return IncludeSearchRoots { .roots = ParseGnuIncludeSearchPaths(run.err),
                                         .targetTriple = TargetTripleFromDriverOutput(spec, run.err),
+                                        .multiarch = ParseMultiarchName(run.err),
                                         .answered = true };
         }
 

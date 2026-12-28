@@ -1195,6 +1195,24 @@ TEST_CASE("The report counts local compiles by what defended them against memory
     CHECK(report.contains("1x  shim:no-node-ceiling"));
 }
 
+TEST_CASE("The report counts the local compiles no queue held", "[stats][report][admission]")
+{
+    // #1818: a compile that found no node to ask ran whatever the machine's slots were, and nothing said so.
+    ScopedStateDir const scoped;
+    auto held = MakeDispatchRecord(DispatchOutcome::NotConfigured, "", "a.cpp");
+    held.localDefense = LocalDefenseReport { .defense = LocalDefense::Ceiling, .miss = CeilingMiss::None };
+    held.queuedMs = 0; // admitted at once: a wait of zero is still a grant
+    AppendRecord(held);
+    AppendRecord(MakeDispatchRecord(DispatchOutcome::Dispatched, "", "b.cpp")); // ran nothing here
+    CHECK_FALSE(FormatReport("").contains("local compiles no queue held"));
+
+    auto unheld = held;
+    unheld.queuedMs = std::nullopt;
+    AppendRecord(unheld);
+    AppendRecord(unheld);
+    CHECK(FormatReport("").contains("local compiles no queue held: 2"));
+}
+
 TEST_CASE("A line without a version is read by arity as the launcher that wrote it meant", "[stats][log-format]")
 {
     // Reading two: an older launcher's line, which carries no marker. Its columns are the ones

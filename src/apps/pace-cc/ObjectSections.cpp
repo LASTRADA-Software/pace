@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <iterator>
 #include <ranges>
 #include <string_view>
@@ -173,28 +172,55 @@ namespace
         return layout.headerSize + static_cast<std::size_t>(*optional);
     }
 
-    /// Resolve a COFF section name, following a `/nnn` long name into the string table.
+    /// The digits of the two bases a COFF name field spells a string-table offset in.
+    constexpr std::string_view DecimalDigits = "0123456789";
+    constexpr std::string_view Base64Digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    /// The number @p digits spells, most significant first, in the base @p alphabet has a
+    /// digit for each value of. In base 64 that is a number, not the byte encoding
+    /// `Core/Base64.hpp` decodes.
+    /// @param digits At most the seven an eight-byte name field leaves, so the value fits.
+    /// @param alphabet The digits, in order of value.
+    /// @return The value, or nothing for no digits or a character outside the alphabet.
+    [[nodiscard]] constexpr std::optional<std::uint64_t> NumberIn(std::string_view digits,
+                                                                  std::string_view alphabet) noexcept
+    {
+        if (digits.empty())
+            return std::nullopt;
+        std::uint64_t value = 0;
+        for (auto const c: digits)
+        {
+            auto const digit = alphabet.find(c);
+            if (digit == std::string_view::npos)
+                return std::nullopt;
+            value = (value * alphabet.size()) + digit;
+        }
+        return value;
+    }
+
+    /// Resolve a COFF section name, following a long name into the string table: `/nnnnnnn`,
+    /// a decimal offset, or `//xxxxxx`, a base-64 one, which clang writes once the offset
+    /// passes seven digits.
     ///
-    /// A long name matters to one reader: DWARF-in-COFF sections (`.debug_info` from
-    /// `clang-cl -gdwarf` or a MinGW driver) are longer than the eight-byte field, and
-    /// left as `/4` they could not be told from program data. The `//`-prefixed base-64
-    /// spelling, which a string table only needs past ten million bytes, is left as
-    /// spelled -- a name nothing recognises, which a reader must treat as program data.
+    /// A long name matters to every reader that judges a section by what it is called: DWARF
+    /// in COFF (`.debug_info` from `clang-cl -gdwarf` or a MinGW driver) and clang's coverage
+    /// map (`.lcovmap$M`) are longer than the eight-byte field, and left as `/4` they could
+    /// not be told from program data. The base-64 spelling was left so once, and a coverage
+    /// object past ten million bytes of strings was served across checkouts (#1797).
     /// @param field The eight-byte name field.
     /// @param strings The string table, possibly empty.
     /// @return The name.
     [[nodiscard]] std::string CoffSectionName(std::span<std::byte const> field, std::span<std::byte const> strings)
     {
         auto name = FixedName(field);
-        if (name.size() < 2 || name.front() != '/' || name[1] == '/')
+        std::string_view const spelled { name };
+        if (!spelled.starts_with('/'))
             return name;
-        std::size_t offset = 0;
-        auto const* const first = std::next(name.data());
-        auto const* const last = std::next(name.data(), static_cast<std::ptrdiff_t>(name.size()));
-        auto const [end, error] = std::from_chars(first, last, offset);
-        if (error != std::errc {} || end != last)
+        auto const offset = spelled.starts_with("//") ? NumberIn(spelled.substr(2), Base64Digits)
+                                                      : NumberIn(spelled.substr(1), DecimalDigits);
+        if (!offset.has_value())
             return name;
-        return TerminatedName(strings, offset).value_or(name);
+        return TerminatedName(strings, static_cast<std::size_t>(*offset)).value_or(name);
     }
 
     /// One COFF walk, reporting whether it saw every section with data.

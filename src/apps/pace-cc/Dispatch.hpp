@@ -534,6 +534,10 @@ enum class DeclineCause : std::uint8_t
     /// misconfigured. A rate separates those two; a bucket shared with a credential
     /// refusal separates nothing.
     NoLeader,
+    /// The fleet's compile queue gave no answer, so this machine's own node admitted the compile
+    /// (`LocalGrantReason::NoFleetQueue`, #1818). `NoLeader`'s remedy, and apart from it because this one held
+    /// the machine's own limits: a compile recorded here waited for a slot, one recorded there did not.
+    NoFleetQueue,
     /// This launcher and the fleet disagree about the wire.
     ///
     /// A staggered upgrade produces this and stops producing it when the upgrade
