@@ -72,8 +72,8 @@ constexpr std::size_t OneEntryValueLen = 300;
 
 /// A disk tier at `path` whose budget holds one entry and not two.
 ///
-/// The budget is the store's page footprint: two meta slots and the leaf holding the
-/// format marker, plus one entry's overflow page. A second entry's page is over it.
+/// The budget is the store's page footprint: two meta slots, the leaf holding the store's
+/// own records and the free list's page, plus one entry's overflow page. A second entry's page is over it.
 /// @param path Where the store lives.
 /// @return The options.
 [[nodiscard]] CowTreeStorage::Options OneEntryBudget(std::filesystem::path const& path)
@@ -81,7 +81,7 @@ constexpr std::size_t OneEntryValueLen = 300;
     CowTreeStorage::Options opts;
     opts.path = path;
     opts.pageSize = OneEntryPageSize;
-    opts.maxBytes = 4 * OneEntryPageSize;
+    opts.maxBytes = 5 * OneEntryPageSize;
     opts.compression = CompressionCodec::Identity;
     return opts;
 }
@@ -395,6 +395,31 @@ TEST_CASE("A LayeredStorage still reports an L2 expiry", "[cache][reclaim-report
     REQUIRE(layered.PurgeExpired(expiry + std::chrono::seconds { 1 }, PurgeBudget::Unbounded()).purged == 1);
 
     REQUIRE(DrainNames(log) == std::vector<std::string> { "expire:gone" });
+}
+
+TEST_CASE("The disk tier evicts what an earlier session flushed without naming it", "[cache][reclaim-reporting]")
+{
+    // The flush fired its own event. Its records outlive a restart, where they are cold, and
+    // the cold walk used to report every entry it dropped.
+    Pace::Testing::ScratchDirectory const dir { "reclaim-cow-cold-flushed" };
+    auto opts = OneEntryBudget(dir / "tier.cow");
+    opts.maxBytes = 0;
+    {
+        auto tier = CowTreeStorage::Open(opts);
+        REQUIRE(tier.has_value());
+        REQUIRE((*tier)->Set("flushed", Value(OneEntryValueLen), 0, core::platform::SteadyTimePoint::max()).has_value());
+        (*tier)->FlushWithGeneration({});
+        REQUIRE((*tier)->Set("live", Value(OneEntryValueLen), 0, core::platform::SteadyTimePoint::max()).has_value());
+    }
+    auto tier = CowTreeStorage::Open(opts);
+    REQUIRE(tier.has_value());
+    AlwaysListening obs;
+    ReclaimLog log { &obs };
+    (*tier)->SetReclaimLog(&log);
+
+    (*tier)->Resize(1);
+    CHECK((*tier)->Snapshot().evictions == 2);
+    CHECK(DrainNames(log) == std::vector<std::string> { "evict:live" });
 }
 
 TEST_CASE("The disk tier reports what it evicted to stay under its budget", "[cache][reclaim-reporting]")

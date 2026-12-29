@@ -103,7 +103,7 @@ Each stored value has the metadata recorded in `CacheEntry`:
 | `value`       | Payload bytes |
 | `flags`       | 32-bit opaque, returned on get |
 | `cas`         | 64-bit monotonically increasing CAS token |
-| `expiry`      | Absolute steady-clock deadline (or `TimePoint::max`) |
+| `expiry`      | Absolute steady-clock deadline (or `TimePoint::max`). The disk tier stores it as a wall-clock instant, so it survives a reboot |
 | `generation`  | For `flush_all` — entries older than the storage's live generation are invisible |
 | `lastAccess`  | Surfaced via the meta `l` flag. Written on every successful `Get` in `LruMode::Strict`; in `Approximate` it advances only when a sampled `PromoteOnRead` gets the lock (see above) |
 | `stale`       | Set by meta `md I` / `ms I`; surfaced via meta `X` response flag |
