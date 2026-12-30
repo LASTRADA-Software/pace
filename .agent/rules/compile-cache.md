@@ -32,6 +32,20 @@ collapse or a mis-serve and is now covered by regression tests:
   The path is safe to drop because nothing a key could see depends on it: `__FILE__` is
   already expanded in the text, and a name recorded after preprocessing is root binding's
   and the prefix maps' to answer.
+  - **`cl` copies a directive's indentation in front of the marker it prints for it**
+    (`    #include "h.h"` gives `    #line 1 "C:\\a\\h.h"`; measured on 19.44 and 19.51, space,
+    tab, `\f` and `\v` alike, and after a comment). The key knew a marker at column zero only,
+    so every such unit kept its checkout's path and missed in every other one, silently.
+    clang-cl and the GNU drivers print theirs at column zero whatever the directive did.
+  - **An indented marker's name is TOKENIZED, never dropped.** It may be the source's own
+    (`  #line 7 "gen.y"`), which `__builtin_FILE()` puts into the object after preprocessing, so
+    two sources would share a key and not an object. Only the root is replaced and the rest stays
+    as spelled, separators included. The cost is a name under no root: an indented toolchain
+    `#include` keeps the toolchain's install path in the key.
+  - **A line inside a raw string literal is program data, not a marker** (`TokenTracker`). At
+    column zero one was reduced like a marker, and a source whose string said `#line 5 "x2"` was
+    served the object holding `"x1"` -- measured on `cl`. A tracker in doubt answers "inside":
+    a marker taken for text is a miss, text taken for a marker a wrong hit.
   - **`-march=native` is keyed by the CPU the driver RESOLVES it to** (`HostCpuKeyItem`, #1688):
     the argument names no CPU, so two machines passing it shared an object built for one of
     them. The unit's own line plus `-###` lists the expanded target (gcc's `-march=<cpu>`,

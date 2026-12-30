@@ -175,9 +175,20 @@ struct KeyInputs
 /// Both spellings are recognised: GNU's `# <line> "<path>" <flags>` and MSVC's
 /// `#line <line> "<path>"`. A line that is not a marker of either shape -- a `#pragma`, an
 /// assembler comment -- is kept verbatim, as is every other byte.
-/// @param text The probe's stdout.
-/// @return The text with each marker reduced to its line number and flags.
-[[nodiscard]] std::string KeyedPreprocessedText(std::string_view text);
+///
+/// **An INDENTED marker keeps its name, with only the root replaced by its token.** `cl`
+/// copies the blanks in front of an `#include` or `#line` in front of the marker it prints for
+/// it, so the checkout's path is there too and has to go. The rest of the name stays because
+/// it can be a source's own (`  #line 7 "gen.y"`), which reaches the object after the
+/// preprocessor has run (`__builtin_FILE()`), so dropping it could give two sources that
+/// compile differently one key. A name under no root is therefore kept verbatim.
+///
+/// **A line inside a raw string literal is program data, never a marker**, whatever it looks
+/// like and wherever it starts.
+/// @param text   The probe's stdout.
+/// @param layout This machine's roots, as the build spells them.
+/// @return The text with each marker reduced to what is the same in every checkout.
+[[nodiscard]] std::string KeyedPreprocessedText(std::string_view text, PathCanon::Layout const& layout);
 
 /// `RelativizeArgs` over a whole layout, its dependency root included: a path under
 /// `layout.dependencyRoot` becomes a `<DEPROOT>` token, so an include directory into a
