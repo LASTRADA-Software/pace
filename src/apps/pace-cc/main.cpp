@@ -1938,7 +1938,7 @@ struct ProbedDependencies
 
     if (driver.usesDepfile)
     {
-        SourceProbe probe { .preprocessed = Cc::KeyedPreprocessedText(run.out), .dependencyPaths = {} };
+        SourceProbe probe { .preprocessed = Cc::KeyedPreprocessedText(run.out, reconciler.Layout()), .dependencyPaths = {} };
         if (probeRequest.empty())
             return probe;
         // Non-empty, not merely present: the writability check above created the
@@ -1985,7 +1985,7 @@ struct ProbedDependencies
     auto const unreadable = split.notePaths.empty() && Cc::CarriesUnreadableIncludeNotes(run.err);
 
     reconciler.DependencyList(split.notePaths);
-    return SourceProbe { .preprocessed = Cc::KeyedPreprocessedText(split.preprocessed),
+    return SourceProbe { .preprocessed = Cc::KeyedPreprocessedText(split.preprocessed, reconciler.Layout()),
                          .dependencyPaths = std::move(split.notePaths),
                          .dependenciesUnreadable = unreadable };
 }

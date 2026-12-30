@@ -217,12 +217,21 @@ std::optional<std::string> UnkeyableArgument(std::span<std::string const> args, 
 
 namespace
 {
-    /// The marker a line opens with, reduced to what the key keeps, or nothing when the
-    /// line is not a marker.
-    /// @param line One line without its terminator.
-    /// @return The line as written up to its line number, then what followed the quoted
-    ///         path, or nullopt.
-    [[nodiscard]] std::optional<std::string> ReducedMarker(std::string_view line)
+    /// The blanks that may stand in front of a directive, each of which `cl` copies.
+    constexpr std::string_view DirectiveBlanks = " \t\f\v";
+
+    /// A line marker taken apart. Views into the line it was read from.
+    struct LineMarker
+    {
+        std::string_view throughLineNumber; ///< The line as written up to the end of its number.
+        std::string_view escapedName;       ///< What stands between the quotes, escapes and all.
+        std::string_view flags;             ///< What follows the closing quote.
+    };
+
+    /// Take a line that opens with a marker apart.
+    /// @param line One line without its terminator, or what follows its leading blanks.
+    /// @return The marker, or nullopt when the line opens with none.
+    [[nodiscard]] std::optional<LineMarker> ParseMarker(std::string_view line)
     {
         auto rest = line;
         if (!rest.starts_with('#'))
@@ -253,9 +262,191 @@ namespace
             at += rest[at] == '\\' ? 2 : 1;
         if (at >= rest.size())
             return std::nullopt;
-        rest.remove_prefix(at + 1);
-        return std::format("{}{}", throughLineNumber, rest);
+        return LineMarker { .throughLineNumber = throughLineNumber,
+                            .escapedName = rest.substr(1, at - 1),
+                            .flags = rest.substr(at + 1) };
     }
+
+    /// A marker's name with its root replaced by the root's token and the rest as spelled.
+    ///
+    /// The tail is the NAME's own rather than `Canonicalize`'s, which folds separators:
+    /// `__builtin_FILE()` puts the name into the object as spelled, so `x/a.h` and `x\a.h`
+    /// are two objects.
+    /// @param escapedName The name between the marker's quotes.
+    /// @param layout This machine's roots.
+    /// @return The portable name, or nullopt when it lies under no root.
+    [[nodiscard]] std::optional<std::string> RootedMarkerName(std::string_view escapedName, PathCanon::Layout const& layout)
+    {
+        std::string name;
+        name.reserve(escapedName.size());
+        while (!escapedName.empty())
+        {
+            if (escapedName.front() == '\\' && escapedName.size() > 1)
+                escapedName.remove_prefix(1);
+            name.push_back(escapedName.front());
+            escapedName.remove_prefix(1);
+        }
+        auto const token = PathCanon::CanonicalToken(name, layout);
+        if (!token.has_value())
+            return std::nullopt;
+        auto const slash = token->find('/');
+        auto const tailSize = token->size() - slash - 1;
+        if (tailSize == 0)
+            return std::nullopt;
+        auto const rootEnd = name.find_last_not_of("\\/", name.size() - tailSize - 1) + 1;
+        return std::format("{}{}", std::string_view { *token }.substr(0, slash), std::string_view { name }.substr(rootEnd));
+    }
+
+    /// The marker a line carries, reduced to what the key keeps, or nothing when the line is
+    /// kept as it is. `KeyedPreprocessedText` says why the two shapes keep different things.
+    /// @param line One line without its terminator, which opens outside every literal.
+    /// @param layout This machine's roots.
+    /// @return The reduced line, or nullopt.
+    [[nodiscard]] std::optional<std::string> ReducedMarker(std::string_view line, PathCanon::Layout const& layout)
+    {
+        auto const indent = line.substr(0, std::min(line.find_first_not_of(DirectiveBlanks), line.size()));
+        auto const marker = ParseMarker(line.substr(indent.size()));
+        if (!marker.has_value())
+            return std::nullopt;
+        if (indent.empty())
+            return std::format("{}{}", marker->throughLineNumber, marker->flags);
+        // `cl` alone prints an indented marker, and it spells one `#line <n> "<path>"`.
+        if (!marker->throughLineNumber.starts_with("#line") || !marker->flags.empty())
+            return std::nullopt;
+        return RootedMarkerName(marker->escapedName, layout).transform([&](std::string const& name) {
+            // Unquoted, so that no name a source spells reads the same.
+            return std::format("{}{} {}", indent, marker->throughLineNumber, name);
+        });
+    }
+
+    /// Whether a line of preprocessed text opens in code, or inside a token begun on an
+    /// earlier line -- a raw string literal above all, whose lines are program data however
+    /// much one looks like a marker.
+    ///
+    /// It errs towards "inside": text taken for a marker is a wrong hit, a marker taken for
+    /// text a miss.
+    class TokenTracker
+    {
+      public:
+        /// @return True when the next line opens in code.
+        [[nodiscard]] bool InCode() const noexcept
+        {
+            return _context == Context::Code;
+        }
+
+        /// Read one line.
+        /// @param line The line without its terminator.
+        void Advance(std::string_view line)
+        {
+            // Nearly every line of megabytes of text: nothing here can outlast its line.
+            if (InCode() && !line.contains("R\"") && !line.contains("/*") && !line.ends_with('\\'))
+                return;
+            do
+                line = Step(line);
+            while (!line.empty());
+        }
+
+      private:
+        /// What the text is inside of. Private to this class: neither stored nor sent.
+        enum class Context : std::uint8_t
+        {
+            Code,
+            Comment,   ///< `/* ... */`, which only a build passing `-C` leaves in the text.
+            Literal,   ///< An ordinary string or character literal, ended by `_closing` or its line.
+            RawString, ///< A raw string literal, ended by `_closing` alone.
+        };
+
+        /// The encoding prefixes of a raw string literal, its `R` included.
+        static constexpr std::array<std::string_view, 5> RawPrefixes { "R", "u8R", "uR", "UR", "LR" };
+
+        /// Read on from the current context.
+        /// @param rest What is left of the line.
+        /// @return What is left after it.
+        [[nodiscard]] std::string_view Step(std::string_view rest)
+        {
+            switch (_context)
+            {
+                case Context::Code:
+                    return StepCode(rest);
+                case Context::Literal:
+                    return StepLiteral(rest);
+                case Context::Comment:
+                case Context::RawString:
+                    break;
+            }
+            auto const end = rest.find(_closing);
+            if (end == std::string_view::npos)
+                return {};
+            _context = Context::Code;
+            return rest.substr(end + _closing.size());
+        }
+
+        /// Read an ordinary literal to its end, or to the end of its line.
+        [[nodiscard]] std::string_view StepLiteral(std::string_view rest)
+        {
+            auto at = std::size_t { 0 };
+            while (at < rest.size() && !rest.substr(at).starts_with(_closing))
+                at += rest[at] == '\\' ? 2 : 1;
+            // Past the end only when the last byte is a backslash: `cl` prints a spliced line
+            // as written, so the literal goes on in the next one.
+            if (at > rest.size())
+                return {};
+            _context = Context::Code;
+            return rest.substr(std::min(at + _closing.size(), rest.size()));
+        }
+
+        /// Read one token of code.
+        [[nodiscard]] std::string_view StepCode(std::string_view rest)
+        {
+            if (rest.empty() || rest.starts_with("//"))
+                return {};
+            if (rest.starts_with("/*"))
+                return Enter(Context::Comment, "*/", rest.substr(2));
+            if (rest.front() == '"' || rest.front() == '\'')
+                return Enter(Context::Literal, rest.substr(0, 1), rest.substr(1));
+            if (!IsWordByte(rest.front()))
+                return rest.substr(1);
+
+            // A number's digit separators open no character literal.
+            auto const isNumber = rest.front() >= '0' && rest.front() <= '9';
+            auto size = std::size_t { 1 };
+            while (size < rest.size()
+                   && (IsWordByte(rest[size])
+                       || (isNumber && rest[size] == '\'' && size + 1 < rest.size() && IsWordByte(rest[size + 1]))))
+                ++size;
+            auto const word = rest.substr(0, size);
+            rest.remove_prefix(size);
+            if (!rest.starts_with('"') || !std::ranges::contains(RawPrefixes, word))
+                return rest;
+            auto const open = rest.find('(');
+            if (open == std::string_view::npos)
+                return rest;
+            return Enter(Context::RawString, std::format("){}\"", rest.substr(1, open - 1)), rest.substr(open + 1));
+        }
+
+        /// @param byte A byte of the text.
+        /// @return Whether it can be part of an identifier or a number.
+        [[nodiscard]] static constexpr bool IsWordByte(char byte) noexcept
+        {
+            return (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9')
+                   || byte == '_' || byte == '$' || static_cast<unsigned char>(byte) >= 0x80;
+        }
+
+        /// Enter a token.
+        /// @param context What the text is now inside of.
+        /// @param closing What ends it.
+        /// @param rest What follows its opening.
+        /// @return @p rest.
+        [[nodiscard]] std::string_view Enter(Context context, std::string_view closing, std::string_view rest)
+        {
+            _context = context;
+            _closing = closing;
+            return rest;
+        }
+
+        Context _context { Context::Code };
+        std::string _closing;
+    };
 } // namespace
 
 std::optional<std::string> HostCpuKeyItem(std::string_view listing)
@@ -301,9 +492,10 @@ std::optional<std::string> HostCpuKeyItem(std::string_view listing)
     return std::format("{}host-cpu\n{}", '\0', kept);
 }
 
-std::string KeyedPreprocessedText(std::string_view text)
+std::string KeyedPreprocessedText(std::string_view text, PathCanon::Layout const& layout)
 {
     std::string out;
+    TokenTracker tracker;
     out.reserve(text.size());
     while (!text.empty())
     {
@@ -314,13 +506,16 @@ std::string KeyedPreprocessedText(std::string_view text)
         // `\r\n` ends with `\n` too, so the two tests sum to 2 for it, 1 for a bare `\n`, 0 for none.
         auto const terminatorSize = std::size_t { line.ends_with('\n') } + std::size_t { line.ends_with("\r\n") };
         auto const body = line.substr(0, line.size() - terminatorSize);
-        if (auto const reduced = ReducedMarker(body))
+        if (auto const reduced = tracker.InCode() ? ReducedMarker(body, layout) : std::nullopt)
         {
             out.append(*reduced);
             out.append(line.substr(body.size()));
         }
         else
+        {
             out.append(line);
+            tracker.Advance(body);
+        }
         text.remove_prefix(length);
     }
     return out;

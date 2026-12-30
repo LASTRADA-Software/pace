@@ -879,7 +879,7 @@ TEST_CASE("The keyed text keeps every marker's line and drops its path")
                                "#pragma GCC diagnostic push\n"
                                "int f() { return 1; }\n"
                                "# 12 \"/home/a/src/t.cpp\" 2\n";
-        CHECK(KeyedPreprocessedText(in)
+        CHECK(KeyedPreprocessedText(in, {})
               == "# 0\n"
                  "# 1 1 3\n"
                  "#pragma GCC diagnostic push\n"
@@ -889,11 +889,11 @@ TEST_CASE("The keyed text keeps every marker's line and drops its path")
     SECTION("MSVC #line, doubled separators and CRLF")
     {
         std::string const in = "#line 1 \"c:\\\\src\\\\t.cpp\"\r\nint g();\r\n#line 40 \"c:\\\\src\\\\t.cpp\"\r\n";
-        CHECK(KeyedPreprocessedText(in) == "#line 1\r\nint g();\r\n#line 40\r\n");
+        CHECK(KeyedPreprocessedText(in, {}) == "#line 1\r\nint g();\r\n#line 40\r\n");
     }
     SECTION("an escaped quote does not end the path")
     {
-        CHECK(KeyedPreprocessedText("# 3 \"/w/odd\\\"name.h\" 1\n") == "# 3 1\n");
+        CHECK(KeyedPreprocessedText("# 3 \"/w/odd\\\"name.h\" 1\n", {}) == "# 3 1\n");
     }
     SECTION("what is not a marker stays verbatim")
     {
@@ -906,16 +906,139 @@ TEST_CASE("The keyed text keeps every marker's line and drops its path")
                                             "  # 5 \"/a\"\n" })
         {
             INFO(line);
-            CHECK(KeyedPreprocessedText(line) == line);
+            CHECK(KeyedPreprocessedText(line, {}) == line);
         }
     }
 
     // The property, stated on its own: two checkouts' markers agree, and a moved line does not.
     auto const at = [](std::string_view root, int line) {
-        return KeyedPreprocessedText(std::format("# {} \"{}/src/t.cpp\"\nint h();\n", line, root));
+        return KeyedPreprocessedText(std::format("# {} \"{}/src/t.cpp\"\nint h();\n", line, root), {});
     };
     CHECK(at("/home/alice/work/fc", 5) == at("/srv/bob/deeper/fc", 5));
     CHECK(at("/home/alice/work/fc", 5) != at("/home/alice/work/fc", 8));
+}
+
+TEST_CASE("An indented directive's marker does not put the checkout in the key")
+{
+    // `cl` copies the blanks in front of a directive in front of the marker it prints for it, so
+    // `    #include "h.h"` is announced by `    #line 1 "C:\\a\\src\\h.h"`. Only a marker at column
+    // zero was recognised, and the checkout's path stayed in the key: measured on cl 19.44 and
+    // 19.51, every unit with an indented `#include` or `#line` missed in a second checkout.
+    auto const at = [](std::string_view checkout, std::string_view text) {
+        Pace::PathCanon::Layout const layout { .sourceRoot = std::format("C:\\{}", checkout),
+                                               .buildTree = std::format("C:\\{}\\build", checkout) };
+        std::string spelled { text };
+        auto found = spelled.find('@');
+        while (found != std::string::npos)
+        {
+            spelled.replace(found, 1, std::format("C:\\\\{}", checkout));
+            found = spelled.find('@');
+        }
+        return KeyedPreprocessedText(spelled, layout);
+    };
+
+    SECTION("two checkouts agree, whatever blanks precede the marker")
+    {
+        for (std::string_view const blanks: { "    ", "\t", " \t ", "\f", "\v" })
+        {
+            INFO("blanks of size " << blanks.size());
+            auto const text = std::format("#line 1 \"@\\\\src\\\\t.cpp\"\r\n{}#line 1 \"@\\\\src\\\\h.h\"\r\nint h();\r\n"
+                                          "#line 2 \"@\\\\src\\\\t.cpp\"\r\n",
+                                          blanks);
+            CHECK(at("a", text) == at("deeper-b", text));
+            CHECK(at("a", text)
+                  == std::format("#line 1\r\n{}#line 1 <SRCROOT>\\src\\h.h\r\nint h();\r\n#line 2\r\n", blanks));
+        }
+        CHECK(at("a", "  #line 7 \"@\\\\build\\\\gen.h\"\n") == "  #line 7 <BUILDTREE>\\gen.h\n");
+    }
+    SECTION("the line number and the name below the root still decide")
+    {
+        auto const base = at("a", "  #line 7 \"@\\\\src\\\\x\\\\h.h\"\n");
+        CHECK(base != at("a", "  #line 8 \"@\\\\src\\\\x\\\\h.h\"\n"));
+        // `__builtin_FILE()` puts the name into the object after the preprocessor has run, as spelled.
+        CHECK(base != at("a", "  #line 7 \"@\\\\src\\\\y\\\\h.h\"\n"));
+        CHECK(base != at("a", "  #line 7 \"@\\\\src\\\\x/h.h\"\n"));
+        CHECK(base != at("a", "  #line 7 \"<SRCROOT>\\\\src\\\\x\\\\h.h\"\n"));
+    }
+    SECTION("a name under no root is kept verbatim")
+    {
+        for (std::string_view const line: { "  #line 7 \"gen.y\"\n",
+                                            "  #line 7 \"C:\\\\a-sibling\\\\h.h\"\n",
+                                            "  #line 7 \"C:\\\\a\\\\h.h\n",
+                                            "  #line 7 \"C:\\\\a\\\\h.h\" trailing\n",
+                                            "  # 7 \"C:\\\\a\\\\h.h\"\n",
+                                            "  #define X \"C:\\\\a\\\\h.h\"\n",
+                                            "x #line 7 \"C:\\\\a\\\\h.h\"\n" })
+        {
+            INFO(line);
+            CHECK(at("a", line) == line);
+        }
+    }
+}
+
+TEST_CASE("Text inside a raw string literal is never read as a line marker")
+{
+    // The bytes of a raw string are program data. Read as a marker, `#line 5 "x1"` lost its name,
+    // and a source whose string said "x2" was served the object holding "x1" -- measured on cl.
+    Pace::PathCanon::Layout const layout { .sourceRoot = "C:\\a", .buildTree = {} };
+    auto const keyed = [&layout](std::string_view text) {
+        return KeyedPreprocessedText(text, layout);
+    };
+
+    SECTION("kept byte for byte, and the marker after the literal is reduced again")
+    {
+        for (std::string_view const opening: { "R\"(", "u8R\"(", "LR\"(", "uR\"(", "UR\"(" })
+        {
+            INFO(opening);
+            auto const literal = std::format("auto s = {}\n"
+                                             "#line 5 \"C:\\\\a\\\\x\"\n"
+                                             "  #line 5 \"C:\\\\a\\\\x\"\r\n"
+                                             "# 5 \"/a/x\" 1\n"
+                                             ")\";\n",
+                                             opening);
+            CHECK(keyed(literal + "  #line 9 \"C:\\\\a\\\\h.h\"\n") == literal + "  #line 9 <SRCROOT>\\h.h\n");
+        }
+    }
+    SECTION("only the literal's own delimiter ends it")
+    {
+        std::string_view constexpr Literal = "auto s = R\"q()\"\n#line 5 \"x\"\n)\" )qq\"\n#line 6 \"x\"\n)q\";\n";
+        CHECK(keyed(std::format("{}#line 7 \"x\"\n", Literal)) == std::format("{}#line 7\n", Literal));
+    }
+    SECTION("two literals on one line, the second left open")
+    {
+        std::string_view constexpr Literal = "f(R\"(a)\", R\"(\n#line 5 \"x\"\n)\");\n";
+        CHECK(keyed(Literal) == Literal);
+    }
+    SECTION("what only looks like an opening leaves the next marker a marker")
+    {
+        // A marker mistaken for text costs every checkout its hit, for the rest of the unit.
+        for (std::string_view const line: { "auto s = \"R\\\"(\";\n",
+                                            "auto s = \"a\" \"R\" \"(\";\n",
+                                            "auto c = '\"'; auto d = \"R\";\n",
+                                            "auto s = FOOR\"(\";\n",
+                                            "auto n = 1'000; auto s = \"x R\";\n",
+                                            "auto s = \"/*\";\n",
+                                            "// don't R\"(\n",
+                                            "/* R\"( */ int a;\n",
+                                            "/* open\n R\"(\n*/\n",
+                                            "asm it's R\"(\n" })
+        {
+            INFO(line);
+            CHECK(keyed(std::format("{}#line 5 \"x\"\n", line)) == std::format("{}#line 5\n", line));
+        }
+    }
+    SECTION("an apostrophe that separates digits opens no literal")
+    {
+        std::string_view constexpr Literal = "f(1'000, R\"(\n#line 5 \"x\"\n)\");\n";
+        CHECK(keyed(Literal) == Literal);
+    }
+    SECTION("an ordinary literal continued over a spliced line is text too")
+    {
+        // `cl` prints the splice as written, so the next line opens inside the literal.
+        std::string_view constexpr Literal = "auto s = \"ab\\\n#line 5 \"_x \"c\";\n";
+        CHECK(keyed(Literal) == Literal);
+        CHECK(keyed("auto s = \"ab\\\r\n#line 5 \"_x \"c\";\r\n") == "auto s = \"ab\\\r\n#line 5 \"_x \"c\";\r\n");
+    }
 }
 
 TEST_CASE("A source prefix map's root is relativized, and the build tree's place under it is keyed")

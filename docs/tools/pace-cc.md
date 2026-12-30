@@ -87,6 +87,13 @@ and comment lines, so a comment inserted above a function kept the key while
 `std::source_location`, `__builtin_LINE` and the `-g` line tables moved, and the
 edited file was served the object built before the edit.
 
+`cl` indents the marker it prints for an indented `#include` or `#line` as the directive
+itself was indented. Such a marker keeps its file name with the root replaced by a token,
+so a second checkout still hits, while a name the source wrote itself
+(`  #line 7 "gen.y"`) stays in the key. A name outside every root is kept whole: a unit
+with an indented `#include <vector>` is shared only between machines whose toolchain is
+installed at the same path. A line inside a raw string literal is never read as a marker.
+
 A compile that writes a file beside its object -- `-gsplit-dwarf` (`.dwo`),
 `-ftime-trace`, `-fstack-usage`, `-save-temps`, `-fdump-*`,
 `-fsave-optimization-record`, `-fcallgraph-info`, `-aux-info` -- is not cached: a

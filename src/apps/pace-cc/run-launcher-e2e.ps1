@@ -14,6 +14,8 @@
 #   4. Cross-depth: content compiled/stored with a DEEP srcroot is a HIT when
 #      compiled from a SHALLOW srcroot (different checkout), with showIncludes
 #      localized so the deps resolve.
+#  13. Indented directives: a unit whose `#include` and `#line` are indented HITs from a
+#      second checkout with direct mode off. `cl` indents the marker it prints likewise.
 #   5. An EDITED source is a MISS, and yields a different object. The preprocessed
 #      text is the only key input carrying the source's content, so a probe that
 #      captures none of it answers an edit with the previous revision's object — a
@@ -1097,6 +1099,34 @@ try {
             Write-Host "  deep store -> shallow HIT, deep object reproduced: OK ($cc)" -ForegroundColor Green
         } else {
             Write-Host "  CROSS-DEPTH FAIL ($cc): deep=$oDeep shallow=$oShallow objMatch=$($shallowHash -eq $deepHash)" -ForegroundColor Red
+            $exit = 1
+        }
+
+        Write-Host "=== indented directives ($cc) ==="
+        # `cl` copies the blanks in front of an `#include` in front of the marker it prints
+        # for it, and the key once knew a marker only at column zero: the header's absolute
+        # path stayed in the key and no second checkout ever hit. Direct mode OFF, since a
+        # manifest answers the second checkout without asking the key.
+        $indentKeys = @()
+        $env:PACE_NO_DIRECT = "1"
+        try {
+            foreach ($leg in @((Join-Path $DeepTemp "indent/a"), (Join-Path $ShallowTemp "indent"))) {
+                Remove-Item -Recurse -Force $leg -ErrorAction SilentlyContinue
+                $indentSrc = New-Tree $leg "indented"
+                Set-Content -Path (Join-Path $indentSrc "inc/h2.h") -Value "#pragma once`n`t#include `"h1.h`"`n"
+                Set-Content -Path (Join-Path $indentSrc "u.cpp") `
+                            -Value "#if 1`n    #include `"inc/h2.h`"`n#endif`n  #line 40`nint indented(){return one();}`n"
+                $indentBuild = Join-Path $leg "build"; New-Item -ItemType Directory -Force $indentBuild | Out-Null
+                $rIndent = Invoke-Launcher $cc $indentSrc $indentBuild (Join-Path $indentBuild "u.obj")
+                $indentKeys += Get-Outcome $rIndent.stderr
+            }
+        } finally {
+            Remove-Item Env:\PACE_NO_DIRECT -ErrorAction SilentlyContinue
+        }
+        if (($indentKeys -join ",") -eq "MISS,HIT") {
+            Write-Host "  indented directives share one key across checkouts: OK ($cc)" -ForegroundColor Green
+        } else {
+            Write-Host "  INDENTED-DIRECTIVE FAIL ($cc): $($indentKeys -join ',')" -ForegroundColor Red
             $exit = 1
         }
 
